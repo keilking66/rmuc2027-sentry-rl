@@ -1,0 +1,301 @@
+"""Unit tests for RMUC 2027 2.5D layered sentry environment, opponents, and PPO."""
+
+from __future__ import annotations
+
+import time
+
+import numpy as np
+import pytest
+
+from rmuc2027_sim import (
+    ArenaMap25D,
+    EventInterrupt,
+    HeroEngineerPhase,
+    MatchConfig,
+    OpponentPool,
+    PPOConfig,
+    PPOTrainer,
+    RMUC2027SentryEnv,
+    SentryPosture,
+    SyntheticArena25D,
+    TacticalAction,
+    make_opponent,
+)
+from rmuc2027_sim.opponents import OPPONENT_STYLES
+
+
+def test_default_arena_is_real_cad_map_with_snapped_landmarks() -> None:
+    """Default RMUC2027SentryEnv loads real ArenaMap25D and snaps all landmarks to navigable cells."""
+    env = RMUC2027SentryEnv(seed=0)
+    assert isinstance(env.arena, ArenaMap25D)
+    for team in ("blue", "red"):
+        for name, (lx, ly) in env.landmarks[team].items():
+            assert env.arena.is_navigable(lx, ly), f"Landmark {team}.{name} ({lx}, {ly}) not navigable"
+
+
+def test_hero_engineer_three_phase_transition() -> None:
+    """Verify mining -> mounting_barrel -> combat transitions driven by match_time_s."""
+    cfg = MatchConfig(
+        mining_end_s=1.0,
+        mounting_barrel_end_s=2.0,
+        match_duration_s=10.0,
+    )
+    env = RMUC2027SentryEnv(arena=SyntheticArena25D(), config=cfg, seed=42)
+    _, info = env.reset(seed=42)
+    assert info["hero_phase"] == HeroEngineerPhase.MINING.value
+
+    phases_seen = [info["hero_phase"]]
+    phase_interrupts = 0
+
+    for _ in range(15):
+        _, _, terminated, truncated, info = env.step(int(TacticalAction.DEFEND_BASE))
+        if info["hero_phase"] != phases_seen[-1]:
+            phases_seen.append(info["hero_phase"])
+        if info["interrupt"] == EventInterrupt.PHASE_CHANGE.value:
+            phase_interrupts += 1
+        if terminated or truncated:
+            break
+
+    assert phases_seen == [
+        HeroEngineerPhase.MINING.value,
+        HeroEngineerPhase.MOUNTING_BARREL.value,
+        HeroEngineerPhase.COMBAT.value,
+    ]
+    assert phase_interrupts >= 2
+
+
+def test_heavy_robot_unlock_formula_and_assembly_progression() -> None:
+    """Verify RMUC 2027 V1.0.0 42mm unlock formula max(0, 300 - M/50 - 2*N/3) and HP scaling."""
+    cfg = MatchConfig(
+        heavy_assembly_level_duration_s=1.0,
+        heavy_mount_duration_s=1.0,
+        match_duration_s=20.0,
+    )
+    env = RMUC2027SentryEnv(arena=SyntheticArena25D(), config=cfg, seed=10)
+    env.reset(seed=10)
+
+    # Check exact unlock formula: M = 2500 (50s), N = 90 (60s) -> 300 - 50 - 60 = 190s
+    env.max_base_hp_deficit["blue"] = 2500.0
+    env.max_control_deficit["blue"] = 90.0
+    assert env.compute_heavy_unlock_time("blue") == pytest.approx(190.0)
+
+    # Extreme deficit clamps at 0.0
+    env.max_base_hp_deficit["red"] = 20000.0
+    assert env.compute_heavy_unlock_time("red") == pytest.approx(0.0)
+
+    # Reset and verify assembly level 0->1->2->3 HP scaling (400->450->500->600) -> combat
+    env.reset(seed=10)
+    he = env.robots["blue_hero_engineer"]
+    assert he.max_hp == pytest.approx(400.0)
+
+    for _ in range(12):
+        env.step(int(TacticalAction.DEFEND_BASE))
+
+    assert he.assembly_level >= 3
+    assert he.max_hp == pytest.approx(600.0)
+    assert he.phase == HeroEngineerPhase.COMBAT
+    assert he.damage_per_shot == pytest.approx(200.0)
+    assert he.heat_per_shot == pytest.approx(100.0)
+    assert he.max_heat == pytest.approx(300.0)
+    assert he.cooling_per_s == pytest.approx(100.0)
+
+
+def test_sentry_2027_specs_and_posture_cooldown() -> None:
+    """Verify 2027 Sentry specs (400 HP, 260 heat, 30/s cooling, 300 ammo) and 5s posture cooldown."""
+    env = RMUC2027SentryEnv(arena=SyntheticArena25D(), seed=3)
+    env.reset(seed=3)
+    ego = env.robots["blue_sentry"]
+
+    assert ego.max_hp == pytest.approx(400.0)
+    assert ego.max_heat == pytest.approx(260.0)
+    assert ego.cooling_per_s == pytest.approx(30.0)
+    assert ego.ammo == 300
+    assert ego.damage_per_shot == pytest.approx(20.0)
+    assert ego.posture == SentryPosture.MOVE
+
+    # Switch to ATTACK -> succeeds, sets 5s cooldown
+    assert env.set_sentry_posture("blue", SentryPosture.ATTACK) is True
+    assert ego.posture == SentryPosture.ATTACK
+    assert ego.posture_cooldown_s == pytest.approx(5.0)
+
+    # Immediate switch to DEFENSE -> blocked by 5s cooldown
+    assert env.set_sentry_posture("blue", SentryPosture.DEFENSE) is False
+    assert ego.posture == SentryPosture.ATTACK
+
+    # Advance 5.5s -> cooldown expires, switch to DEFENSE succeeds
+    for _ in range(11):
+        env.step(int(TacticalAction.DEFEND_BASE))
+    assert env.set_sentry_posture("blue", SentryPosture.DEFENSE) is True
+    assert ego.posture == SentryPosture.DEFENSE
+
+
+def test_battlefield_control_and_base_defense() -> None:
+    """Verify 5s capture, +1/+3 Control/s scoring, and Full Outpost Control -> 100% Base defense."""
+    env = RMUC2027SentryEnv(arena=SyntheticArena25D(), seed=21)
+    env.reset(seed=21)
+
+    # Full Outpost Control initially grants 100% Base defense (0 damage taken)
+    assert env.apply_base_damage("red", 500.0) == pytest.approx(0.0)
+    assert env.red_base_hp == pytest.approx(env.config.base_max_hp)
+
+    # Move blue_sentry onto red's outpost and clear red units away to capture red_outpost_pos
+    ro_x, ro_y = env.landmarks["red"]["outpost"]
+    env.robots["blue_sentry"].x, env.robots["blue_sentry"].y = ro_x, ro_y
+    env.robots["red_standard"].alive = False
+    env.robots["red_sentry"].x, env.robots["red_sentry"].y = env.landmarks["red"]["base"]
+
+    for _ in range(14):  # ~7s (> 5s capture + 2s control scoring)
+        env._update_battlefield_control(0.5)
+
+    assert env.position_owner["red_outpost_pos"] == "blue"
+    assert env.position_full_control["red_outpost_pos"] is False
+    assert env.blue_control_score >= 1.5
+
+    # Now Red Base no longer has 100% defense
+    dmg = env.apply_base_damage("red", 500.0)
+    assert dmg == pytest.approx(500.0)
+    assert env.red_base_hp == pytest.approx(env.config.base_max_hp - 500.0)
+
+
+def test_restricted_zone_hard_safety_shield_zero_violations() -> None:
+    """Hard Safety Shield prevents any robot from entering R56/R57/R64 restricted zones."""
+    env = RMUC2027SentryEnv(seed=17)  # Real ArenaMap25D
+    env.reset(seed=17)
+
+    # Command blue sentry toward enemy base/miner repeatedly
+    for step_idx in range(40):
+        action = int(TacticalAction.HARASS_ENEMY_MINER) if step_idx % 2 == 0 else int(
+            TacticalAction.CONTEST_CENTRAL_BUFF
+        )
+        _, _, terminated, truncated, info = env.step(action)
+        assert info["restricted_zone_violations"] == 0
+        if terminated or truncated:
+            break
+
+
+def test_layered_2hz_stepping_and_event_interrupts() -> None:
+    """Verify 2 Hz stepping executes 12-13 substeps (25 Hz) and supports interrupts."""
+    cfg = MatchConfig(
+        physics_dt=0.04,
+        decision_dt=0.50,
+        mining_end_s=50.0,
+        mounting_barrel_end_s=70.0,
+        significant_damage_threshold=20.0,
+    )
+    env = RMUC2027SentryEnv(arena=SyntheticArena25D(), config=cfg, seed=7)
+    env.reset(seed=7)
+
+    _, _, _, _, info1 = env.step(int(TacticalAction.DEFEND_BASE))
+    _, _, _, _, info2 = env.step(int(TacticalAction.DEFEND_BASE))
+    assert info1["interrupt"] == EventInterrupt.NONE.value
+    assert info2["interrupt"] == EventInterrupt.NONE.value
+    assert info1["substeps_executed"] in (12, 13)
+    assert info2["substeps_executed"] in (12, 13)
+    assert info1["substeps_executed"] + info2["substeps_executed"] == 25
+    assert pytest.approx(env.match_time_s, abs=1e-6) == 1.0
+
+    ego = env.robots["blue_sentry"]
+    enemy = env.robots["red_sentry"]
+    enemy.x = ego.x + 2.0
+    enemy.y = ego.y
+    enemy.z = env.arena.elevation_at(enemy.x, enemy.y)
+    enemy.damage_per_shot = 30.0
+    env._last_spotted_enemies.add("red_sentry")
+
+    _, _, _, _, info_dmg = env.step(int(TacticalAction.DEFEND_BASE))
+    assert info_dmg["interrupt"] in (
+        EventInterrupt.SIGNIFICANT_DAMAGE.value,
+        EventInterrupt.TARGET_KILLED.value,
+    )
+    assert info_dmg["substeps_executed"] < 12
+
+
+def test_per_robot_rng_isolation() -> None:
+    """Advancing one robot's RNG must not affect any other robot's RNG stream."""
+    env1 = RMUC2027SentryEnv(arena=SyntheticArena25D(), seed=123)
+    env2 = RMUC2027SentryEnv(arena=SyntheticArena25D(), seed=123)
+
+    _ = env1.get_robot_rng("blue_sentry").random(50)
+
+    for rid in env1.robots:
+        if rid == "blue_sentry":
+            continue
+        vals1 = env1.get_robot_rng(rid).random(10)
+        vals2 = env2.get_robot_rng(rid).random(10)
+        np.testing.assert_array_equal(vals1, vals2)
+
+
+@pytest.mark.parametrize("style", OPPONENT_STYLES)
+def test_episode_runs_against_all_opponent_styles(style: str) -> None:
+    """Verify full episode rollout runs cleanly on real ArenaMap25D against all 4 opponent styles."""
+    cfg = MatchConfig(
+        mining_end_s=5.0,
+        mounting_barrel_end_s=8.0,
+        match_duration_s=20.0,
+    )
+    opp = make_opponent(style)
+    env = RMUC2027SentryEnv(config=cfg, opponent_policy=opp, seed=99)
+    obs, _ = env.reset(seed=99, opponent_policy=opp)
+    assert obs.dtype == np.float32
+    assert np.all(np.isfinite(obs))
+
+    steps = 0
+    done = False
+    while not done and steps < 100:
+        action = steps % env.NUM_ACTIONS
+        obs, reward, terminated, truncated, info = env.step(action)
+        assert obs.dtype == np.float32
+        assert np.all(np.isfinite(obs))
+        assert np.isfinite(reward)
+        assert info["restricted_zone_violations"] == 0
+        done = terminated or truncated
+        steps += 1
+
+    assert done
+    assert steps > 0
+
+
+def test_relative_observation_works_on_custom_arena_size() -> None:
+    """Observation vector should be valid and finite on non-default arena dimensions."""
+    arena = SyntheticArena25D(width_m=32.0, height_m=18.0)
+    env = RMUC2027SentryEnv(arena=arena, seed=11)
+    obs, _ = env.reset(seed=11)
+    assert obs.shape == (env.observation_dim,)
+    assert np.all(np.isfinite(obs))
+
+
+def test_ppo_trainer_smoke_with_opponent_pool() -> None:
+    """Verify PPOTrainer with gamma=0.99 and OpponentPool runs cleanly."""
+    cfg = MatchConfig(mining_end_s=4.0, mounting_barrel_end_s=6.0, match_duration_s=15.0)
+    env = RMUC2027SentryEnv(arena=SyntheticArena25D(), config=cfg, seed=5)
+    pool = OpponentPool(include_default_scripted=True)
+    pool.add_policy("self_play_stub", lambda state_view: int(TacticalAction.SUPPORT_ALLY))
+
+    ppo_cfg = PPOConfig(gamma=0.99, rollout_steps=24, epochs=2, minibatch_size=12, seed=5)
+    trainer = PPOTrainer(env=env, opponent_pool=pool, config=ppo_cfg)
+    history = trainer.train(num_updates=2)
+
+    assert len(history) == 2
+    assert all(np.isfinite(h["policy_loss"]) and np.isfinite(h["value_loss"]) for h in history)
+
+
+def test_real_arena_step_throughput_benchmark() -> None:
+    """Benchmark 2 Hz step() throughput on real ArenaMap25D (target > 500 steps/sec)."""
+    env = RMUC2027SentryEnv(opponent_policy=make_opponent("rush"), seed=1)
+    env.reset(seed=1)
+
+    # Warm up A* cache with 20 steps
+    for i in range(20):
+        _, _, term, trunc, _ = env.step(i % env.NUM_ACTIONS)
+        if term or trunc:
+            env.reset(seed=1)
+
+    n_steps = 400
+    t0 = time.perf_counter()
+    for i in range(n_steps):
+        _, _, term, trunc, _ = env.step(i % env.NUM_ACTIONS)
+        if term or trunc:
+            env.reset(seed=1 + i)
+    elapsed = time.perf_counter() - t0
+    sps = n_steps / max(1e-9, elapsed)
+    assert sps > 500.0, f"Throughput too low: {sps:.1f} steps/sec (target > 500)"

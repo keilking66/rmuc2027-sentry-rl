@@ -1,0 +1,1506 @@
+"""Layered 2.5D tactical sentry environment for RMUC 2027 (V1.0.0 rules)."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from enum import Enum, IntEnum
+import math
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Protocol, Tuple, Union, runtime_checkable
+
+import numpy as np
+
+from .map_25d import ArenaMap25D
+
+DEFAULT_ARENA_NPZ = Path("/home/zwz666/rmuc2027_sentry_rl/assets/rmuc2027/arena_25d_v1.npz")
+
+# Module-level cache for loaded ArenaMap25D and A* path caches
+_DEFAULT_ARENA_CACHE: Optional[ArenaMap25D] = None
+_LANDMARK_CACHE: Dict[int, Dict[str, Dict[str, Tuple[float, float]]]] = {}
+_ASTAR_CACHE: Dict[int, Dict[Tuple[int, int, int, int], List[Tuple[float, float]]]] = {}
+
+
+def load_default_arena() -> Union[ArenaMap25D, "SyntheticArena25D"]:
+    """Load the cached RMUC 2027 2.5D CAD arena map (fallback to SyntheticArena25D)."""
+    global _DEFAULT_ARENA_CACHE
+    if _DEFAULT_ARENA_CACHE is not None:
+        return _DEFAULT_ARENA_CACHE
+    if DEFAULT_ARENA_NPZ.exists():
+        _DEFAULT_ARENA_CACHE = ArenaMap25D.load(DEFAULT_ARENA_NPZ)
+        return _DEFAULT_ARENA_CACHE
+    return SyntheticArena25D()
+
+
+@runtime_checkable
+class Arena25D(Protocol):
+    """Protocol for 2.5D arena geometry and line-of-sight queries."""
+
+    width_m: float
+    height_m: float
+
+    def elevation_at(self, x: float, y: float) -> float:
+        """Return terrain elevation z (meters) at (x, y)."""
+        ...
+
+    def is_passable(self, x: float, y: float, z: Optional[float] = None) -> bool:
+        """Return True if a ground robot can occupy (x, y[, z])."""
+        ...
+
+    def has_los(
+        self,
+        x1: float,
+        y1: float,
+        z1: float,
+        x2: float,
+        y2: float,
+        z2: float,
+    ) -> bool:
+        """Return True if unobstructed 2.5D line of sight exists between two 3D points."""
+        ...
+
+
+class SyntheticArena25D:
+    """Lightweight synthetic 2.5D arena fallback for unit tests and fast prototyping."""
+
+    def __init__(self, width_m: float = 28.0, height_m: float = 15.0) -> None:
+        self.width_m = float(width_m)
+        self.height_m = float(height_m)
+        self.x_min = 0.0
+        self.x_max = self.width_m
+        self.y_min = 0.0
+        self.y_max = self.height_m
+        self._center_x = 0.5 * self.width_m
+        self._center_y = 0.5 * self.height_m
+
+    def elevation_at(self, x: float, y: float) -> float:
+        dx = abs(x - self._center_x)
+        dy = abs(y - self._center_y)
+        if dx <= 0.08 * self.width_m and dy <= 0.12 * self.height_m:
+            return 0.6
+        if self._in_pillar(x, y):
+            return 1.8
+        if dx <= 0.12 * self.width_m and dy <= 0.18 * self.height_m:
+            return 0.3
+        return 0.0
+
+    def _in_pillar(self, x: float, y: float) -> bool:
+        for px, py in (
+            (0.32 * self.width_m, 0.30 * self.height_m),
+            (0.68 * self.width_m, 0.70 * self.height_m),
+        ):
+            if abs(x - px) <= 0.025 * self.width_m and abs(y - py) <= 0.06 * self.height_m:
+                return True
+        return False
+
+    def is_passable(self, x: float, y: float, z: Optional[float] = None) -> bool:
+        if x < 0.4 or x > self.width_m - 0.4 or y < 0.4 or y > self.height_m - 0.4:
+            return False
+        if self._in_pillar(x, y):
+            return False
+        return True
+
+    def has_los(
+        self,
+        x1: float,
+        y1: float,
+        z1: float,
+        x2: float,
+        y2: float,
+        z2: float,
+    ) -> bool:
+        dist = math.hypot(x2 - x1, y2 - y1)
+        if dist < 1e-6:
+            return True
+        steps = max(4, int(dist / 0.35))
+        for i in range(1, steps):
+            t = i / steps
+            xs = x1 + (x2 - x1) * t
+            ys = y1 + (y2 - y1) * t
+            zs = z1 + (z2 - z1) * t
+            if self.elevation_at(xs, ys) > zs + 0.05:
+                return False
+        return True
+
+
+ArenaLike = Union[ArenaMap25D, SyntheticArena25D, Arena25D]
+
+
+def _arena_dims(arena: ArenaLike) -> Tuple[float, float]:
+    if isinstance(arena, ArenaMap25D):
+        return (arena.x_max - arena.x_min, arena.y_max - arena.y_min)
+    return (float(arena.width_m), float(arena.height_m))
+
+
+def _arena_elevation(arena: ArenaLike, x: float, y: float) -> float:
+    if isinstance(arena, ArenaMap25D):
+        r, c = arena.world_to_grid(x, y)
+        if 0 <= r < arena.rows and 0 <= c < arena.cols:
+            return float(arena.height_m[r, c])
+        return 0.0
+    return float(arena.elevation_at(x, y))
+
+
+def _arena_is_passable(arena: ArenaLike, x: float, y: float) -> bool:
+    if isinstance(arena, ArenaMap25D):
+        return arena.is_navigable(x, y)
+    return bool(arena.is_passable(x, y))
+
+
+def _arena_has_los(
+    arena: ArenaLike,
+    x1: float,
+    y1: float,
+    z1: float,
+    x2: float,
+    y2: float,
+    z2: float,
+) -> bool:
+    if isinstance(arena, ArenaMap25D):
+        # Use 0.25 m step for fast, accurate 3D LOS against 2.5D heightfield
+        return arena.line_of_sight_3d((x1, y1, z1), (x2, y2, z2), step_m=0.25)
+    return bool(arena.has_los(x1, y1, z1, x2, y2, z2))
+
+
+def _snap_to_navigable(arena: ArenaLike, x: float, y: float) -> Tuple[float, float]:
+    """Snap (x, y) to the nearest valid navigable cell."""
+    if _arena_is_passable(arena, x, y):
+        return (float(x), float(y))
+
+    if isinstance(arena, ArenaMap25D):
+        r0, c0 = arena.world_to_grid(x, y)
+        r0 = max(0, min(arena.rows - 1, r0))
+        c0 = max(0, min(arena.cols - 1, c0))
+        for rad in range(1, 60):
+            for dr in range(-rad, rad + 1):
+                for dc in (-rad, rad):
+                    rr, cc = r0 + dr, c0 + dc
+                    if 0 <= rr < arena.rows and 0 <= cc < arena.cols and not arena.nav_blocked[rr, cc]:
+                        return arena.grid_to_world(rr, cc)
+            for dc in range(-rad + 1, rad):
+                for dr in (-rad, rad):
+                    rr, cc = r0 + dr, c0 + dc
+                    if 0 <= rr < arena.rows and 0 <= cc < arena.cols and not arena.nav_blocked[rr, cc]:
+                        return arena.grid_to_world(rr, cc)
+        return (0.0, 1.6243)
+
+    # SyntheticArena25D fallback spiral
+    for rad in range(1, 20):
+        step = 0.35 * rad
+        for dx, dy in ((step, 0), (-step, 0), (0, step), (0, -step), (step, step), (-step, -step)):
+            if _arena_is_passable(arena, x + dx, y + dy):
+                return (float(x + dx), float(y + dy))
+    w, h = _arena_dims(arena)
+    return (0.5 * w, 0.5 * h)
+
+
+def _build_arena_landmarks(arena: ArenaLike) -> Dict[str, Dict[str, Tuple[float, float]]]:
+    """Build and cache snapped semantic landmarks for both teams."""
+    aid = id(arena)
+    if aid in _LANDMARK_CACHE:
+        return _LANDMARK_CACHE[aid]
+
+    if isinstance(arena, ArenaMap25D):
+        # Official RMUC 2027 CAD frame: x in [-14, 14], y in [-5.876, 9.124], center = (0.0, 1.6243)
+        cy = 0.5 * (arena.y_min + arena.y_max)  # ~1.6243434
+        # Blue side (x > 0), Red side (x < 0), point-symmetric around (0.0, cy)
+        blue_raw: Dict[str, Tuple[float, float]] = {
+            "base": (11.2, cy),
+            "fortress": (8.5, cy),
+            "outpost": (5.2, -1.95),
+            "central_highland": (0.0, cy),
+            "central_buff": (0.0, cy),
+            "supply": (11.8, 6.75),
+            "mining_zone": (11.8, 6.75),
+            "workbench": (11.2, 5.20),
+            "dart_launch": (12.5, -3.55),
+            "tunnel_choke": (4.55, 6.85),
+            "tunnel_top_left": (-0.95, 7.60),
+            "tunnel_top_mid": (0.0, 8.55),
+            "tunnel_bot_right": (0.95, -4.35),
+            "tunnel_bot_mid": (0.0, -5.30),
+            "tunnel_upper_right": (4.55, 6.85),
+            "tunnel_lower_left": (-4.55, -3.65),
+            "enemy_base": (-11.2, cy),
+            "enemy_fortress": (-8.5, cy),
+            "enemy_outpost": (-5.2, 2.0 * cy - (-1.95)),
+            "enemy_supply": (-11.8, 2.0 * cy - 6.75),
+            "enemy_mining_zone": (-11.8, 2.0 * cy - 6.75),
+            "enemy_workbench": (-11.2, 2.0 * cy - 5.20),
+            "enemy_dart_launch": (-12.5, 2.0 * cy - (-3.55)),
+        }
+        red_raw: Dict[str, Tuple[float, float]] = {
+            k: (-px, 2.0 * cy - py) for k, (px, py) in blue_raw.items()
+        }
+        # Tunnel midpoints are fixed world landmarks
+        for tk in (
+            "tunnel_top_left",
+            "tunnel_top_mid",
+            "tunnel_bot_right",
+            "tunnel_bot_mid",
+            "tunnel_upper_right",
+            "tunnel_lower_left",
+        ):
+            red_raw[tk] = blue_raw[tk]
+        red_raw["tunnel_choke"] = (-4.55, -3.65)
+    else:
+        w, h = _arena_dims(arena)
+        anchors_norm: Dict[str, Tuple[float, float]] = {
+            "base": (0.08, 0.50),
+            "fortress": (0.18, 0.50),
+            "supply": (0.12, 0.20),
+            "mining_zone": (0.12, 0.20),
+            "workbench": (0.15, 0.28),
+            "outpost": (0.28, 0.72),
+            "tunnel_choke": (0.42, 0.78),
+            "central_highland": (0.50, 0.50),
+            "central_buff": (0.50, 0.50),
+            "dart_launch": (0.08, 0.85),
+            "tunnel_top_left": (0.46, 0.90),
+            "tunnel_top_mid": (0.50, 0.94),
+            "tunnel_bot_right": (0.54, 0.10),
+            "tunnel_bot_mid": (0.50, 0.06),
+            "tunnel_upper_right": (0.66, 0.85),
+            "tunnel_lower_left": (0.34, 0.15),
+            "enemy_base": (0.92, 0.50),
+            "enemy_fortress": (0.82, 0.50),
+            "enemy_supply": (0.88, 0.80),
+            "enemy_mining_zone": (0.88, 0.80),
+            "enemy_workbench": (0.85, 0.72),
+            "enemy_outpost": (0.72, 0.28),
+            "enemy_dart_launch": (0.92, 0.15),
+        }
+        blue_raw = {k: (nx * w, ny * h) for k, (nx, ny) in anchors_norm.items()}
+        red_raw = {k: ((1.0 - nx) * w, (1.0 - ny) * h) for k, (nx, ny) in anchors_norm.items()}
+
+    snapped = {
+        "blue": {k: _snap_to_navigable(arena, px, py) for k, (px, py) in blue_raw.items()},
+        "red": {k: _snap_to_navigable(arena, px, py) for k, (px, py) in red_raw.items()},
+    }
+    _LANDMARK_CACHE[aid] = snapped
+    return snapped
+
+
+def _semantic_anchor(arena: ArenaLike, name: str, team: str) -> Tuple[float, float]:
+    """Return snapped team-symmetric semantic landmark coordinate."""
+    return _build_arena_landmarks(arena)[team][name]
+
+
+class HeroEngineerPhase(str, Enum):
+    """3-phase lifecycle for the merged RMUC 2027 Heavy Robot (重装机器人)."""
+
+    MINING = "mining"
+    MOUNTING_BARREL = "mounting_barrel"
+    COMBAT = "combat"
+
+
+class SentryPosture(IntEnum):
+    """RMUC 2027 Sentry Posture System (姿态系统)."""
+
+    MOVE = 0
+    ATTACK = 1
+    DEFENSE = 2
+
+
+class TacticalAction(IntEnum):
+    """High-level 2 Hz discrete tactical + posture actions for the sentry."""
+
+    CONTEST_CENTRAL_BUFF = 0
+    ESCORT_MINING_ROUTE = 1
+    HARASS_ENEMY_MINER = 2
+    HOLD_TUNNEL_CHOKE = 3
+    SUPPORT_ALLY = 4
+    RETREAT_TO_SUPPLY = 5
+    DEFEND_OUTPOST = 6
+    DEFEND_BASE = 7
+    SWITCH_POSTURE_ATTACK = 8
+    SWITCH_POSTURE_DEFENSE = 9
+    SWITCH_POSTURE_MOVE = 10
+
+
+class EventInterrupt(str, Enum):
+    """Event interrupts that can preempt a 2 Hz decision interval."""
+
+    NONE = "none"
+    SIGNIFICANT_DAMAGE = "significant_damage"
+    TARGET_KILLED = "target_killed"
+    TARGET_SPOTTED = "target_spotted"
+    PHASE_CHANGE = "phase_change"
+
+
+@dataclass
+class MatchConfig:
+    """Parameterized RMUC 2027 V1.0.0 match timing, rules, and physics configuration."""
+
+    physics_dt: float = 0.04  # 25 Hz
+    decision_dt: float = 0.50  # 2 Hz (12-13 physics substeps)
+    match_duration_s: float = 420.0
+
+    # Merged Heavy Robot (重装机器人) RMUC 2027 V1.0.0 rules
+    heavy_unlock_base_s: float = 300.0
+    heavy_assembly_level_duration_s: float = 30.0
+    heavy_mount_duration_s: float = 15.0
+    heavy_early_defense_duration_s: float = 180.0
+    # Optional explicit time overrides (primarily for fast unit tests)
+    mining_end_s: Optional[float] = None
+    mounting_barrel_end_s: Optional[float] = None
+
+    # Sentry Posture System (RMUC 2027 V1.0.0)
+    posture_switch_cooldown_s: float = 5.0
+    posture_reinforced_budget_s: float = 15.0
+    posture_degrade_threshold_s: float = 180.0
+
+    # Battlefield Control (RMUC 2027 V1.0.0)
+    capture_duration_s: float = 5.0
+    outpost_control_rate_per_s: float = 1.0
+    base_control_rate_per_s: float = 3.0
+
+    # Restricted zone radii (R56 Base, R57 Supply/Assembly, R64 Dart Launch)
+    restricted_base_radius_m: float = 1.6
+    restricted_supply_radius_m: float = 1.6
+    restricted_dart_radius_m: float = 1.5
+
+    # Event interrupt thresholds
+    significant_damage_threshold: float = 35.0
+
+    # Combat / weapon parameters (RMUC 2027 V1.0.0)
+    sentry_fire_rate_hz: float = 10.0  # 8-10 Hz
+    standard_fire_rate_hz: float = 8.0
+    hero_combat_fire_rate_hz: float = 2.0
+    sensor_height_m: float = 0.55
+    engagement_range_m: float = 8.5
+
+    # Objective HP (RMUC 2027 V1.0.0: Base 10000, Outpost 1000)
+    outpost_max_hp: float = 1000.0
+    base_max_hp: float = 10000.0
+
+    # Domain randomization (sim-to-real robustness)
+    domain_randomization: bool = False
+
+
+@dataclass
+class RobotState:
+    """State of a single robot in the 2.5D arena."""
+
+    robot_id: str
+    team: str  # "blue" (ego) or "red" (opponent)
+    role: str  # "sentry", "hero_engineer", "standard"
+    x: float
+    y: float
+    z: float = 0.0
+    vx: float = 0.0
+    vy: float = 0.0
+    hp: float = 400.0
+    max_hp: float = 400.0
+    heat: float = 0.0
+    max_heat: float = 260.0
+    cooling_per_s: float = 30.0
+    ammo: int = 300
+    max_ammo: int = 300
+    speed_mps: float = 2.6
+    fire_cooldown_s: float = 0.0
+    fire_interval_s: float = 0.10
+    damage_per_shot: float = 20.0
+    heat_per_shot: float = 10.0
+    phase: HeroEngineerPhase = HeroEngineerPhase.MINING
+    alive: bool = True
+    target_xy: Tuple[float, float] = field(default_factory=lambda: (0.0, 0.0))
+    waypoints: List[Tuple[float, float]] = field(default_factory=list)
+    planned_goal_xy: Tuple[float, float] = field(default_factory=lambda: (0.0, 0.0))
+
+    # Heavy Robot (重装机器人) state
+    assembly_level: int = 0
+    assembly_progress_s: float = 0.0
+    mounting_progress_s: float = 0.0
+    launcher_unlocked: bool = False
+
+    # Sentry Posture System (姿态系统) state
+    posture: SentryPosture = SentryPosture.MOVE
+    posture_cooldown_s: float = 0.0
+    posture_time_s: Dict[SentryPosture, float] = field(
+        default_factory=lambda: {
+            SentryPosture.MOVE: 0.0,
+            SentryPosture.ATTACK: 0.0,
+            SentryPosture.DEFENSE: 0.0,
+        }
+    )
+    reinforced_remaining_s: Dict[SentryPosture, float] = field(
+        default_factory=lambda: {
+            SentryPosture.MOVE: 15.0,
+            SentryPosture.ATTACK: 15.0,
+            SentryPosture.DEFENSE: 15.0,
+        }
+    )
+
+
+class RMUC2027SentryEnv:
+    """Layered 2.5D tactical sentry RL environment with RMUC 2027 V1.0.0 rules.
+
+    - Real 2.5D CAD arena (`ArenaMap25D`) by default, with `SyntheticArena25D` supported.
+    - Cached A* waypoint following + 3D LOS (`line_of_sight_3d`).
+    - Merged Heavy Robot (重装机器人): Assembly 1->2->3->4, 50% early defense,
+      42mm unlock formula `max(0, 300 - M/50 - 2*N/3)`, 15s mounting at Workbench, 42mm combat.
+    - 2027 Sentry: 400 HP, 260 heat, 30/s cooling, 300 ammo (20 dmg, +10 heat),
+      Posture System (Attack/Defense/Move, 5s cooldown, 15s Reinforced budget).
+    - Battlefield Control (Outpost & Base Positions, 5s capture, +1/+3 Control/s,
+      Full Outpost Control -> Base 100% defense).
+    - Restricted Zone Hard Safety Shield (R56/R57/R64) -> 0 violations.
+    """
+
+    NUM_ACTIONS = len(TacticalAction)
+
+    def __init__(
+        self,
+        arena: Optional[ArenaLike] = None,
+        config: Optional[MatchConfig] = None,
+        opponent_policy: Optional[Callable[[Dict[str, Any]], int]] = None,
+        seed: int = 0,
+    ) -> None:
+        self.arena: ArenaLike = arena if arena is not None else load_default_arena()
+        self.config: MatchConfig = config if config is not None else MatchConfig()
+        self.opponent_policy = opponent_policy
+        self._base_seed = int(seed)
+
+        self.match_time_s: float = 0.0
+        self._substep_residual: float = 0.0
+        self.robots: Dict[str, RobotState] = {}
+        self._robot_rngs: Dict[str, np.random.Generator] = {}
+        self._robot_order: List[str] = [
+            "blue_sentry",
+            "blue_hero_engineer",
+            "blue_standard",
+            "red_sentry",
+            "red_hero_engineer",
+            "red_standard",
+        ]
+
+        # Objective & Battlefield Control states
+        self.central_buff_owner: int = 0  # +1 blue, -1 red, 0 neutral
+        self.blue_outpost_hp: float = self.config.outpost_max_hp
+        self.red_outpost_hp: float = self.config.outpost_max_hp
+        self.blue_base_hp: float = self.config.base_max_hp
+        self.red_base_hp: float = self.config.base_max_hp
+        self.blue_mining_score: float = 0.0
+        self.red_mining_score: float = 0.0
+
+        # Battlefield Control Positions:
+        # owner: "blue" or "red"; full_control: True while initial owner never lost it
+        self.position_owner: Dict[str, str] = {}
+        self.position_full_control: Dict[str, bool] = {}
+        self.position_capture_progress_s: Dict[str, float] = {}
+        self.blue_control_score: float = 0.0
+        self.red_control_score: float = 0.0
+
+        # Max historical deficits M (base HP) and N (control score) per team
+        self.max_base_hp_deficit: Dict[str, float] = {"blue": 0.0, "red": 0.0}
+        self.max_control_deficit: Dict[str, float] = {"blue": 0.0, "red": 0.0}
+
+        # Restricted zone violation counter (must stay 0 under Hard Safety Shield)
+        self.restricted_zone_violations: int = 0
+
+        # Episode-level domain randomization multipliers
+        self._episode_hit_prob_mult: float = 1.0
+        self._episode_assembly_speed_mult: float = 1.0
+
+        self._last_spotted_enemies: set[str] = set()
+        self._last_ego_action: int = int(TacticalAction.CONTEST_CENTRAL_BUFF)
+        self._last_opp_action: int = int(TacticalAction.CONTEST_CENTRAL_BUFF)
+        self._last_nav_action: Dict[str, int] = {
+            "blue": int(TacticalAction.CONTEST_CENTRAL_BUFF),
+            "red": int(TacticalAction.CONTEST_CENTRAL_BUFF),
+        }
+        self.done: bool = False
+
+        self.reset(seed=seed)
+
+    @property
+    def observation_dim(self) -> int:
+        return int(self._build_observation().shape[0])
+
+    @property
+    def landmarks(self) -> Dict[str, Dict[str, Tuple[float, float]]]:
+        """Return snapped semantic landmarks for both teams."""
+        return _build_arena_landmarks(self.arena)
+
+    def get_robot_rng(self, robot_id: str) -> np.random.Generator:
+        """Return the isolated RNG stream for a specific robot."""
+        return self._robot_rngs[robot_id]
+
+    def reset(
+        self,
+        seed: Optional[int] = None,
+        opponent_policy: Optional[Callable[[Dict[str, Any]], int]] = None,
+    ) -> Tuple[np.ndarray, Dict[str, Any]]:
+        if seed is not None:
+            self._base_seed = int(seed)
+        if opponent_policy is not None:
+            self.opponent_policy = opponent_policy
+
+        self.match_time_s = 0.0
+        self._substep_residual = 0.0
+        self.done = False
+        self.central_buff_owner = 0
+        self.blue_outpost_hp = self.config.outpost_max_hp
+        self.red_outpost_hp = self.config.outpost_max_hp
+        self.blue_base_hp = self.config.base_max_hp
+        self.red_base_hp = self.config.base_max_hp
+        self.blue_mining_score = 0.0
+        self.red_mining_score = 0.0
+
+        self.position_owner = {
+            "blue_outpost_pos": "blue",
+            "red_outpost_pos": "red",
+            "blue_base_pos": "blue",
+            "red_base_pos": "red",
+        }
+        self.position_full_control = {
+            "blue_outpost_pos": True,
+            "red_outpost_pos": True,
+            "blue_base_pos": True,
+            "red_base_pos": True,
+        }
+        self.position_capture_progress_s = {k: 0.0 for k in self.position_owner}
+        self.blue_control_score = 0.0
+        self.red_control_score = 0.0
+        self.max_base_hp_deficit = {"blue": 0.0, "red": 0.0}
+        self.max_control_deficit = {"blue": 0.0, "red": 0.0}
+        self.restricted_zone_violations = 0
+
+        self._last_ego_action = int(TacticalAction.CONTEST_CENTRAL_BUFF)
+        self._last_opp_action = int(TacticalAction.CONTEST_CENTRAL_BUFF)
+        self._last_nav_action = {
+            "blue": int(TacticalAction.CONTEST_CENTRAL_BUFF),
+            "red": int(TacticalAction.CONTEST_CENTRAL_BUFF),
+        }
+
+        self._robot_rngs = {
+            rid: np.random.default_rng(np.random.SeedSequence([self._base_seed, idx]))
+            for idx, rid in enumerate(self._robot_order)
+        }
+
+        dr_rng: Optional[np.random.Generator] = None
+        if self.config.domain_randomization:
+            dr_rng = np.random.default_rng(np.random.SeedSequence([self._base_seed, 999]))
+            self._episode_hit_prob_mult = float(dr_rng.uniform(0.85, 1.15))
+            self._episode_assembly_speed_mult = float(dr_rng.uniform(0.80, 1.20))
+        else:
+            self._episode_hit_prob_mult = 1.0
+            self._episode_assembly_speed_mult = 1.0
+
+        def _maybe_jitter(team: str, x: float, y: float) -> Tuple[float, float]:
+            if dr_rng is None:
+                return (x, y)
+            for _ in range(8):
+                jx = x + float(dr_rng.uniform(-0.6, 0.6))
+                jy = y + float(dr_rng.uniform(-0.6, 0.6))
+                sx, sy = _snap_to_navigable(self.arena, jx, jy)
+                if not self.is_in_restricted_zone(team, sx, sy):
+                    return (sx, sy)
+            return (x, y)
+
+        self.robots = {}
+        for team in ("blue", "red"):
+            bx, by = _maybe_jitter(team, *_semantic_anchor(self.arena, "base", team))
+            mx, my = _maybe_jitter(team, *_semantic_anchor(self.arena, "supply", team))
+            ox, oy = _maybe_jitter(team, *_semantic_anchor(self.arena, "outpost", team))
+
+            # 2027 Autonomous Sentry: 400 HP, 260 heat, 30/s cooling, 300 ammo, 20 dmg, +10 heat
+            self.robots[f"{team}_sentry"] = RobotState(
+                robot_id=f"{team}_sentry",
+                team=team,
+                role="sentry",
+                x=bx,
+                y=by,
+                z=_arena_elevation(self.arena, bx, by),
+                hp=400.0,
+                max_hp=400.0,
+                max_heat=260.0,
+                cooling_per_s=30.0,
+                ammo=300,
+                max_ammo=300,
+                speed_mps=2.8,
+                fire_interval_s=1.0 / self.config.sentry_fire_rate_hz,
+                damage_per_shot=20.0,
+                heat_per_shot=10.0,
+                target_xy=(bx, by),
+                planned_goal_xy=(bx, by),
+                posture=SentryPosture.MOVE,
+                posture_cooldown_s=0.0,
+                reinforced_remaining_s={
+                    SentryPosture.MOVE: self.config.posture_reinforced_budget_s,
+                    SentryPosture.ATTACK: self.config.posture_reinforced_budget_s,
+                    SentryPosture.DEFENSE: self.config.posture_reinforced_budget_s,
+                },
+            )
+            # 2027 Merged Heavy Robot: starts 400 HP -> 450 -> 500 -> 600; 42mm in combat
+            self.robots[f"{team}_hero_engineer"] = RobotState(
+                robot_id=f"{team}_hero_engineer",
+                team=team,
+                role="hero_engineer",
+                x=mx,
+                y=my,
+                z=_arena_elevation(self.arena, mx, my),
+                hp=400.0,
+                max_hp=400.0,
+                max_heat=300.0,
+                cooling_per_s=100.0,
+                ammo=60,
+                max_ammo=60,
+                speed_mps=2.1,
+                fire_interval_s=1.0 / self.config.hero_combat_fire_rate_hz,
+                damage_per_shot=200.0,
+                heat_per_shot=100.0,
+                phase=HeroEngineerPhase.MINING,
+                target_xy=(mx, my),
+                planned_goal_xy=(mx, my),
+                assembly_level=0,
+                assembly_progress_s=0.0,
+                mounting_progress_s=0.0,
+                launcher_unlocked=False,
+            )
+            # Standard infantry
+            self.robots[f"{team}_standard"] = RobotState(
+                robot_id=f"{team}_standard",
+                team=team,
+                role="standard",
+                x=ox,
+                y=oy,
+                z=_arena_elevation(self.arena, ox, oy),
+                hp=250.0,
+                max_hp=250.0,
+                max_heat=220.0,
+                cooling_per_s=40.0,
+                ammo=250,
+                max_ammo=250,
+                speed_mps=3.0,
+                fire_interval_s=1.0 / self.config.standard_fire_rate_hz,
+                damage_per_shot=20.0,
+                heat_per_shot=10.0,
+                target_xy=(ox, oy),
+                planned_goal_xy=(ox, oy),
+            )
+
+        self._last_spotted_enemies = self._currently_spotted_enemies("blue")
+        obs = self._build_observation()
+        info = {
+            "match_time_s": self.match_time_s,
+            "interrupt": EventInterrupt.NONE.value,
+            "substeps_executed": 0,
+            "hero_phase": self.robots["blue_hero_engineer"].phase.value,
+            "sentry_posture": self.robots["blue_sentry"].posture.name.lower(),
+            "blue_control_score": self.blue_control_score,
+            "red_control_score": self.red_control_score,
+            "restricted_zone_violations": self.restricted_zone_violations,
+        }
+        return obs, info
+
+    def compute_heavy_unlock_time(self, team: str) -> float:
+        """RMUC 2027 V1.0.0 42mm unlock time: max(0, 300 - M/50 - 2*N/3)."""
+        if self.config.mining_end_s is not None:
+            return float(self.config.mining_end_s)
+        m_def = self.max_base_hp_deficit[team]
+        n_def = self.max_control_deficit[team]
+        return max(0.0, self.config.heavy_unlock_base_s - m_def / 50.0 - (2.0 * n_def) / 3.0)
+
+    def set_sentry_posture(self, team: str, posture: SentryPosture) -> bool:
+        """Switch sentry posture if off cooldown. Returns True if switched."""
+        sentry = self.robots[f"{team}_sentry"]
+        if not sentry.alive or sentry.posture == posture:
+            return False
+        if sentry.posture_cooldown_s > 0.0:
+            return False
+        sentry.posture = posture
+        sentry.posture_cooldown_s = self.config.posture_switch_cooldown_s
+        return True
+
+    def is_in_restricted_zone(self, team: str, x: float, y: float) -> bool:
+        """Check R56 (enemy base), R57 (enemy supply/assembly), and R64 (dart launch)."""
+        # R56: Enemy Base Restricted Zone
+        eb_x, eb_y = _semantic_anchor(self.arena, "enemy_base", team)
+        if math.hypot(x - eb_x, y - eb_y) < self.config.restricted_base_radius_m:
+            return True
+        # R57: Enemy Supply & Assembly Restricted Zone
+        es_x, es_y = _semantic_anchor(self.arena, "enemy_supply", team)
+        if math.hypot(x - es_x, y - es_y) < self.config.restricted_supply_radius_m:
+            return True
+        ew_x, ew_y = _semantic_anchor(self.arena, "enemy_workbench", team)
+        if math.hypot(x - ew_x, y - ew_y) < self.config.restricted_supply_radius_m:
+            return True
+        # R64: Both Dart Launch Station Restricted Zones
+        for d_name in ("dart_launch", "enemy_dart_launch"):
+            dx, dy = _semantic_anchor(self.arena, d_name, team)
+            if math.hypot(x - dx, y - dy) < self.config.restricted_dart_radius_m:
+                return True
+        return False
+
+    def _apply_safety_shield(self, team: str, tx: float, ty: float) -> Tuple[float, float]:
+        """Hard Safety Shield: redirect any target inside a restricted zone to safe ground."""
+        if not self.is_in_restricted_zone(team, tx, ty):
+            return (tx, ty)
+        # Pull target toward central highland until outside restricted zone & navigable
+        cx, cy = _semantic_anchor(self.arena, "central_highland", team)
+        dx, dy = cx - tx, cy - ty
+        dist = math.hypot(dx, dy)
+        if dist < 1e-6:
+            return (cx, cy)
+        ux, uy = dx / dist, dy / dist
+        for step in (2.0, 3.0, 4.0, 5.5):
+            nx, ny = tx + ux * step, ty + uy * step
+            if not self.is_in_restricted_zone(team, nx, ny) and _arena_is_passable(self.arena, nx, ny):
+                return (nx, ny)
+        return (cx, cy)
+
+    def _plan_waypoints(
+        self,
+        r: RobotState,
+        goal_xy: Tuple[float, float],
+    ) -> None:
+        """Fast cached A* waypoint planner (straight-line first, bucketed A* fallback)."""
+        gx, gy = self._apply_safety_shield(r.team, goal_xy[0], goal_xy[1])
+        r.target_xy = (gx, gy)
+
+        # If goal barely changed and we still have waypoints, keep following them
+        if (
+            r.waypoints
+            and math.hypot(gx - r.planned_goal_xy[0], gy - r.planned_goal_xy[1]) < 0.8
+        ):
+            return
+
+        r.planned_goal_xy = (gx, gy)
+        dist = math.hypot(gx - r.x, gy - r.y)
+        if dist < 0.5:
+            r.waypoints = [(gx, gy)]
+            return
+
+        # Fast path: straight-line collision check
+        if isinstance(self.arena, ArenaMap25D):
+            if self.arena.can_move((r.x, r.y), (gx, gy), step_m=0.25):
+                r.waypoints = [(gx, gy)]
+                return
+
+            # Bucketed A* cache (1.0 m grid buckets)
+            aid = id(self.arena)
+            cache = _ASTAR_CACHE.setdefault(aid, {})
+            key = (
+                int(round(r.x)),
+                int(round(r.y)),
+                int(round(gx)),
+                int(round(gy)),
+            )
+            cached = cache.get(key)
+            if cached is None:
+                p0 = _snap_to_navigable(self.arena, r.x, r.y)
+                p1 = _snap_to_navigable(self.arena, gx, gy)
+                raw_path = self.arena.astar_path(p0, p1)
+                if raw_path and len(raw_path) > 1:
+                    # Subsample every ~16 cells (0.8 m) for fast waypoint following
+                    sub = raw_path[::16]
+                    if sub[-1] != raw_path[-1]:
+                        sub.append(raw_path[-1])
+                    cached = sub
+                else:
+                    cached = [p1]
+                cache[key] = cached
+            r.waypoints = list(cached)
+        else:
+            r.waypoints = [(gx, gy)]
+
+    def _resolve_tactical_target(self, team: str, action: int) -> Tuple[float, float]:
+        act = TacticalAction(action)
+        # Posture actions keep the previous navigation target
+        if act in (
+            TacticalAction.SWITCH_POSTURE_ATTACK,
+            TacticalAction.SWITCH_POSTURE_DEFENSE,
+            TacticalAction.SWITCH_POSTURE_MOVE,
+        ):
+            act = TacticalAction(self._last_nav_action[team])
+        else:
+            self._last_nav_action[team] = int(act)
+
+        other = "red" if team == "blue" else "blue"
+        if act == TacticalAction.CONTEST_CENTRAL_BUFF:
+            raw = _semantic_anchor(self.arena, "central_highland", team)
+        elif act == TacticalAction.ESCORT_MINING_ROUTE:
+            ally_he = self.robots[f"{team}_hero_engineer"]
+            raw = (ally_he.x, ally_he.y) if ally_he.alive else _semantic_anchor(self.arena, "supply", team)
+        elif act == TacticalAction.HARASS_ENEMY_MINER:
+            enemy_he = self.robots[f"{other}_hero_engineer"]
+            raw = (
+                (enemy_he.x, enemy_he.y)
+                if enemy_he.alive
+                else _semantic_anchor(self.arena, "enemy_outpost", team)
+            )
+        elif act == TacticalAction.HOLD_TUNNEL_CHOKE:
+            raw = _semantic_anchor(self.arena, "tunnel_choke", team)
+        elif act == TacticalAction.SUPPORT_ALLY:
+            ally_std = self.robots[f"{team}_standard"]
+            raw = (
+                (ally_std.x, ally_std.y)
+                if ally_std.alive
+                else _semantic_anchor(self.arena, "central_highland", team)
+            )
+        elif act == TacticalAction.RETREAT_TO_SUPPLY:
+            raw = _semantic_anchor(self.arena, "supply", team)
+        elif act == TacticalAction.DEFEND_OUTPOST:
+            raw = _semantic_anchor(self.arena, "outpost", team)
+        else:
+            raw = _semantic_anchor(self.arena, "base", team)
+
+        return self._apply_safety_shield(team, raw[0], raw[1])
+
+    def _apply_sentry_action(self, team: str, action: int) -> None:
+        act = TacticalAction(action)
+        if act == TacticalAction.SWITCH_POSTURE_ATTACK:
+            self.set_sentry_posture(team, SentryPosture.ATTACK)
+        elif act == TacticalAction.SWITCH_POSTURE_DEFENSE:
+            self.set_sentry_posture(team, SentryPosture.DEFENSE)
+        elif act == TacticalAction.SWITCH_POSTURE_MOVE:
+            self.set_sentry_posture(team, SentryPosture.MOVE)
+
+        target = self._resolve_tactical_target(team, action)
+        self._plan_waypoints(self.robots[f"{team}_sentry"], target)
+
+    def _get_opponent_state_view(self) -> Dict[str, Any]:
+        """Structured state dictionary passed to opponent policies."""
+        return {
+            "match_time_s": self.match_time_s,
+            "arena": self.arena,
+            "robots": self.robots,
+            "central_buff_owner": self.central_buff_owner,
+            "red_outpost_hp": self.red_outpost_hp,
+            "blue_outpost_hp": self.blue_outpost_hp,
+            "red_base_hp": self.red_base_hp,
+            "blue_base_hp": self.blue_base_hp,
+            "blue_control_score": self.blue_control_score,
+            "red_control_score": self.red_control_score,
+            "position_owner": self.position_owner,
+            "enemy_obs": self.get_enemy_observation(),
+        }
+
+    def step(self, action: int) -> Tuple[np.ndarray, float, bool, bool, Dict[str, Any]]:
+        """Execute one 2 Hz high-level RL step (up to 12-13 physics substeps at 25 Hz)."""
+        if self.done:
+            return self._build_observation(), 0.0, True, False, {
+                "match_time_s": self.match_time_s,
+                "interrupt": EventInterrupt.NONE.value,
+                "substeps_executed": 0,
+                "restricted_zone_violations": self.restricted_zone_violations,
+            }
+
+        self._last_ego_action = int(action)
+        if self.opponent_policy is not None:
+            self._last_opp_action = int(self.opponent_policy(self._get_opponent_state_view()))
+        else:
+            self._last_opp_action = int(TacticalAction.CONTEST_CENTRAL_BUFF)
+
+        # Apply high-level actions & plan waypoints at 2 Hz decision boundary
+        self._apply_sentry_action("blue", self._last_ego_action)
+        self._apply_sentry_action("red", self._last_opp_action)
+
+        # Plan non-sentry robot waypoints at 2 Hz
+        for team in ("blue", "red"):
+            he = self.robots[f"{team}_hero_engineer"]
+            if he.alive:
+                if he.phase == HeroEngineerPhase.MINING:
+                    self._plan_waypoints(he, _semantic_anchor(self.arena, "supply", team))
+                elif he.phase == HeroEngineerPhase.MOUNTING_BARREL:
+                    self._plan_waypoints(he, _semantic_anchor(self.arena, "workbench", team))
+                else:
+                    self._plan_waypoints(he, _semantic_anchor(self.arena, "central_highland", team))
+            std = self.robots[f"{team}_standard"]
+            if std.alive:
+                self._plan_waypoints(std, _semantic_anchor(self.arena, "central_highland", team))
+
+        # Exact average 2 Hz stepping with 25 Hz physics (12 / 13 substeps alternating)
+        exact_substeps = self.config.decision_dt / self.config.physics_dt + self._substep_residual
+        n_substeps = max(1, int(math.floor(exact_substeps + 1e-9)))
+        self._substep_residual = exact_substeps - n_substeps
+
+        ego = self.robots["blue_sentry"]
+        start_ego_hp = ego.hp
+        start_enemy_alive = {
+            rid for rid, r in self.robots.items() if r.team == "red" and r.alive
+        }
+        start_blue_he_phase = self.robots["blue_hero_engineer"].phase
+        start_red_he_phase = self.robots["red_hero_engineer"].phase
+        start_red_hp_sum = sum(r.hp for r in self.robots.values() if r.team == "red")
+        start_blue_hp_sum = sum(r.hp for r in self.robots.values() if r.team == "blue")
+        start_blue_ctrl = self.blue_control_score
+        start_red_ctrl = self.red_control_score
+
+        interrupt = EventInterrupt.NONE
+        substeps_executed = 0
+
+        for _ in range(n_substeps):
+            self._physics_substep(self.config.physics_dt)
+            substeps_executed += 1
+
+            cur_blue_phase = self.robots["blue_hero_engineer"].phase
+            cur_red_phase = self.robots["red_hero_engineer"].phase
+            if cur_blue_phase != start_blue_he_phase or cur_red_phase != start_red_he_phase:
+                interrupt = EventInterrupt.PHASE_CHANGE
+                break
+
+            if (start_ego_hp - ego.hp) >= self.config.significant_damage_threshold:
+                interrupt = EventInterrupt.SIGNIFICANT_DAMAGE
+                break
+
+            cur_enemy_alive = {
+                rid for rid, r in self.robots.items() if r.team == "red" and r.alive
+            }
+            if len(cur_enemy_alive) < len(start_enemy_alive):
+                interrupt = EventInterrupt.TARGET_KILLED
+                break
+
+            cur_spotted = self._currently_spotted_enemies("blue")
+            if cur_spotted - self._last_spotted_enemies:
+                self._last_spotted_enemies = cur_spotted
+                interrupt = EventInterrupt.TARGET_SPOTTED
+                break
+            self._last_spotted_enemies = cur_spotted
+
+            if self._check_terminated():
+                break
+
+        terminated = self._check_terminated()
+        truncated = (not terminated) and (self.match_time_s >= self.config.match_duration_s)
+        self.done = terminated or truncated
+
+        # Shaped tactical reward
+        end_red_hp_sum = sum(r.hp for r in self.robots.values() if r.team == "red")
+        end_blue_hp_sum = sum(r.hp for r in self.robots.values() if r.team == "blue")
+        dmg_dealt = max(0.0, start_red_hp_sum - end_red_hp_sum)
+        dmg_taken = max(0.0, start_blue_hp_sum - end_blue_hp_sum)
+        ctrl_delta = (self.blue_control_score - start_blue_ctrl) - (
+            self.red_control_score - start_red_ctrl
+        )
+
+        reward = 0.01 * dmg_dealt - 0.008 * dmg_taken + 0.08 * ctrl_delta
+        if self.central_buff_owner == 1:
+            reward += 0.03
+        elif self.central_buff_owner == -1:
+            reward -= 0.02
+
+        if terminated:
+            if not self.robots["red_sentry"].alive or self.red_base_hp <= 0.0:
+                reward += 5.0
+            elif not ego.alive or self.blue_base_hp <= 0.0:
+                reward -= 5.0
+
+        obs = self._build_observation()
+        info = {
+            "match_time_s": self.match_time_s,
+            "interrupt": interrupt.value,
+            "substeps_executed": substeps_executed,
+            "hero_phase": self.robots["blue_hero_engineer"].phase.value,
+            "enemy_hero_phase": self.robots["red_hero_engineer"].phase.value,
+            "hero_assembly_level": self.robots["blue_hero_engineer"].assembly_level,
+            "sentry_posture": ego.posture.name.lower(),
+            "central_buff_owner": self.central_buff_owner,
+            "blue_mining_score": self.blue_mining_score,
+            "red_mining_score": self.red_mining_score,
+            "blue_control_score": self.blue_control_score,
+            "red_control_score": self.red_control_score,
+            "restricted_zone_violations": self.restricted_zone_violations,
+        }
+        return obs, float(reward), terminated, truncated, info
+
+    def _check_terminated(self) -> bool:
+        if not self.robots["blue_sentry"].alive:
+            return True
+        if not self.robots["red_sentry"].alive:
+            return True
+        if self.blue_base_hp <= 0.0 or self.red_base_hp <= 0.0:
+            return True
+        return False
+
+    def _update_heavy_robot_lifecycle(self, team: str, dt: float) -> None:
+        """RMUC 2027 V1.0.0 Merged Heavy Robot assembly, unlock, and mounting."""
+        he = self.robots[f"{team}_hero_engineer"]
+        if not he.alive:
+            return
+
+        # Track max historical deficits M and N
+        if team == "blue":
+            self.max_base_hp_deficit["blue"] = max(
+                self.max_base_hp_deficit["blue"], self.red_base_hp - self.blue_base_hp
+            )
+            self.max_control_deficit["blue"] = max(
+                self.max_control_deficit["blue"], self.red_control_score - self.blue_control_score
+            )
+        else:
+            self.max_base_hp_deficit["red"] = max(
+                self.max_base_hp_deficit["red"], self.blue_base_hp - self.red_base_hp
+            )
+            self.max_control_deficit["red"] = max(
+                self.max_control_deficit["red"], self.blue_control_score - self.red_control_score
+            )
+
+        if he.phase == HeroEngineerPhase.MINING:
+            sx, sy = _semantic_anchor(self.arena, "supply", team)
+            if math.hypot(he.x - sx, he.y - sy) < 2.2:
+                if team == "blue":
+                    self.blue_mining_score += dt
+                else:
+                    self.red_mining_score += dt
+                if he.assembly_level < 4:
+                    he.assembly_progress_s += dt * self._episode_assembly_speed_mult
+                    if he.assembly_progress_s >= self.config.heavy_assembly_level_duration_s:
+                        he.assembly_progress_s = 0.0
+                        he.assembly_level += 1
+                        # HP progression: 400 -> 450 -> 500 -> 600
+                        hp_table = {1: 450.0, 2: 500.0, 3: 600.0, 4: 600.0}
+                        new_max = hp_table[he.assembly_level]
+                        if new_max > he.max_hp:
+                            he.hp += new_max - he.max_hp
+                            he.max_hp = new_max
+
+            t_unlock = self.compute_heavy_unlock_time(team)
+            if he.assembly_level >= 3 or self.match_time_s >= t_unlock:
+                he.launcher_unlocked = True
+                he.phase = HeroEngineerPhase.MOUNTING_BARREL
+                he.mounting_progress_s = 0.0
+
+        elif he.phase == HeroEngineerPhase.MOUNTING_BARREL:
+            if self.config.mounting_barrel_end_s is not None:
+                if self.match_time_s >= self.config.mounting_barrel_end_s:
+                    he.phase = HeroEngineerPhase.COMBAT
+                    if he.max_hp < 600.0:
+                        he.hp += 600.0 - he.max_hp
+                        he.max_hp = 600.0
+            else:
+                wx, wy = _semantic_anchor(self.arena, "workbench", team)
+                if math.hypot(he.x - wx, he.y - wy) < 2.5:
+                    he.mounting_progress_s += dt
+                    if he.mounting_progress_s >= self.config.heavy_mount_duration_s:
+                        he.phase = HeroEngineerPhase.COMBAT
+                        if he.max_hp < 600.0:
+                            he.hp += 600.0 - he.max_hp
+                            he.max_hp = 600.0
+
+    def _sentry_posture_modifiers(self, sentry: RobotState) -> Tuple[float, float, float, float]:
+        """Return (speed_mult, cooling_mult, damage_taken_mult, shot_heat_mult) for sentry."""
+        p = sentry.posture
+        reinforced = sentry.reinforced_remaining_s[p] > 0.0
+        degraded = sentry.posture_time_s[p] > self.config.posture_degrade_threshold_s
+
+        if p == SentryPosture.ATTACK:
+            speed_m = 0.70
+            dmg_m = 1.25  # +25% vulnerability
+            if reinforced:
+                return (speed_m, 3.0, dmg_m, 0.0)  # 0 heat per shot
+            return (speed_m, 2.0 if degraded else 3.0, dmg_m, 1.0)
+
+        if p == SentryPosture.DEFENSE:
+            speed_m = 0.70
+            cool_m = 1.0 / 3.0
+            if reinforced:
+                return (speed_m, cool_m, 0.10, 1.0)  # 90% damage reduction
+            return (speed_m, cool_m, 0.75 if degraded else 0.50, 1.0)  # 50% (25% degraded)
+
+        # MOVE posture
+        cool_m = 1.0 / 3.0
+        dmg_m = 1.25  # +25% vulnerability
+        if reinforced:
+            return (1.35, cool_m, dmg_m, 1.0)
+        return (1.05 if degraded else 1.15, cool_m, dmg_m, 1.0)
+
+    def _update_battlefield_control(self, dt: float) -> None:
+        """RMUC 2027 V1.0.0 Battlefield Control Positions & Control Score."""
+        # Position anchor pairs
+        pos_points = {
+            "blue_outpost_pos": (
+                _semantic_anchor(self.arena, "outpost", "blue"),
+                _semantic_anchor(self.arena, "central_highland", "blue"),
+            ),
+            "red_outpost_pos": (
+                _semantic_anchor(self.arena, "outpost", "red"),
+                _semantic_anchor(self.arena, "central_highland", "red"),
+            ),
+            "blue_base_pos": (
+                _semantic_anchor(self.arena, "base", "blue"),
+                _semantic_anchor(self.arena, "fortress", "blue"),
+            ),
+            "red_base_pos": (
+                _semantic_anchor(self.arena, "base", "red"),
+                _semantic_anchor(self.arena, "fortress", "red"),
+            ),
+        }
+
+        for pos_name, pts in pos_points.items():
+            owner = self.position_owner[pos_name]
+            attacker = "red" if owner == "blue" else "blue"
+
+            owner_present = False
+            attacker_present = False
+            for r in self.robots.values():
+                if not r.alive:
+                    continue
+                if any(math.hypot(r.x - px, r.y - py) < 2.2 for px, py in pts):
+                    if r.team == owner:
+                        owner_present = True
+                    else:
+                        attacker_present = True
+
+            if attacker_present and not owner_present:
+                self.position_capture_progress_s[pos_name] += dt
+                if self.position_capture_progress_s[pos_name] >= self.config.capture_duration_s:
+                    self.position_owner[pos_name] = attacker
+                    self.position_full_control[pos_name] = False
+                    self.position_capture_progress_s[pos_name] = 0.0
+            elif not attacker_present:
+                self.position_capture_progress_s[pos_name] = max(
+                    0.0, self.position_capture_progress_s[pos_name] - dt
+                )
+            # If both present (contested): progress pauses
+
+        # Control Score accumulation:
+        # Both Outpost Positions -> +1 Control/s; Both Base Positions -> +3 Control/s
+        if (
+            self.position_owner["blue_outpost_pos"] == "blue"
+            and self.position_owner["red_outpost_pos"] == "blue"
+        ):
+            self.blue_control_score += self.config.outpost_control_rate_per_s * dt
+        elif (
+            self.position_owner["blue_outpost_pos"] == "red"
+            and self.position_owner["red_outpost_pos"] == "red"
+        ):
+            self.red_control_score += self.config.outpost_control_rate_per_s * dt
+
+        if (
+            self.position_owner["blue_base_pos"] == "blue"
+            and self.position_owner["red_base_pos"] == "blue"
+        ):
+            self.blue_control_score += self.config.base_control_rate_per_s * dt
+        elif (
+            self.position_owner["blue_base_pos"] == "red"
+            and self.position_owner["red_base_pos"] == "red"
+        ):
+            self.red_control_score += self.config.base_control_rate_per_s * dt
+
+        # Central buff owner indicator
+        cx, cy = _semantic_anchor(self.arena, "central_highland", "blue")
+        blue_on_buff = any(
+            r.alive and r.team == "blue" and math.hypot(r.x - cx, r.y - cy) < 2.2
+            for r in self.robots.values()
+        )
+        red_on_buff = any(
+            r.alive and r.team == "red" and math.hypot(r.x - cx, r.y - cy) < 2.2
+            for r in self.robots.values()
+        )
+        if blue_on_buff and not red_on_buff:
+            self.central_buff_owner = 1
+        elif red_on_buff and not blue_on_buff:
+            self.central_buff_owner = -1
+
+    def apply_base_damage(self, target_team: str, raw_damage: float) -> float:
+        """Apply damage to a team's base, respecting Full Outpost Control 100% defense."""
+        if self.position_full_control[f"{target_team}_outpost_pos"]:
+            return 0.0
+        dmg = max(0.0, float(raw_damage))
+        if target_team == "blue":
+            self.blue_base_hp = max(0.0, self.blue_base_hp - dmg)
+        else:
+            self.red_base_hp = max(0.0, self.red_base_hp - dmg)
+        return dmg
+
+    def _physics_substep(self, dt: float) -> None:
+        self.match_time_s += dt
+
+        # 0) Update Heavy Robot lifecycle for both teams
+        self._update_heavy_robot_lifecycle("blue", dt)
+        self._update_heavy_robot_lifecycle("red", dt)
+
+        # 1) Movement, posture timers, cooling, supply reload/heal
+        for rid in self._robot_order:
+            r = self.robots[rid]
+            if not r.alive:
+                r.vx = 0.0
+                r.vy = 0.0
+                continue
+
+            speed_mult = 1.0
+            cool_mult = 1.0
+            if r.role == "sentry":
+                r.posture_cooldown_s = max(0.0, r.posture_cooldown_s - dt)
+                r.posture_time_s[r.posture] += dt
+                if r.reinforced_remaining_s[r.posture] > 0.0:
+                    r.reinforced_remaining_s[r.posture] = max(
+                        0.0, r.reinforced_remaining_s[r.posture] - dt
+                    )
+                speed_mult, cool_mult, _, _ = self._sentry_posture_modifiers(r)
+
+            # Cooling & fire cooldown
+            r.heat = max(0.0, r.heat - r.cooling_per_s * cool_mult * dt)
+            r.fire_cooldown_s = max(0.0, r.fire_cooldown_s - dt)
+
+            # Overheat damage
+            if r.heat > r.max_heat:
+                r.hp = max(0.0, r.hp - 15.0 * dt)
+                if r.hp <= 0.0:
+                    r.alive = False
+                    continue
+
+            # Waypoint following (frozen while actively mounting at workbench)
+            mounting_frozen = (
+                r.role == "hero_engineer"
+                and r.phase == HeroEngineerPhase.MOUNTING_BARREL
+                and (
+                    self.config.mounting_barrel_end_s is not None
+                    or math.hypot(
+                        r.x - _semantic_anchor(self.arena, "workbench", r.team)[0],
+                        r.y - _semantic_anchor(self.arena, "workbench", r.team)[1],
+                    )
+                    < 2.0
+                )
+            )
+            if mounting_frozen:
+                r.vx, r.vy = 0.0, 0.0
+            else:
+                if r.waypoints:
+                    tx, ty = r.waypoints[0]
+                    if len(r.waypoints) > 1 and math.hypot(tx - r.x, ty - r.y) < 0.45:
+                        r.waypoints.pop(0)
+                        tx, ty = r.waypoints[0]
+                else:
+                    tx, ty = r.target_xy
+
+                dx, dy = tx - r.x, ty - r.y
+                dist = math.hypot(dx, dy)
+                if dist > 0.15:
+                    step_dist = min(dist, r.speed_mps * speed_mult * dt)
+                    nx = r.x + (dx / dist) * step_dist
+                    ny = r.y + (dy / dist) * step_dist
+                    if _arena_is_passable(self.arena, nx, ny) and not self.is_in_restricted_zone(
+                        r.team, nx, ny
+                    ):
+                        r.vx = (nx - r.x) / dt
+                        r.vy = (ny - r.y) / dt
+                        r.x, r.y = nx, ny
+                        r.z = _arena_elevation(self.arena, nx, ny)
+                    elif _arena_is_passable(self.arena, nx, r.y) and not self.is_in_restricted_zone(
+                        r.team, nx, r.y
+                    ):
+                        r.vx = (nx - r.x) / dt
+                        r.vy = 0.0
+                        r.x = nx
+                        r.z = _arena_elevation(self.arena, r.x, r.y)
+                    elif _arena_is_passable(self.arena, r.x, ny) and not self.is_in_restricted_zone(
+                        r.team, r.x, ny
+                    ):
+                        r.vx = 0.0
+                        r.vy = (ny - r.y) / dt
+                        r.y = ny
+                        r.z = _arena_elevation(self.arena, r.x, r.y)
+                    else:
+                        r.vx, r.vy = 0.0, 0.0
+                else:
+                    r.vx, r.vy = 0.0, 0.0
+
+            if self.is_in_restricted_zone(r.team, r.x, r.y):
+                self.restricted_zone_violations += 1
+
+            # Supply zone heal + ammo replenishment
+            sx, sy = _semantic_anchor(self.arena, "supply", r.team)
+            if math.hypot(r.x - sx, r.y - sy) < 2.0:
+                heal_rate = 0.10 * r.max_hp  # RMUC 2027: 10% Max HP/s
+                r.hp = min(r.max_hp, r.hp + heal_rate * dt)
+                if r.ammo < r.max_ammo:
+                    r.ammo = min(r.max_ammo, r.ammo + max(1, int(40 * dt)))
+
+        # 2) Combat / firing using per-robot independent RNG streams
+        for rid in self._robot_order:
+            shooter = self.robots[rid]
+            if not shooter.alive:
+                continue
+            if shooter.role == "hero_engineer" and shooter.phase != HeroEngineerPhase.COMBAT:
+                continue
+            if shooter.fire_cooldown_s > 0.0 or shooter.ammo <= 0:
+                continue
+
+            shot_heat_mult = 1.0
+            if shooter.role == "sentry":
+                _, _, _, shot_heat_mult = self._sentry_posture_modifiers(shooter)
+            shot_heat = shooter.heat_per_shot * shot_heat_mult
+            if shooter.heat + shot_heat > shooter.max_heat * 1.1:
+                continue
+
+            target = self._select_combat_target(shooter)
+            if target is None:
+                continue
+
+            rng = self._robot_rngs[rid]
+            dist = math.hypot(target.x - shooter.x, target.y - shooter.y)
+            elev_bonus = 0.05 if shooter.z > target.z + 0.2 else 0.0
+            base_hit = (0.85 - 0.05 * dist + elev_bonus) * self._episode_hit_prob_mult
+            hit_prob = float(np.clip(base_hit, 0.15, 0.92))
+
+            shooter.ammo -= 1
+            shooter.heat += shot_heat
+            shooter.fire_cooldown_s = shooter.fire_interval_s
+
+            if rng.random() < hit_prob:
+                dmg = shooter.damage_per_shot
+                # Target defense / vulnerability modifiers
+                if target.role == "sentry":
+                    _, _, dmg_mult, _ = self._sentry_posture_modifiers(target)
+                    dmg *= dmg_mult
+                elif (
+                    target.role == "hero_engineer"
+                    and target.phase != HeroEngineerPhase.COMBAT
+                    and self.match_time_s < self.config.heavy_early_defense_duration_s
+                ):
+                    # RMUC 2027 V1.0.0: Heavy Robot 50% defense buff in first 180s before 42mm
+                    dmg *= 0.50
+
+                target.hp = max(0.0, target.hp - dmg)
+                if target.hp <= 0.0:
+                    target.alive = False
+
+        # 3) Battlefield Control & Central Buff
+        self._update_battlefield_control(dt)
+
+    def _has_robot_los(self, a: RobotState, b: RobotState) -> bool:
+        sh = self.config.sensor_height_m
+        return _arena_has_los(self.arena, a.x, a.y, a.z + sh, b.x, b.y, b.z + sh)
+
+    def _select_combat_target(self, shooter: RobotState) -> Optional[RobotState]:
+        best: Optional[RobotState] = None
+        best_dist = self.config.engagement_range_m
+        for rid in self._robot_order:
+            other = self.robots[rid]
+            if not other.alive or other.team == shooter.team:
+                continue
+            dist = math.hypot(other.x - shooter.x, other.y - shooter.y)
+            if dist <= best_dist and self._has_robot_los(shooter, other):
+                best_dist = dist
+                best = other
+        return best
+
+    def _currently_spotted_enemies(self, team: str) -> set[str]:
+        ego = self.robots[f"{team}_sentry"]
+        if not ego.alive:
+            return set()
+        spotted: set[str] = set()
+        for rid, other in self.robots.items():
+            if other.team != team and other.alive:
+                if (
+                    math.hypot(other.x - ego.x, other.y - ego.y)
+                    <= self.config.engagement_range_m * 1.35
+                    and self._has_robot_los(ego, other)
+                ):
+                    spotted.add(rid)
+        return spotted
+
+    def _build_observation_for_team(self, team: str) -> np.ndarray:
+        """Build 99-dim relative/semantic observation vector from `team`'s sentry perspective."""
+        is_blue = team == "blue"
+        sign = 1.0 if is_blue else -1.0
+        ego_id = f"{team}_sentry"
+        ego = self.robots[ego_id]
+        w, h = _arena_dims(self.arena)
+        w = max(1.0, w)
+        h = max(1.0, h)
+
+        posture_oh = [
+            1.0 if ego.posture == SentryPosture.MOVE else 0.0,
+            1.0 if ego.posture == SentryPosture.ATTACK else 0.0,
+            1.0 if ego.posture == SentryPosture.DEFENSE else 0.0,
+        ]
+
+        ally_outpost_hp = self.blue_outpost_hp if is_blue else self.red_outpost_hp
+        enemy_outpost_hp = self.red_outpost_hp if is_blue else self.blue_outpost_hp
+        ally_base_hp = self.blue_base_hp if is_blue else self.red_base_hp
+        enemy_base_hp = self.red_base_hp if is_blue else self.blue_base_hp
+        ally_ctrl = self.blue_control_score if is_blue else self.red_control_score
+        enemy_ctrl = self.red_control_score if is_blue else self.blue_control_score
+
+        feats: List[float] = [
+            # Match clock
+            self.match_time_s / max(1.0, self.config.match_duration_s),
+            max(0.0, self.config.match_duration_s - self.match_time_s)
+            / max(1.0, self.config.match_duration_s),
+            # Ego state
+            ego.hp / ego.max_hp,
+            ego.heat / ego.max_heat,
+            ego.ammo / max(1, ego.max_ammo),
+            ego.z / 2.0,
+            sign * ego.vx / max(0.1, ego.speed_mps),
+            sign * ego.vy / max(0.1, ego.speed_mps),
+            *posture_oh,
+            ego.posture_cooldown_s / max(1.0, self.config.posture_switch_cooldown_s),
+            ego.reinforced_remaining_s[ego.posture]
+            / max(1.0, self.config.posture_reinforced_budget_s),
+            # Objective & Battlefield Control states
+            sign * float(self.central_buff_owner),
+            ally_outpost_hp / self.config.outpost_max_hp,
+            enemy_outpost_hp / self.config.outpost_max_hp,
+            ally_base_hp / self.config.base_max_hp,
+            enemy_base_hp / self.config.base_max_hp,
+            min(1.0, ally_ctrl / 200.0),
+            min(1.0, enemy_ctrl / 200.0),
+        ]
+
+        # Relative vectors to semantic anchors
+        for anchor_name in (
+            "central_highland",
+            "supply",
+            "outpost",
+            "fortress",
+            "base",
+            "tunnel_choke",
+            "workbench",
+            "enemy_outpost",
+        ):
+            ax, ay = _semantic_anchor(self.arena, anchor_name, team)
+            az = _arena_elevation(self.arena, ax, ay)
+            feats.extend([sign * (ax - ego.x) / w, sign * (ay - ego.y) / h, (az - ego.z) / 2.0])
+
+        # Relative unit states (ally units first, then enemy units, excluding ego)
+        if is_blue:
+            unit_order = [
+                "blue_hero_engineer",
+                "blue_standard",
+                "red_sentry",
+                "red_hero_engineer",
+                "red_standard",
+            ]
+        else:
+            unit_order = [
+                "red_hero_engineer",
+                "red_standard",
+                "blue_sentry",
+                "blue_hero_engineer",
+                "blue_standard",
+            ]
+
+        for rid in unit_order:
+            r = self.robots[rid]
+            visible = 1.0 if (r.alive and self._has_robot_los(ego, r)) else 0.0
+            phase_oh = [
+                1.0 if r.phase == HeroEngineerPhase.MINING else 0.0,
+                1.0 if r.phase == HeroEngineerPhase.MOUNTING_BARREL else 0.0,
+                1.0 if r.phase == HeroEngineerPhase.COMBAT else 0.0,
+            ]
+            feats.extend(
+                [
+                    1.0 if r.alive else 0.0,
+                    sign * (r.x - ego.x) / w,
+                    sign * (r.y - ego.y) / h,
+                    (r.z - ego.z) / 2.0,
+                    r.hp / r.max_hp,
+                    r.heat / r.max_heat,
+                    r.ammo / max(1, r.max_ammo),
+                    visible,
+                    *phase_oh,
+                ]
+            )
+
+        return np.asarray(feats, dtype=np.float32)
+
+    def _build_observation(self) -> np.ndarray:
+        """Build 99-dim relative/semantic observation vector from blue_sentry's perspective."""
+        return self._build_observation_for_team("blue")
+
+    def get_enemy_observation(self) -> np.ndarray:
+        """Build mirrored 99-dim observation vector from red_sentry's perspective."""
+        return self._build_observation_for_team("red")

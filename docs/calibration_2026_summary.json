@@ -1,0 +1,33 @@
+{
+  "source": "spdectide/code/spdectide_rescue_execution_20261207/sourced_attributes.py",
+  "rule_manual": "RoboMaster 2026 机甲大师超级对抗赛比赛规则手册V2.2.0（20260807）.pdf",
+  "archive_repo": "https://github.com/keilking66/spdectide-2026-archive",
+  "combat_calibration_2026": {
+    "raw_damage_17mm": 20,
+    "autonomous_max_hp": 400.0,
+    "autonomous_heat_limit": 260.0,
+    "initial_allowance_17mm": 300,
+    "heat_per_17mm_shot": 10.0,
+    "base_cooling_per_s": 30.0,
+    "physics_hz": 25,
+    "cooling_hz": 10,
+    "mobile_posture_factor": 0.3333333333333333,
+    "mobile_vulnerability": 0.25,
+    "occupancy_loss_delay_s": 2.0,
+    "central_highland_defense": 0.25,
+    "tunnel_defense": 0.50,
+    "tunnel_defense_duration_s": 10.0,
+    "tunnel_cooling_multiplier": 2.0,
+    "tunnel_cooling_duration_s": 120.0
+  },
+  "source_pages": {
+    "autonomous_profile": 31,
+    "raw_damage_17mm": 69,
+    "shot_heat_and_cooling_clock": 70,
+    "supply_heal_rate": 75,
+    "occupancy_loss_delay": 106,
+    "stacking_rounding_central_highland": 109,
+    "tunnel_traversal": 110,
+    "mobile_posture": 116
+  }
+}

@@ -1,0 +1,38 @@
+{
+  "schema": "rmuc2027.arena_25d.v1",
+  "source_mesh_npz": "/home/zwz666/rmuc2027_sentry_rl/assets/rmuc2027/field_meshes.npz",
+  "bounds_m": {
+    "x_min": -14.0,
+    "x_max": 14.0,
+    "y_min": -5.8756566,
+    "y_max": 9.1243434
+  },
+  "grid_shape": [
+    300,
+    560
+  ],
+  "resolution_m": 0.05,
+  "body_half_extent_m": 0.32,
+  "inflate_cells": 7,
+  "walkable_nz_min": 0.75,
+  "walkable_z_band_m": [
+    -0.05,
+    0.45
+  ],
+  "obs_z_band_m": [
+    0.06,
+    0.22
+  ],
+  "los_z_max_m": 2.4,
+  "parts_processed": 643,
+  "large_triangles_rasterized": 187240,
+  "stats": {
+    "total_cells": 168000,
+    "raw_occupied_cells": 3227,
+    "raw_occupied_ratio": 0.0192,
+    "nav_free_cells": 112805,
+    "nav_free_ratio": 0.6715,
+    "height_max_m": 2.4,
+    "height_p95_occupied_m": 1.8345
+  }
+}

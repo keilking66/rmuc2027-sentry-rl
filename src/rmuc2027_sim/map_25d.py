@@ -1,0 +1,699 @@
+"""RMUC 2027 2.5D navigation and line-of-sight (LOS) map module.
+
+Generates and loads a 5 cm resolution (300 x 560) 2.5D arena map from
+``field_meshes.npz`` (RMUC 2027 official CAD export):
+- Ground-level physical occupancy (filtering out overhead structures/braces so
+  tunnels and passages remain open while side baffles and walls are solid).
+- Square-body inflated navigation grid (default ``body_half_extent_m = 0.32``).
+- 2.5D heightfield (``height_m``) for 3D line-of-sight raycasting.
+- ``can_move(p0, p1)``, ``line_of_sight_3d(p0, p1, z_eye=0.45)``, and
+  ``astar_path(p0, p1)`` helpers.
+"""
+
+from __future__ import annotations
+
+import heapq
+import json
+import math
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Optional, Sequence, Tuple
+
+import numpy as np
+from scipy.ndimage import maximum_filter, minimum_filter
+
+# Official RMUC 2027 competition rectangle (28.0 m x 15.0 m)
+DEFAULT_X_MIN = -14.0
+DEFAULT_X_MAX = 14.0
+DEFAULT_Y_MIN = -5.8756566
+DEFAULT_Y_MAX = 9.1243434
+DEFAULT_RESOLUTION_M = 0.05  # 5 cm -> 300 rows (Y) x 560 cols (X)
+DEFAULT_BODY_HALF_EXTENT_M = 0.32
+
+# Vertical band (meters above local walkable surface z_walkable) for 2.5D terrain & obstacle extraction.
+# - Walkable surfaces (|n_z| > 0.75, slope < ~41 deg) within [-0.05, +0.45] m above floor_z
+#   define the driveable ground/ramp/highland surface z_walkable(x, y).
+# - Steep / non-walkable triangles (|n_z| <= 0.75) that intersect the robot lower-body
+#   clearance band [z_walkable + 0.06 m, z_walkable + 0.22 m] mark occupancy_raw.
+#   Measured tunnel anti-tipping crossbars start at >= 0.235 m above their walkable surface,
+#   so they are cleanly excluded while all grounded side baffles, walls, and curbs are solid.
+DEFAULT_WALKABLE_NZ_MIN = 0.75
+DEFAULT_WALKABLE_Z_MIN_M = -0.05
+DEFAULT_WALKABLE_Z_MAX_M = 0.45
+DEFAULT_OBS_Z_MIN_M = 0.06
+DEFAULT_OBS_Z_MAX_M = 0.22
+DEFAULT_LOS_Z_MAX_M = 2.40
+
+
+def _rasterize_floor_z(
+    vertices: np.ndarray,
+    faces: np.ndarray,
+    x_min: float,
+    y_min: float,
+    res: float,
+    rows: int,
+    cols: int,
+) -> np.ndarray:
+    """Compute local floor Z (meters) on the (rows, cols) grid from p00000."""
+    # Evaluate floor Z as a function of Y from top-surface vertices of p00000.
+    # The RMUC 2027 floor slopes symmetrically from the centerline (y ~= 1.6243)
+    # toward the two long sides. Using per-row max Z of p00000 vertices + linear
+    # interpolation across rows gives an exact, noise-free floor profile.
+    v = vertices
+    y_idx = np.floor((v[:, 1] - y_min) / res).astype(np.int32)
+    valid = (y_idx >= 0) & (y_idx < rows)
+    y_idx = y_idx[valid]
+    z_vals = v[valid, 2]
+
+    row_z = np.full(rows, -np.inf, dtype=np.float64)
+    np.maximum.at(row_z, y_idx, z_vals)
+
+    known = np.isfinite(row_z)
+    if not np.any(known):
+        raise ValueError("Floor mesh p00000 has no vertices within arena Y bounds.")
+    all_rows = np.arange(rows, dtype=np.float64)
+    row_z_interp = np.interp(all_rows, all_rows[known], row_z[known])
+    floor_z = np.broadcast_to(row_z_interp[:, None], (rows, cols)).astype(np.float32).copy()
+    return floor_z
+
+
+def _rasterize_walkable_large(
+    v0: np.ndarray,
+    v1: np.ndarray,
+    v2: np.ndarray,
+    x_min: float,
+    y_min: float,
+    res: float,
+    rows: int,
+    cols: int,
+    floor_z: np.ndarray,
+    walkable_z_min: float,
+    walkable_z_max: float,
+    los_z_max: float,
+    z_walkable: np.ndarray,
+    height_all: np.ndarray,
+) -> None:
+    """Rasterize large upward-facing / walkable triangles into z_walkable and height_all."""
+    for i in range(v0.shape[0]):
+        a, b, c = v0[i], v1[i], v2[i]
+        min_x = min(a[0], b[0], c[0])
+        max_x = max(a[0], b[0], c[0])
+        min_y = min(a[1], b[1], c[1])
+        max_y = max(a[1], b[1], c[1])
+
+        c0 = max(0, int(math.floor((min_x - x_min) / res)))
+        c1 = min(cols - 1, int(math.floor((max_x - x_min) / res)))
+        r0 = max(0, int(math.floor((min_y - y_min) / res)))
+        r1 = min(rows - 1, int(math.floor((max_y - y_min) / res)))
+        if c0 > c1 or r0 > r1:
+            continue
+
+        v0x, v0y = b[0] - a[0], b[1] - a[1]
+        v1x, v1y = c[0] - a[0], c[1] - a[1]
+        denom = v0x * v1y - v1x * v0y
+        if abs(denom) < 1e-10:
+            continue
+
+        xs = x_min + (np.arange(c0, c1 + 1, dtype=np.float64) + 0.5) * res
+        ys = y_min + (np.arange(r0, r1 + 1, dtype=np.float64) + 0.5) * res
+        gx, gy = np.meshgrid(xs, ys)
+
+        inv_denom = 1.0 / denom
+        dx = gx - a[0]
+        dy = gy - a[1]
+        u = (dx * v1y - v1x * dy) * inv_denom
+        v = (v0x * dy - dx * v0y) * inv_denom
+        inside = (u >= -1e-4) & (v >= -1e-4) & (u + v <= 1.0 + 1e-4)
+        if not np.any(inside):
+            continue
+
+        rr_rel, cc_rel = np.nonzero(inside)
+        rr = rr_rel + r0
+        cc = cc_rel + c0
+        z_interp = a[2] + u[inside] * (b[2] - a[2]) + v[inside] * (c[2] - a[2])
+        h = z_interp - floor_z[rr, cc]
+
+        walk_m = (h >= walkable_z_min) & (h <= walkable_z_max)
+        if np.any(walk_m):
+            np.maximum.at(z_walkable, (rr[walk_m], cc[walk_m]), np.maximum(0.0, h[walk_m]).astype(np.float32))
+
+        los_m = (h >= 0.06) & (h <= los_z_max)
+        if np.any(los_m):
+            np.maximum.at(height_all, (rr[los_m], cc[los_m]), h[los_m].astype(np.float32))
+
+
+def _rasterize_steep_large(
+    v0: np.ndarray,
+    v1: np.ndarray,
+    v2: np.ndarray,
+    x_min: float,
+    y_min: float,
+    res: float,
+    rows: int,
+    cols: int,
+    floor_z: np.ndarray,
+    z_walkable: np.ndarray,
+    obs_z_min: float,
+    obs_z_max: float,
+    los_z_max: float,
+    occupancy_raw: np.ndarray,
+    height_all: np.ndarray,
+) -> None:
+    """Rasterize large steep/non-walkable triangles against the lower-body clearance band."""
+    for i in range(v0.shape[0]):
+        a, b, c = v0[i], v1[i], v2[i]
+        min_x = min(a[0], b[0], c[0])
+        max_x = max(a[0], b[0], c[0])
+        min_y = min(a[1], b[1], c[1])
+        max_y = max(a[1], b[1], c[1])
+
+        c0 = max(0, int(math.floor((min_x - x_min) / res)))
+        c1 = min(cols - 1, int(math.floor((max_x - x_min) / res)))
+        r0 = max(0, int(math.floor((min_y - y_min) / res)))
+        r1 = min(rows - 1, int(math.floor((max_y - y_min) / res)))
+        if c0 > c1 or r0 > r1:
+            continue
+
+        v0x, v0y = b[0] - a[0], b[1] - a[1]
+        v1x, v1y = c[0] - a[0], c[1] - a[1]
+        denom = v0x * v1y - v1x * v0y
+        if abs(denom) < 1e-10:
+            # Vertical or degenerate triangle in XY: sample along its longest 2D edge
+            d_ab = (b[0] - a[0]) ** 2 + (b[1] - a[1]) ** 2
+            d_ac = (c[0] - a[0]) ** 2 + (c[1] - a[1]) ** 2
+            d_bc = (c[0] - b[0]) ** 2 + (c[1] - b[1]) ** 2
+            if d_ab >= d_ac and d_ab >= d_bc:
+                p_start, p_end = a, b
+            elif d_ac >= d_bc:
+                p_start, p_end = a, c
+            else:
+                p_start, p_end = b, c
+            dist = math.hypot(p_end[0] - p_start[0], p_end[1] - p_start[1])
+            n_steps = max(2, int(math.ceil(dist / (res * 0.5))) + 1)
+            ts = np.linspace(0.0, 1.0, n_steps)
+            px = p_start[0] + ts * (p_end[0] - p_start[0])
+            py = p_start[1] + ts * (p_end[1] - p_start[1])
+            pz_min = min(a[2], b[2], c[2])
+            pz_max = max(a[2], b[2], c[2])
+            cc = np.floor((px - x_min) / res).astype(np.int32)
+            rr = np.floor((py - y_min) / res).astype(np.int32)
+            m = (cc >= 0) & (cc < cols) & (rr >= 0) & (rr < rows)
+            rr, cc = rr[m], cc[m]
+            if rr.size == 0:
+                continue
+            fz = floor_z[rr, cc]
+            zw = z_walkable[rr, cc]
+            h_min = pz_min - fz
+            h_max = pz_max - fz
+            hit = (h_max >= zw + obs_z_min) & (h_min <= zw + obs_z_max)
+            if np.any(hit):
+                occupancy_raw[rr[hit], cc[hit]] = True
+            los_m = (h_max >= 0.06) & (h_max <= los_z_max)
+            if np.any(los_m):
+                np.maximum.at(height_all, (rr[los_m], cc[los_m]), h_max[los_m].astype(np.float32))
+            continue
+
+        xs = x_min + (np.arange(c0, c1 + 1, dtype=np.float64) + 0.5) * res
+        ys = y_min + (np.arange(r0, r1 + 1, dtype=np.float64) + 0.5) * res
+        gx, gy = np.meshgrid(xs, ys)
+
+        inv_denom = 1.0 / denom
+        dx = gx - a[0]
+        dy = gy - a[1]
+        u = (dx * v1y - v1x * dy) * inv_denom
+        v = (v0x * dy - dx * v0y) * inv_denom
+        inside = (u >= -1e-4) & (v >= -1e-4) & (u + v <= 1.0 + 1e-4)
+        if not np.any(inside):
+            continue
+
+        rr_rel, cc_rel = np.nonzero(inside)
+        rr = rr_rel + r0
+        cc = cc_rel + c0
+        z_interp = a[2] + u[inside] * (b[2] - a[2]) + v[inside] * (c[2] - a[2])
+        h = z_interp - floor_z[rr, cc]
+        zw = z_walkable[rr, cc]
+
+        hit = (h >= zw + obs_z_min) & (h <= zw + obs_z_max)
+        if np.any(hit):
+            occupancy_raw[rr[hit], cc[hit]] = True
+
+        los_m = (h >= 0.06) & (h <= los_z_max)
+        if np.any(los_m):
+            np.maximum.at(height_all, (rr[los_m], cc[los_m]), h[los_m].astype(np.float32))
+
+
+@dataclass
+class ArenaMap25D:
+    """2.5D navigation and line-of-sight map for RMUC 2027."""
+
+    x_min: float
+    x_max: float
+    y_min: float
+    y_max: float
+    resolution_m: float
+    body_half_extent_m: float
+    floor_z_m: np.ndarray        # (rows, cols) float32
+    occupancy_raw: np.ndarray    # (rows, cols) bool
+    nav_blocked: np.ndarray      # (rows, cols) bool
+    height_m: np.ndarray         # (rows, cols) float32
+    metadata: dict[str, Any]
+
+    @property
+    def rows(self) -> int:
+        return int(self.occupancy_raw.shape[0])
+
+    @property
+    def cols(self) -> int:
+        return int(self.occupancy_raw.shape[1])
+
+    def in_bounds(self, x: float, y: float) -> bool:
+        return self.x_min <= x < self.x_max and self.y_min <= y < self.y_max
+
+    def world_to_grid(self, x: float, y: float) -> Tuple[int, int]:
+        c = int(math.floor((x - self.x_min) / self.resolution_m))
+        r = int(math.floor((y - self.y_min) / self.resolution_m))
+        return r, c
+
+    def grid_to_world(self, r: int, c: int) -> Tuple[float, float]:
+        x = self.x_min + (c + 0.5) * self.resolution_m
+        y = self.y_min + (r + 0.5) * self.resolution_m
+        return float(x), float(y)
+
+    def is_navigable(self, x: float, y: float) -> bool:
+        r, c = self.world_to_grid(x, y)
+        if r < 0 or r >= self.rows or c < 0 or c >= self.cols:
+            return False
+        return not bool(self.nav_blocked[r, c])
+
+    def can_move(
+        self,
+        p0: Sequence[float],
+        p1: Sequence[float],
+        step_m: Optional[float] = None,
+    ) -> bool:
+        """Return True if the straight-line segment p0 -> p1 is collision-free on nav_blocked."""
+        x0, y0 = float(p0[0]), float(p0[1])
+        x1, y1 = float(p1[0]), float(p1[1])
+        if not self.is_navigable(x0, y0) or not self.is_navigable(x1, y1):
+            return False
+
+        dist = math.hypot(x1 - x0, y1 - y0)
+        if dist == 0.0:
+            return True
+
+        step = step_m if step_m is not None else self.resolution_m * 0.5
+        n_steps = max(1, int(math.ceil(dist / step)))
+        ts = np.linspace(0.0, 1.0, n_steps + 1)
+        xs = x0 + ts * (x1 - x0)
+        ys = y0 + ts * (y1 - y0)
+
+        cc = np.floor((xs - self.x_min) / self.resolution_m).astype(np.int32)
+        rr = np.floor((ys - self.y_min) / self.resolution_m).astype(np.int32)
+        if np.any((rr < 0) | (rr >= self.rows) | (cc < 0) | (cc >= self.cols)):
+            return False
+        return not bool(np.any(self.nav_blocked[rr, cc]))
+
+    def line_of_sight_3d(
+        self,
+        p0: Sequence[float],
+        p1: Sequence[float],
+        z_eye: float = 0.45,
+        z_target: Optional[float] = None,
+        step_m: Optional[float] = None,
+    ) -> bool:
+        """3D line-of-sight raycast against the 2.5D heightfield ``height_m``.
+
+        ``p0`` and ``p1`` may be 2D ``(x, y)`` (using ``z_eye`` / ``z_target``
+        above local floor) or 3D ``(x, y, z)`` (where ``z`` is height above
+        local floor).
+        """
+        x0, y0 = float(p0[0]), float(p0[1])
+        x1, y1 = float(p1[0]), float(p1[1])
+        z0 = float(p0[2]) if len(p0) >= 3 else float(z_eye)
+        z1 = float(p1[2]) if len(p1) >= 3 else (float(z_target) if z_target is not None else float(z_eye))
+
+        dist = math.hypot(x1 - x0, y1 - y0)
+        if dist == 0.0:
+            r, c = self.world_to_grid(x0, y0)
+            if r < 0 or r >= self.rows or c < 0 or c >= self.cols:
+                return False
+            return min(z0, z1) > float(self.height_m[r, c])
+
+        step = step_m if step_m is not None else self.resolution_m * 0.5
+        n_steps = max(2, int(math.ceil(dist / step)))
+        # Exclude exact endpoints only if needed? Check interior + endpoints.
+        ts = np.linspace(0.0, 1.0, n_steps + 1)
+        xs = x0 + ts * (x1 - x0)
+        ys = y0 + ts * (y1 - y0)
+        zs = z0 + ts * (z1 - z0)
+
+        cc = np.floor((xs - self.x_min) / self.resolution_m).astype(np.int32)
+        rr = np.floor((ys - self.y_min) / self.resolution_m).astype(np.int32)
+        if np.any((rr < 0) | (rr >= self.rows) | (cc < 0) | (cc >= self.cols)):
+            return False
+
+        terrain_h = self.height_m[rr, cc]
+        return not bool(np.any(terrain_h >= zs))
+
+    def astar_path(
+        self,
+        p0: Sequence[float],
+        p1: Sequence[float],
+    ) -> Optional[list[Tuple[float, float]]]:
+        """8-connected A* shortest path on ``nav_blocked``.
+
+        Returns a list of ``(x, y)`` world coordinates from ``p0`` to ``p1``,
+        or ``None`` if either endpoint is blocked or no path exists.
+        """
+        sr, sc = self.world_to_grid(float(p0[0]), float(p0[1]))
+        gr, gc = self.world_to_grid(float(p1[0]), float(p1[1]))
+
+        if not (0 <= sr < self.rows and 0 <= sc < self.cols):
+            return None
+        if not (0 <= gr < self.rows and 0 <= gc < self.cols):
+            return None
+        if self.nav_blocked[sr, sc] or self.nav_blocked[gr, gc]:
+            return None
+        if (sr, sc) == (gr, gc):
+            return [self.grid_to_world(sr, sc)]
+
+        blocked = self.nav_blocked
+        rows, cols = self.rows, self.cols
+        diag_cost = math.sqrt(2.0)
+        neighbors = (
+            (-1, 0, 1.0), (1, 0, 1.0), (0, -1, 1.0), (0, 1, 1.0),
+            (-1, -1, diag_cost), (-1, 1, diag_cost),
+            (1, -1, diag_cost), (1, 1, diag_cost),
+        )
+
+        g_score = np.full((rows, cols), np.inf, dtype=np.float64)
+        g_score[sr, sc] = 0.0
+        came_from: dict[Tuple[int, int], Tuple[int, int]] = {}
+        closed = np.zeros((rows, cols), dtype=bool)
+
+        def _h(r: int, c: int) -> float:
+            dr = abs(r - gr)
+            dc = abs(c - gc)
+            return (dr + dc) + (diag_cost - 2.0) * min(dr, dc)
+
+        open_heap: list[Tuple[float, float, int, int]] = [(_h(sr, sc), 0.0, sr, sc)]
+
+        while open_heap:
+            _, g_cur, r, c = heapq.heappop(open_heap)
+            if closed[r, c]:
+                continue
+            closed[r, c] = True
+
+            if r == gr and c == gc:
+                path_cells: list[Tuple[int, int]] = [(r, c)]
+                cur = (r, c)
+                while cur in came_from:
+                    cur = came_from[cur]
+                    path_cells.append(cur)
+                path_cells.reverse()
+                return [self.grid_to_world(pr, pc) for pr, pc in path_cells]
+
+            for dr, dc, step_cost in neighbors:
+                nr, nc = r + dr, c + dc
+                if nr < 0 or nr >= rows or nc < 0 or nc >= cols:
+                    continue
+                if closed[nr, nc] or blocked[nr, nc]:
+                    continue
+                # Prevent corner-cutting through diagonal gaps
+                if dr != 0 and dc != 0 and (blocked[r + dr, c] or blocked[r, c + dc]):
+                    continue
+                tentative_g = g_cur + step_cost
+                if tentative_g < g_score[nr, nc]:
+                    g_score[nr, nc] = tentative_g
+                    came_from[(nr, nc)] = (r, c)
+                    heapq.heappush(open_heap, (tentative_g + _h(nr, nc), tentative_g, nr, nc))
+
+        return None
+
+    def save(self, npz_path: Path | str, json_path: Optional[Path | str] = None) -> None:
+        npz_path = Path(npz_path)
+        npz_path.parent.mkdir(parents=True, exist_ok=True)
+        np.savez_compressed(
+            npz_path,
+            floor_z_m=self.floor_z_m.astype(np.float32),
+            occupancy_raw=self.occupancy_raw.astype(np.uint8),
+            nav_blocked=self.nav_blocked.astype(np.uint8),
+            height_m=self.height_m.astype(np.float32),
+            bounds=np.array(
+                [self.x_min, self.x_max, self.y_min, self.y_max, self.resolution_m, self.body_half_extent_m],
+                dtype=np.float64,
+            ),
+        )
+        if json_path is not None:
+            json_path = Path(json_path)
+            json_path.parent.mkdir(parents=True, exist_ok=True)
+            with open(json_path, "w", encoding="utf-8") as f:
+                json.dump(self.metadata, f, indent=2, ensure_ascii=False)
+
+    @classmethod
+    def load(cls, npz_path: Path | str, json_path: Optional[Path | str] = None) -> "ArenaMap25D":
+        npz_path = Path(npz_path)
+        data = np.load(npz_path)
+        bounds = data["bounds"]
+        x_min, x_max, y_min, y_max, res, half_ext = [float(v) for v in bounds]
+
+        meta: dict[str, Any] = {}
+        if json_path is None:
+            candidate = npz_path.with_suffix(".json")
+            if candidate.exists():
+                json_path = candidate
+        if json_path is not None and Path(json_path).exists():
+            with open(json_path, "r", encoding="utf-8") as f:
+                meta = json.load(f)
+
+        return cls(
+            x_min=x_min,
+            x_max=x_max,
+            y_min=y_min,
+            y_max=y_max,
+            resolution_m=res,
+            body_half_extent_m=half_ext,
+            floor_z_m=data["floor_z_m"].astype(np.float32),
+            occupancy_raw=data["occupancy_raw"].astype(bool),
+            nav_blocked=data["nav_blocked"].astype(bool),
+            height_m=data["height_m"].astype(np.float32),
+            metadata=meta,
+        )
+
+
+def build_map_25d(
+    mesh_npz_path: Path | str,
+    output_npz_path: Optional[Path | str] = None,
+    output_json_path: Optional[Path | str] = None,
+    x_min: float = DEFAULT_X_MIN,
+    x_max: float = DEFAULT_X_MAX,
+    y_min: float = DEFAULT_Y_MIN,
+    y_max: float = DEFAULT_Y_MAX,
+    resolution_m: float = DEFAULT_RESOLUTION_M,
+    body_half_extent_m: float = DEFAULT_BODY_HALF_EXTENT_M,
+    obs_z_min_m: float = DEFAULT_OBS_Z_MIN_M,
+    obs_z_max_m: float = DEFAULT_OBS_Z_MAX_M,
+    walkable_nz_min: float = DEFAULT_WALKABLE_NZ_MIN,
+    walkable_z_min_m: float = DEFAULT_WALKABLE_Z_MIN_M,
+    walkable_z_max_m: float = DEFAULT_WALKABLE_Z_MAX_M,
+    los_z_max_m: float = DEFAULT_LOS_Z_MAX_M,
+) -> ArenaMap25D:
+    """Build the 2.5D navigation & LOS map from ``field_meshes.npz``."""
+    mesh_npz_path = Path(mesh_npz_path)
+    cols = int(round((x_max - x_min) / resolution_m))
+    rows = int(round((y_max - y_min) / resolution_m))
+
+    data = np.load(mesh_npz_path)
+    part_ids = sorted({k.split("_")[0] for k in data.files if k.endswith("_vertices")})
+
+    if "p00000" not in part_ids:
+        raise ValueError("Expected floor mesh part 'p00000' in field_meshes.npz.")
+
+    floor_z = _rasterize_floor_z(
+        data["p00000_vertices"],
+        data["p00000_faces"],
+        x_min,
+        y_min,
+        resolution_m,
+        rows,
+        cols,
+    )
+
+    z_walkable = np.zeros((rows, cols), dtype=np.float32)
+    occupancy_raw = np.zeros((rows, cols), dtype=bool)
+    height_all = np.zeros((rows, cols), dtype=np.float32)
+
+    parts_processed = 0
+    large_tris_total = 0
+
+    # Cache per-part triangle arrays for the two geometry passes
+    active_parts: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
+    for pid in part_ids:
+        if pid == "p00000":
+            continue
+        verts = data[f"{pid}_vertices"]
+        faces = data[f"{pid}_faces"]
+        if verts.size == 0 or faces.size == 0:
+            continue
+
+        # Quick AABB reject against arena XY bounds
+        vmin = verts.min(axis=0)
+        vmax = verts.max(axis=0)
+        if vmax[0] < x_min or vmin[0] > x_max or vmax[1] < y_min or vmin[1] > y_max:
+            continue
+
+        parts_processed += 1
+        v0 = verts[faces[:, 0]]
+        v1 = verts[faces[:, 1]]
+        v2 = verts[faces[:, 2]]
+        normals = np.cross(v1 - v0, v2 - v0)
+        norm_len = np.linalg.norm(normals, axis=1)
+        abs_nz = np.abs(normals[:, 2] / np.maximum(norm_len, 1e-12))
+        active_parts.append((v0, v1, v2, abs_nz))
+
+    # Pass 1: Compute walkable ground/ramp/highland surface z_walkable(x, y)
+    # from upward/flat triangles (|n_z| > walkable_nz_min) within [walkable_z_min_m, walkable_z_max_m].
+    for v0, v1, v2, abs_nz in active_parts:
+        walk_mask = abs_nz > walkable_nz_min
+        if not np.any(walk_mask):
+            continue
+        w0, w1, w2 = v0[walk_mask], v1[walk_mask], v2[walk_mask]
+
+        # Fast vectorized centroid rasterization for small triangles
+        cen = (w0 + w1 + w2) / 3.0
+        cc = np.floor((cen[:, 0] - x_min) / resolution_m).astype(np.int32)
+        rr = np.floor((cen[:, 1] - y_min) / resolution_m).astype(np.int32)
+        in_xy = (cc >= 0) & (cc < cols) & (rr >= 0) & (rr < rows)
+        if np.any(in_xy):
+            rr_v, cc_v = rr[in_xy], cc[in_xy]
+            h_v = cen[in_xy, 2] - floor_z[rr_v, cc_v]
+            wm = (h_v >= walkable_z_min_m) & (h_v <= walkable_z_max_m)
+            if np.any(wm):
+                np.maximum.at(z_walkable, (rr_v[wm], cc_v[wm]), np.maximum(0.0, h_v[wm]).astype(np.float32))
+            lm = (h_v >= 0.06) & (h_v <= los_z_max_m)
+            if np.any(lm):
+                np.maximum.at(height_all, (rr_v[lm], cc_v[lm]), h_v[lm].astype(np.float32))
+
+        span_x = np.maximum(np.maximum(w0[:, 0], w1[:, 0]), w2[:, 0]) - np.minimum(np.minimum(w0[:, 0], w1[:, 0]), w2[:, 0])
+        span_y = np.maximum(np.maximum(w0[:, 1], w1[:, 1]), w2[:, 1]) - np.minimum(np.minimum(w0[:, 1], w1[:, 1]), w2[:, 1])
+        large = (span_x > resolution_m) | (span_y > resolution_m)
+        if np.any(large):
+            large_tris_total += int(np.count_nonzero(large))
+            _rasterize_walkable_large(
+                w0[large], w1[large], w2[large],
+                x_min, y_min, resolution_m, rows, cols,
+                floor_z, walkable_z_min_m, walkable_z_max_m, los_z_max_m,
+                z_walkable, height_all,
+            )
+
+    # Pass 2: Compute occupancy_raw ONLY from steep / non-walkable triangles (|n_z| <= walkable_nz_min)
+    # that intersect the robot lower-body vertical clearance band [z_walkable + obs_z_min_m, z_walkable + obs_z_max_m].
+    for v0, v1, v2, abs_nz in active_parts:
+        steep_mask = abs_nz <= walkable_nz_min
+        if not np.any(steep_mask):
+            continue
+        s0, s1, s2 = v0[steep_mask], v1[steep_mask], v2[steep_mask]
+
+        # Fast vectorized rasterization for small steep triangles
+        cen = (s0 + s1 + s2) / 3.0
+        cc = np.floor((cen[:, 0] - x_min) / resolution_m).astype(np.int32)
+        rr = np.floor((cen[:, 1] - y_min) / resolution_m).astype(np.int32)
+        in_xy = (cc >= 0) & (cc < cols) & (rr >= 0) & (rr < rows)
+        if np.any(in_xy):
+            rr_v, cc_v = rr[in_xy], cc[in_xy]
+            fz = floor_z[rr_v, cc_v]
+            zw = z_walkable[rr_v, cc_v]
+            z_min = np.minimum(np.minimum(s0[in_xy, 2], s1[in_xy, 2]), s2[in_xy, 2]) - fz
+            z_max = np.maximum(np.maximum(s0[in_xy, 2], s1[in_xy, 2]), s2[in_xy, 2]) - fz
+            hit = (z_max >= zw + obs_z_min_m) & (z_min <= zw + obs_z_max_m)
+            if np.any(hit):
+                occupancy_raw[rr_v[hit], cc_v[hit]] = True
+            lm = (z_max >= 0.06) & (z_max <= los_z_max_m)
+            if np.any(lm):
+                np.maximum.at(height_all, (rr_v[lm], cc_v[lm]), z_max[lm].astype(np.float32))
+
+        span_x = np.maximum(np.maximum(s0[:, 0], s1[:, 0]), s2[:, 0]) - np.minimum(np.minimum(s0[:, 0], s1[:, 0]), s2[:, 0])
+        span_y = np.maximum(np.maximum(s0[:, 1], s1[:, 1]), s2[:, 1]) - np.minimum(np.minimum(s0[:, 1], s1[:, 1]), s2[:, 1])
+        large = (span_x > resolution_m) | (span_y > resolution_m)
+        if np.any(large):
+            large_tris_total += int(np.count_nonzero(large))
+            _rasterize_steep_large(
+                s0[large], s1[large], s2[large],
+                x_min, y_min, resolution_m, rows, cols,
+                floor_z, z_walkable, obs_z_min_m, obs_z_max_m, los_z_max_m,
+                occupancy_raw, height_all,
+            )
+
+    # 2.5D heightfield for 3D LOS:
+    # Keep full height_all on ground-connected obstacles, and terrain z_walkable
+    # on walkable platforms/ramps/floor so overhead tunnel crossbars do not block LOS.
+    height_m = np.where(occupancy_raw, height_all, z_walkable).astype(np.float32)
+
+    # Square-body inflation for navigation grid
+    inflate_cells = int(math.ceil(body_half_extent_m / resolution_m))
+    kernel_size = 2 * inflate_cells + 1
+    nav_blocked = maximum_filter(occupancy_raw, size=kernel_size, mode="constant", cval=True)
+
+    # Also enforce perimeter boundary margin so the full robot envelope stays in bounds
+    if inflate_cells > 0:
+        nav_blocked[:inflate_cells, :] = True
+        nav_blocked[-inflate_cells:, :] = True
+        nav_blocked[:, :inflate_cells] = True
+        nav_blocked[:, -inflate_cells:] = True
+
+    metadata: dict[str, Any] = {
+        "schema": "rmuc2027.arena_25d.v1",
+        "source_mesh_npz": str(mesh_npz_path),
+        "bounds_m": {"x_min": x_min, "x_max": x_max, "y_min": y_min, "y_max": y_max},
+        "grid_shape": [rows, cols],
+        "resolution_m": resolution_m,
+        "body_half_extent_m": body_half_extent_m,
+        "inflate_cells": inflate_cells,
+        "walkable_nz_min": walkable_nz_min,
+        "walkable_z_band_m": [walkable_z_min_m, walkable_z_max_m],
+        "obs_z_band_m": [obs_z_min_m, obs_z_max_m],
+        "los_z_max_m": los_z_max_m,
+        "parts_processed": parts_processed,
+        "large_triangles_rasterized": large_tris_total,
+        "stats": {
+            "total_cells": int(rows * cols),
+            "raw_occupied_cells": int(np.count_nonzero(occupancy_raw)),
+            "raw_occupied_ratio": round(float(np.mean(occupancy_raw)), 4),
+            "nav_free_cells": int(np.count_nonzero(~nav_blocked)),
+            "nav_free_ratio": round(float(np.mean(~nav_blocked)), 4),
+            "height_max_m": round(float(np.max(height_m)), 4),
+            "height_p95_occupied_m": round(
+                float(np.percentile(height_m[occupancy_raw], 95)) if np.any(occupancy_raw) else 0.0,
+                4,
+            ),
+        },
+    }
+
+    arena = ArenaMap25D(
+        x_min=x_min,
+        x_max=x_max,
+        y_min=y_min,
+        y_max=y_max,
+        resolution_m=resolution_m,
+        body_half_extent_m=body_half_extent_m,
+        floor_z_m=floor_z,
+        occupancy_raw=occupancy_raw,
+        nav_blocked=nav_blocked,
+        height_m=height_m,
+        metadata=metadata,
+    )
+
+    if output_npz_path is not None:
+        arena.save(output_npz_path, output_json_path)
+
+    return arena
+
+
+if __name__ == "__main__":
+    base = Path("/home/zwz666/rmuc2027_sentry_rl/assets/rmuc2027")
+    arena = build_map_25d(
+        mesh_npz_path=base / "field_meshes.npz",
+        output_npz_path=base / "arena_25d_v1.npz",
+        output_json_path=base / "arena_25d_v1.json",
+    )
+    print(json.dumps(arena.metadata, indent=2, ensure_ascii=False))
