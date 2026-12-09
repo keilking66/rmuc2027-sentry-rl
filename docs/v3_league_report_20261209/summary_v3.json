@@ -1,0 +1,414 @@
+{
+  "v3_nominal_120ep": {
+    "overall_win_rate": 0.8916666666666667,
+    "overall_survival_rate": 0.875,
+    "overall_mean_return": 16.324759999999973,
+    "overall_mean_control_diff": 41.60433333333216,
+    "overall_mean_mining_diff": 0.08333333333333333,
+    "total_violations": 0,
+    "per_style": {
+      "rush": {
+        "win_rate": 1.0,
+        "survival_rate": 1.0,
+        "mean_return": 9.303959999999993,
+        "mean_control_diff": 0.0,
+        "mean_mining_diff": 0.5,
+        "violations": 0
+      },
+      "kite": {
+        "win_rate": 1.0,
+        "survival_rate": 1.0,
+        "mean_return": 13.205899999999996,
+        "mean_control_diff": 0.0,
+        "mean_mining_diff": 0.0,
+        "violations": 0
+      },
+      "miner_focus": {
+        "win_rate": 1.0,
+        "survival_rate": 1.0,
+        "mean_return": 9.9092,
+        "mean_control_diff": 0.0,
+        "mean_mining_diff": 0.0,
+        "violations": 0
+      },
+      "defend": {
+        "win_rate": 0.75,
+        "survival_rate": 0.3,
+        "mean_return": 20.615939999999867,
+        "mean_control_diff": 137.44799999999555,
+        "mean_mining_diff": 0.0,
+        "violations": 0
+      },
+      "aggressive_miner_escort": {
+        "win_rate": 1.0,
+        "survival_rate": 1.0,
+        "mean_return": 28.10729999999998,
+        "mean_control_diff": 135.3479999999982,
+        "mean_mining_diff": 0.0,
+        "violations": 0
+      },
+      "posture_counter": {
+        "win_rate": 0.6,
+        "survival_rate": 0.95,
+        "mean_return": 16.806259999999998,
+        "mean_control_diff": -23.170000000000822,
+        "mean_mining_diff": 0.0,
+        "violations": 0
+      }
+    },
+    "phase_counts": {
+      "mining": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "mounting_barrel": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "combat": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ]
+    }
+  },
+  "v3_domain_rand_noise_120ep": {
+    "overall_win_rate": 0.9666666666666667,
+    "overall_survival_rate": 0.8333333333333334,
+    "overall_mean_return": 15.91919666666663,
+    "overall_mean_control_diff": 49.45099999999867,
+    "overall_mean_mining_diff": 0.016666666666666666,
+    "total_violations": 0,
+    "per_style": {
+      "rush": {
+        "win_rate": 1.0,
+        "survival_rate": 1.0,
+        "mean_return": 9.424399999999999,
+        "mean_control_diff": 0.0,
+        "mean_mining_diff": 0.1,
+        "violations": 0
+      },
+      "kite": {
+        "win_rate": 1.0,
+        "survival_rate": 1.0,
+        "mean_return": 11.543319999999998,
+        "mean_control_diff": 0.02000000000000001,
+        "mean_mining_diff": 0.1,
+        "violations": 0
+      },
+      "miner_focus": {
+        "win_rate": 1.0,
+        "survival_rate": 1.0,
+        "mean_return": 9.215079999999997,
+        "mean_control_diff": 0.0,
+        "mean_mining_diff": -0.1,
+        "violations": 0
+      },
+      "defend": {
+        "win_rate": 0.95,
+        "survival_rate": 0.2,
+        "mean_return": 24.54125999999973,
+        "mean_control_diff": 176.55799999999388,
+        "mean_mining_diff": 0.0,
+        "violations": 0
+      },
+      "aggressive_miner_escort": {
+        "win_rate": 1.0,
+        "survival_rate": 0.9,
+        "mean_return": 26.400959999999998,
+        "mean_control_diff": 124.55399999999872,
+        "mean_mining_diff": 0.0,
+        "violations": 0
+      },
+      "posture_counter": {
+        "win_rate": 0.85,
+        "survival_rate": 0.9,
+        "mean_return": 14.390160000000055,
+        "mean_control_diff": -4.42600000000057,
+        "mean_mining_diff": 0.0,
+        "violations": 0
+      }
+    },
+    "phase_counts": {
+      "mining": [
+        3,
+        450,
+        253,
+        1579,
+        136,
+        12526,
+        1,
+        209,
+        4873,
+        5234,
+        1
+      ],
+      "mounting_barrel": [
+        0,
+        0,
+        0,
+        47,
+        0,
+        447,
+        0,
+        0,
+        4,
+        7,
+        0
+      ],
+      "combat": [
+        0,
+        12,
+        0,
+        11,
+        18,
+        659,
+        0,
+        0,
+        2,
+        905,
+        0
+      ]
+    }
+  },
+  "v2_seedB_nominal_120ep": {
+    "overall_win_rate": 0.9333333333333333,
+    "overall_survival_rate": 0.75,
+    "overall_mean_return": 12.58872,
+    "overall_mean_control_diff": 49.795333333332856,
+    "overall_mean_mining_diff": 0.0,
+    "total_violations": 0,
+    "per_style": {
+      "rush": {
+        "win_rate": 1.0,
+        "survival_rate": 1.0,
+        "mean_return": 8.209819999999992,
+        "mean_control_diff": -0.40600000000000025,
+        "mean_mining_diff": 0.0,
+        "violations": 0
+      },
+      "kite": {
+        "win_rate": 1.0,
+        "survival_rate": 1.0,
+        "mean_return": 10.023139999999982,
+        "mean_control_diff": 1.604000000000001,
+        "mean_mining_diff": 0.0,
+        "violations": 0
+      },
+      "miner_focus": {
+        "win_rate": 1.0,
+        "survival_rate": 1.0,
+        "mean_return": 8.09444,
+        "mean_control_diff": 0.0,
+        "mean_mining_diff": 0.0,
+        "violations": 0
+      },
+      "defend": {
+        "win_rate": 0.85,
+        "survival_rate": 0.2,
+        "mean_return": 18.417360000000137,
+        "mean_control_diff": 140.0540000000003,
+        "mean_mining_diff": 0.0,
+        "violations": 0
+      },
+      "aggressive_miner_escort": {
+        "win_rate": 1.0,
+        "survival_rate": 0.65,
+        "mean_return": 24.78277999999991,
+        "mean_control_diff": 138.16799999999716,
+        "mean_mining_diff": 0.0,
+        "violations": 0
+      },
+      "posture_counter": {
+        "win_rate": 0.75,
+        "survival_rate": 0.65,
+        "mean_return": 6.0047799999999905,
+        "mean_control_diff": 19.351999999999695,
+        "mean_mining_diff": 0.0,
+        "violations": 0
+      }
+    },
+    "phase_counts": {
+      "mining": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "mounting_barrel": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "combat": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ]
+    }
+  },
+  "v2_seedB_domain_rand_noise_120ep": {
+    "overall_win_rate": 0.9666666666666667,
+    "overall_survival_rate": 0.6916666666666667,
+    "overall_mean_return": 14.066573333333281,
+    "overall_mean_control_diff": 62.76166666666524,
+    "overall_mean_mining_diff": -0.016666666666666666,
+    "total_violations": 0,
+    "per_style": {
+      "rush": {
+        "win_rate": 1.0,
+        "survival_rate": 1.0,
+        "mean_return": 8.440099999999992,
+        "mean_control_diff": -0.05000000000000001,
+        "mean_mining_diff": -0.1,
+        "violations": 0
+      },
+      "kite": {
+        "win_rate": 1.0,
+        "survival_rate": 1.0,
+        "mean_return": 9.63331999999999,
+        "mean_control_diff": 0.8699999999999996,
+        "mean_mining_diff": 0.0,
+        "violations": 0
+      },
+      "miner_focus": {
+        "win_rate": 1.0,
+        "survival_rate": 1.0,
+        "mean_return": 7.840259999999999,
+        "mean_control_diff": 0.0,
+        "mean_mining_diff": 0.0,
+        "violations": 0
+      },
+      "defend": {
+        "win_rate": 1.0,
+        "survival_rate": 0.3,
+        "mean_return": 19.003179999999844,
+        "mean_control_diff": 134.9979999999964,
+        "mean_mining_diff": 0.0,
+        "violations": 0
+      },
+      "aggressive_miner_escort": {
+        "win_rate": 1.0,
+        "survival_rate": 0.35,
+        "mean_return": 26.55943999999988,
+        "mean_control_diff": 174.75799999999634,
+        "mean_mining_diff": 0.0,
+        "violations": 0
+      },
+      "posture_counter": {
+        "win_rate": 0.8,
+        "survival_rate": 0.5,
+        "mean_return": 12.923139999999975,
+        "mean_control_diff": 65.9939999999987,
+        "mean_mining_diff": 0.0,
+        "violations": 0
+      }
+    },
+    "phase_counts": {
+      "mining": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "mounting_barrel": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "combat": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ]
+    }
+  },
+  "h2h_v3_vs_v2_seedA_40ep": {
+    "a_wins": 23,
+    "b_wins": 17,
+    "a_win_rate": 0.575,
+    "mean_ctrl_diff_a_minus_b": -70.22599999999781,
+    "mean_mine_diff_a_minus_b": 0.0
+  },
+  "h2h_v3_vs_v2_seedB_40ep": {
+    "a_wins": 19,
+    "b_wins": 21,
+    "a_win_rate": 0.475,
+    "mean_ctrl_diff_a_minus_b": -39.723999999997304,
+    "mean_mine_diff_a_minus_b": 0.0
+  },
+  "torchscript_path": "/home/zwz666/rmuc2027_sentry_rl/outputs/v3_final_export/sentry_policy_2027_v3.ts.pt",
+  "torchscript_avg_latency_ms": 0.028
+}

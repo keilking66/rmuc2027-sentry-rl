@@ -9,7 +9,14 @@ import numpy as np
 
 from .env import HeroEngineerPhase, SentryPosture, TacticalAction
 
-OPPONENT_STYLES: Tuple[str, ...] = ("rush", "kite", "miner_focus", "defend")
+OPPONENT_STYLES: Tuple[str, ...] = (
+    "rush",
+    "kite",
+    "miner_focus",
+    "defend",
+    "aggressive_miner_escort",
+    "posture_counter",
+)
 
 
 class OpponentPolicy(Protocol):
@@ -20,7 +27,7 @@ class OpponentPolicy(Protocol):
 
 
 class ScriptedOpponent:
-    """Rule-based tactical opponent supporting 4 distinct RMUC 2027 playstyles."""
+    """Rule-based tactical opponent supporting 6 distinct RMUC 2027 playstyles."""
 
     def __init__(self, style: str) -> None:
         if style not in OPPONENT_STYLES:
@@ -80,6 +87,85 @@ class ScriptedOpponent:
             if red_he.alive and red_he.phase == HeroEngineerPhase.MINING:
                 return int(TacticalAction.ESCORT_MINING_ROUTE)
             return int(TacticalAction.CONTEST_CENTRAL_BUFF)
+
+        if self.style == "aggressive_miner_escort":
+            can_switch = red_sentry.posture_cooldown_s <= 0.0
+            # Phase 1: Actively escort own Heavy Robot during MINING
+            if red_he.alive and red_he.phase == HeroEngineerPhase.MINING:
+                if can_switch and dist_to_blue_sentry < 8.0:
+                    if hp_ratio < 0.55 and red_sentry.posture != SentryPosture.DEFENSE:
+                        return int(TacticalAction.SWITCH_POSTURE_DEFENSE)
+                    if hp_ratio >= 0.55 and red_sentry.posture != SentryPosture.ATTACK:
+                        return int(TacticalAction.SWITCH_POSTURE_ATTACK)
+                return int(TacticalAction.ESCORT_MINING_ROUTE)
+
+            # Phase 2: Harass enemy Heavy Robot during MOUNTING_BARREL
+            if (
+                (red_he.alive and red_he.phase == HeroEngineerPhase.MOUNTING_BARREL)
+                or (blue_he.alive and blue_he.phase == HeroEngineerPhase.MOUNTING_BARREL)
+            ):
+                if can_switch and dist_to_blue_sentry < 8.5:
+                    if hp_ratio < 0.50 and red_sentry.posture != SentryPosture.DEFENSE:
+                        return int(TacticalAction.SWITCH_POSTURE_DEFENSE)
+                    if hp_ratio >= 0.50 and red_sentry.posture != SentryPosture.ATTACK:
+                        return int(TacticalAction.SWITCH_POSTURE_ATTACK)
+                return int(TacticalAction.HARASS_ENEMY_MINER)
+
+            # Phase 3 (COMBAT / fallback): Contest central buff / outpost with Defense/Attack switching
+            if can_switch and dist_to_blue_sentry < 9.0:
+                if hp_ratio < 0.50 and red_sentry.posture != SentryPosture.DEFENSE:
+                    return int(TacticalAction.SWITCH_POSTURE_DEFENSE)
+                if hp_ratio >= 0.50 and red_sentry.posture != SentryPosture.ATTACK:
+                    return int(TacticalAction.SWITCH_POSTURE_ATTACK)
+            if state_view["central_buff_owner"] != -1:
+                return int(TacticalAction.CONTEST_CENTRAL_BUFF)
+            pos_owner = state_view.get("position_owner", {})
+            if state_view["red_outpost_hp"] > 0.0 and (
+                pos_owner.get("red_outpost_pos", "red") != "red" or dist_to_blue_sentry < 9.0
+            ):
+                return int(TacticalAction.DEFEND_OUTPOST)
+            return int(TacticalAction.CONTEST_CENTRAL_BUFF)
+
+        if self.style == "posture_counter":
+            match_time_s = float(state_view.get("match_time_s", 0.0))
+            last_dmg_t = float(getattr(red_sentry, "last_damaged_time_s", -1e9))
+            taking_fire = (match_time_s - last_dmg_t) < 1.0
+
+            enemy_obs = state_view.get("enemy_obs")
+            has_obs_vis = enemy_obs is not None and len(enemy_obs) >= 96
+            enemy_visible = False
+            for rid, vis_idx in (
+                ("blue_sentry", 73),
+                ("blue_hero_engineer", 84),
+                ("blue_standard", 95),
+            ):
+                er = robots.get(rid)
+                if er is None or not er.alive:
+                    continue
+                d = math.hypot(red_sentry.x - er.x, red_sentry.y - er.y)
+                if d <= 9.5 and (float(enemy_obs[vis_idx]) > 0.5 if has_obs_vis else d <= 8.5):
+                    enemy_visible = True
+                    break
+
+            can_switch = red_sentry.posture_cooldown_s <= 0.0
+            if can_switch:
+                if taking_fire or hp_ratio < 0.50:
+                    if red_sentry.posture != SentryPosture.DEFENSE:
+                        return int(TacticalAction.SWITCH_POSTURE_DEFENSE)
+                elif enemy_visible and hp_ratio > 0.50:
+                    if red_sentry.posture != SentryPosture.ATTACK:
+                        return int(TacticalAction.SWITCH_POSTURE_ATTACK)
+                elif not enemy_visible:
+                    if red_sentry.posture != SentryPosture.MOVE:
+                        return int(TacticalAction.SWITCH_POSTURE_MOVE)
+
+            if state_view["central_buff_owner"] != -1:
+                if hp_ratio < 0.50:
+                    return int(TacticalAction.HOLD_TUNNEL_CHOKE)
+                return int(TacticalAction.CONTEST_CENTRAL_BUFF)
+            if blue_he.alive and blue_he.phase == HeroEngineerPhase.MINING and hp_ratio > 0.60:
+                return int(TacticalAction.HARASS_ENEMY_MINER)
+            return int(TacticalAction.HOLD_TUNNEL_CHOKE)
 
         # style == "defend"
         if (

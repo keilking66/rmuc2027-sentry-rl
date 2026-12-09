@@ -19,6 +19,19 @@ _DEFAULT_ARENA_CACHE: Optional[ArenaMap25D] = None
 _LANDMARK_CACHE: Dict[int, Dict[str, Dict[str, Tuple[float, float]]]] = {}
 _ASTAR_CACHE: Dict[int, Dict[Tuple[int, int, int, int], List[Tuple[float, float]]]] = {}
 
+# Precomputed observation channel index groups for Sim2Real Gaussian observation noise (99-dim obs)
+_OBS_HP_IDX = np.array([2, 14, 15, 16, 17, 48, 59, 70, 81, 92], dtype=np.int64)
+_OBS_VEL_IDX = np.array([6, 7], dtype=np.int64)
+_OBS_POS_XY_IDX = np.array(
+    [20 + 3 * i + k for i in range(8) for k in (0, 1)]
+    + [44 + 11 * u + k for u in range(5) for k in (1, 2)],
+    dtype=np.int64,
+)
+_OBS_POS_Z_IDX = np.array(
+    [5] + [20 + 3 * i + 2 for i in range(8)] + [44 + 11 * u + 3 for u in range(5)],
+    dtype=np.int64,
+)
+
 
 def load_default_arena() -> Union[ArenaMap25D, "SyntheticArena25D"]:
     """Load the cached RMUC 2027 2.5D CAD arena map (fallback to SyntheticArena25D)."""
@@ -211,6 +224,7 @@ def _build_arena_landmarks(arena: ArenaLike) -> Dict[str, Dict[str, Tuple[float,
             "central_buff": (0.0, cy),
             "supply": (11.8, 6.75),
             "mining_zone": (11.8, 6.75),
+            "resource_pickup": (5.5, 5.5),
             "workbench": (11.2, 5.20),
             "dart_launch": (12.5, -3.55),
             "tunnel_choke": (4.55, 6.85),
@@ -249,6 +263,7 @@ def _build_arena_landmarks(arena: ArenaLike) -> Dict[str, Dict[str, Tuple[float,
             "fortress": (0.18, 0.50),
             "supply": (0.12, 0.20),
             "mining_zone": (0.12, 0.20),
+            "resource_pickup": (0.38, 0.22),
             "workbench": (0.15, 0.28),
             "outpost": (0.28, 0.72),
             "tunnel_choke": (0.42, 0.78),
@@ -375,6 +390,7 @@ class MatchConfig:
 
     # Domain randomization (sim-to-real robustness)
     domain_randomization: bool = False
+    obs_noise_std: float = 0.0
 
 
 @dataclass
@@ -412,6 +428,10 @@ class RobotState:
     assembly_progress_s: float = 0.0
     mounting_progress_s: float = 0.0
     launcher_unlocked: bool = False
+    mining_shuttle_leg: str = "deliver"  # "pickup" (resource_pickup) or "deliver" (supply)
+    mining_shuttle_timer_s: float = 0.0
+    carrying_energy_unit: bool = False
+    last_damaged_time_s: float = -1e9
 
     # Sentry Posture System (姿态系统) state
     posture: SentryPosture = SentryPosture.MOVE
@@ -497,9 +517,11 @@ class RMUC2027SentryEnv:
         # Restricted zone violation counter (must stay 0 under Hard Safety Shield)
         self.restricted_zone_violations: int = 0
 
-        # Episode-level domain randomization multipliers
+        # Episode-level domain randomization multipliers & Sim2Real obs noise
         self._episode_hit_prob_mult: float = 1.0
         self._episode_assembly_speed_mult: float = 1.0
+        self._episode_obs_noise_std: float = 0.0
+        self._obs_noise_rng: np.random.Generator = np.random.default_rng(self._base_seed)
 
         self._last_spotted_enemies: set[str] = set()
         self._last_ego_action: int = int(TacticalAction.CONTEST_CENTRAL_BUFF)
@@ -514,7 +536,7 @@ class RMUC2027SentryEnv:
 
     @property
     def observation_dim(self) -> int:
-        return int(self._build_observation().shape[0])
+        return int(self._build_observation_for_team("blue", apply_noise=False).shape[0])
 
     @property
     def landmarks(self) -> Dict[str, Dict[str, Tuple[float, float]]]:
@@ -585,6 +607,14 @@ class RMUC2027SentryEnv:
         else:
             self._episode_hit_prob_mult = 1.0
             self._episode_assembly_speed_mult = 1.0
+
+        if self.config.obs_noise_std > 0.0:
+            self._episode_obs_noise_std = float(self.config.obs_noise_std)
+        elif self.config.domain_randomization:
+            self._episode_obs_noise_std = 0.015
+        else:
+            self._episode_obs_noise_std = 0.0
+        self._obs_noise_rng = np.random.default_rng(np.random.SeedSequence([self._base_seed, 1001]))
 
         def _maybe_jitter(team: str, x: float, y: float) -> Tuple[float, float]:
             if dr_rng is None:
@@ -824,11 +854,13 @@ class RMUC2027SentryEnv:
             raw = (ally_he.x, ally_he.y) if ally_he.alive else _semantic_anchor(self.arena, "supply", team)
         elif act == TacticalAction.HARASS_ENEMY_MINER:
             enemy_he = self.robots[f"{other}_hero_engineer"]
-            raw = (
-                (enemy_he.x, enemy_he.y)
-                if enemy_he.alive
-                else _semantic_anchor(self.arena, "enemy_outpost", team)
-            )
+            if enemy_he.alive:
+                if self.is_in_restricted_zone(team, enemy_he.x, enemy_he.y):
+                    raw = _semantic_anchor(self.arena, "resource_pickup", other)
+                else:
+                    raw = (enemy_he.x, enemy_he.y)
+            else:
+                raw = _semantic_anchor(self.arena, "enemy_outpost", team)
         elif act == TacticalAction.HOLD_TUNNEL_CHOKE:
             raw = _semantic_anchor(self.arena, "tunnel_choke", team)
         elif act == TacticalAction.SUPPORT_ALLY:
@@ -901,7 +933,10 @@ class RMUC2027SentryEnv:
             he = self.robots[f"{team}_hero_engineer"]
             if he.alive:
                 if he.phase == HeroEngineerPhase.MINING:
-                    self._plan_waypoints(he, _semantic_anchor(self.arena, "supply", team))
+                    if he.mining_shuttle_leg == "pickup":
+                        self._plan_waypoints(he, _semantic_anchor(self.arena, "resource_pickup", team))
+                    else:
+                        self._plan_waypoints(he, _semantic_anchor(self.arena, "supply", team))
                 elif he.phase == HeroEngineerPhase.MOUNTING_BARREL:
                     self._plan_waypoints(he, _semantic_anchor(self.arena, "workbench", team))
                 else:
@@ -926,6 +961,8 @@ class RMUC2027SentryEnv:
         start_blue_hp_sum = sum(r.hp for r in self.robots.values() if r.team == "blue")
         start_blue_ctrl = self.blue_control_score
         start_red_ctrl = self.red_control_score
+        start_blue_mining = self.blue_mining_score
+        start_red_mining = self.red_mining_score
 
         interrupt = EventInterrupt.NONE
         substeps_executed = 0
@@ -973,8 +1010,16 @@ class RMUC2027SentryEnv:
         ctrl_delta = (self.blue_control_score - start_blue_ctrl) - (
             self.red_control_score - start_red_ctrl
         )
+        mining_delta = (self.blue_mining_score - start_blue_mining) - (
+            self.red_mining_score - start_red_mining
+        )
 
-        reward = 0.01 * dmg_dealt - 0.008 * dmg_taken + 0.08 * ctrl_delta
+        reward = (
+            0.01 * dmg_dealt
+            - 0.008 * dmg_taken
+            + 0.08 * ctrl_delta
+            + 0.04 * mining_delta
+        )
         if self.central_buff_owner == 1:
             reward += 0.03
         elif self.central_buff_owner == -1:
@@ -1037,15 +1082,64 @@ class RMUC2027SentryEnv:
 
         if he.phase == HeroEngineerPhase.MINING:
             sx, sy = _semantic_anchor(self.arena, "supply", team)
-            if math.hypot(he.x - sx, he.y - sy) < 2.2:
-                if team == "blue":
-                    self.blue_mining_score += dt
-                else:
-                    self.red_mining_score += dt
-                if he.assembly_level < 4:
-                    he.assembly_progress_s += dt * self._episode_assembly_speed_mult
-                    if he.assembly_progress_s >= self.config.heavy_assembly_level_duration_s:
-                        he.assembly_progress_s = 0.0
+            rx, ry = _semantic_anchor(self.arena, "resource_pickup", team)
+
+            if he.mining_shuttle_leg == "pickup":
+                he.mining_shuttle_timer_s += dt
+                # Heavy damage while exposed forces abort back to supply empty-handed
+                if he.hp < 0.55 * he.max_hp:
+                    he.carrying_energy_unit = False
+                    he.mining_shuttle_leg = "deliver"
+                    he.mining_shuttle_timer_s = 0.0
+                    he.waypoints = []
+                    self._plan_waypoints(he, (sx, sy))
+                elif math.hypot(he.x - rx, he.y - ry) <= 1.5:
+                    # Picked up Energy Unit outside Supply restricted zone
+                    he.carrying_energy_unit = True
+                    if team == "blue":
+                        self.blue_mining_score += 2.0
+                    else:
+                        self.red_mining_score += 2.0
+                    he.mining_shuttle_leg = "deliver"
+                    he.mining_shuttle_timer_s = 0.0
+                    he.waypoints = []
+                    self._plan_waypoints(he, (sx, sy))
+                elif he.mining_shuttle_timer_s >= 8.0:
+                    # Cycle timeout safety: return to supply
+                    he.carrying_energy_unit = False
+                    he.mining_shuttle_leg = "deliver"
+                    he.mining_shuttle_timer_s = 0.0
+                    he.waypoints = []
+                    self._plan_waypoints(he, (sx, sy))
+            else:
+                # "deliver" leg: return to supply & assemble on Tech Core
+                if he.carrying_energy_unit and he.hp < 0.35 * he.max_hp:
+                    # Severe fire during return drops carried Energy Unit
+                    he.carrying_energy_unit = False
+
+                if math.hypot(he.x - sx, he.y - sy) < 2.2:
+                    if he.carrying_energy_unit:
+                        he.carrying_energy_unit = False
+                        if team == "blue":
+                            self.blue_mining_score += 6.0
+                        else:
+                            self.red_mining_score += 6.0
+                        if he.assembly_level < 4:
+                            he.assembly_progress_s += 6.0 * self._episode_assembly_speed_mult
+
+                    if he.hp >= 0.70 * he.max_hp:
+                        if team == "blue":
+                            self.blue_mining_score += dt
+                        else:
+                            self.red_mining_score += dt
+                        if he.assembly_level < 4:
+                            he.assembly_progress_s += dt * self._episode_assembly_speed_mult
+
+                    while (
+                        he.assembly_level < 4
+                        and he.assembly_progress_s >= self.config.heavy_assembly_level_duration_s
+                    ):
+                        he.assembly_progress_s -= self.config.heavy_assembly_level_duration_s
                         he.assembly_level += 1
                         # HP progression: 400 -> 450 -> 500 -> 600
                         hp_table = {1: 450.0, 2: 500.0, 3: 600.0, 4: 600.0}
@@ -1054,11 +1148,20 @@ class RMUC2027SentryEnv:
                             he.hp += new_max - he.max_hp
                             he.max_hp = new_max
 
+                    he.mining_shuttle_timer_s += dt
+                    if he.mining_shuttle_timer_s >= 3.5 and he.hp >= 0.80 * he.max_hp:
+                        he.mining_shuttle_leg = "pickup"
+                        he.mining_shuttle_timer_s = 0.0
+                        he.waypoints = []
+                        self._plan_waypoints(he, (rx, ry))
+
             t_unlock = self.compute_heavy_unlock_time(team)
             if he.assembly_level >= 3 or self.match_time_s >= t_unlock:
                 he.launcher_unlocked = True
                 he.phase = HeroEngineerPhase.MOUNTING_BARREL
                 he.mounting_progress_s = 0.0
+                he.carrying_energy_unit = False
+                he.waypoints = []
 
         elif he.phase == HeroEngineerPhase.MOUNTING_BARREL:
             if self.config.mounting_barrel_end_s is not None:
@@ -1228,6 +1331,13 @@ class RMUC2027SentryEnv:
                         0.0, r.reinforced_remaining_s[r.posture] - dt
                     )
                 speed_mult, cool_mult, _, _ = self._sentry_posture_modifiers(r)
+            elif (
+                r.role == "hero_engineer"
+                and r.phase == HeroEngineerPhase.MINING
+                and (self.match_time_s - r.last_damaged_time_s) < 1.5
+            ):
+                # Under enemy fire during mining shuttle: suppressed speed
+                speed_mult = 0.70
 
             # Cooling & fire cooldown
             r.heat = max(0.0, r.heat - r.cooling_per_s * cool_mult * dt)
@@ -1353,6 +1463,7 @@ class RMUC2027SentryEnv:
                     dmg *= 0.50
 
                 target.hp = max(0.0, target.hp - dmg)
+                target.last_damaged_time_s = self.match_time_s
                 if target.hp <= 0.0:
                     target.alive = False
 
@@ -1391,7 +1502,7 @@ class RMUC2027SentryEnv:
                     spotted.add(rid)
         return spotted
 
-    def _build_observation_for_team(self, team: str) -> np.ndarray:
+    def _build_observation_for_team(self, team: str, apply_noise: bool = True) -> np.ndarray:
         """Build 99-dim relative/semantic observation vector from `team`'s sentry perspective."""
         is_blue = team == "blue"
         sign = 1.0 if is_blue else -1.0
@@ -1495,7 +1606,31 @@ class RMUC2027SentryEnv:
                 ]
             )
 
-        return np.asarray(feats, dtype=np.float32)
+        arr = np.asarray(feats, dtype=np.float32)
+        if apply_noise and self._episode_obs_noise_std > 0.0:
+            std = self._episode_obs_noise_std
+            rng = self._obs_noise_rng
+            arr[_OBS_HP_IDX] = np.clip(
+                arr[_OBS_HP_IDX] + rng.normal(0.0, std, size=_OBS_HP_IDX.shape[0]),
+                0.0,
+                1.0,
+            )
+            arr[_OBS_VEL_IDX] = np.clip(
+                arr[_OBS_VEL_IDX] + rng.normal(0.0, std, size=_OBS_VEL_IDX.shape[0]),
+                -2.0,
+                2.0,
+            )
+            arr[_OBS_POS_XY_IDX] = np.clip(
+                arr[_OBS_POS_XY_IDX] + rng.normal(0.0, std, size=_OBS_POS_XY_IDX.shape[0]),
+                -1.5,
+                1.5,
+            )
+            arr[_OBS_POS_Z_IDX] = np.clip(
+                arr[_OBS_POS_Z_IDX] + rng.normal(0.0, std, size=_OBS_POS_Z_IDX.shape[0]),
+                -2.0,
+                2.0,
+            )
+        return arr
 
     def _build_observation(self) -> np.ndarray:
         """Build 99-dim relative/semantic observation vector from blue_sentry's perspective."""
