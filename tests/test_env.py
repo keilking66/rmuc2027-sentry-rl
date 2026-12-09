@@ -299,3 +299,77 @@ def test_real_arena_step_throughput_benchmark() -> None:
     elapsed = time.perf_counter() - t0
     sps = n_steps / max(1e-9, elapsed)
     assert sps > 500.0, f"Throughput too low: {sps:.1f} steps/sec (target > 500)"
+
+
+def test_supply_healing_cap_cooldown_and_camp_penalty() -> None:
+    """Verify V4 supply healing caps at 120 HP per visit, enforces 20s cooldown, and penalizes camping."""
+    cfg = MatchConfig(
+        mining_end_s=500.0,
+        mounting_barrel_end_s=600.0,
+        match_duration_s=100.0,
+    )
+    env = RMUC2027SentryEnv(arena=SyntheticArena25D(), config=cfg, seed=77)
+    env.reset(seed=77)
+    assert env.observation_dim == 99
+    assert env.NUM_ACTIONS == 11
+
+    ego = env.robots["blue_sentry"]
+    sx, sy = env.landmarks["blue"]["supply"]
+    ego.x, ego.y = sx, sy
+    ego.hp = 150.0  # 37.5% HP; +120 HP cap -> 270.0 HP (67.5% HP)
+
+    # Step 4.0s in Supply: 40 HP/s hits 120 HP cap at t=3.0s and enters 20s cooldown (until t=23.0s)
+    while env.match_time_s < 4.0 - 1e-6:
+        _, _, term, trunc, info = env.step(int(TacticalAction.RETREAT_TO_SUPPLY))
+        assert not (term or trunc)
+
+    assert ego.hp == pytest.approx(270.0, abs=1e-5)
+    assert ego.supply_cooldown_until_s == pytest.approx(23.0, abs=0.05)
+    assert ego.supply_heal_remaining == pytest.approx(cfg.supply_heal_cap_per_visit, abs=1e-5)
+
+    # Stay in Supply during cooldown (t=4.0s -> t=21.0s): zero healing & camping penalty > 0 (hp_ratio=0.675 > 0.50)
+    total_camp_penalty = 0.0
+    while env.match_time_s < 21.0 - 1e-6:
+        _, _, term, trunc, info = env.step(int(TacticalAction.RETREAT_TO_SUPPLY))
+        assert not (term or trunc)
+        total_camp_penalty += float(info["supply_camp_penalty"])
+
+    assert ego.hp == pytest.approx(270.0, abs=1e-5)
+    assert total_camp_penalty == pytest.approx(cfg.supply_camp_penalty_per_s * 17.0, abs=0.05)
+
+    # Step past cooldown expiry (t=23.0s -> t=27.0s): heals another 120 HP (270 -> 390) & re-enters 20s cooldown
+    while env.match_time_s < 27.0 - 1e-6:
+        _, _, term, trunc, _ = env.step(int(TacticalAction.RETREAT_TO_SUPPLY))
+        assert not (term or trunc)
+
+    assert ego.hp == pytest.approx(390.0, abs=1e-5)
+    assert ego.supply_cooldown_until_s == pytest.approx(46.0, abs=0.05)
+    assert ego.supply_heal_remaining == pytest.approx(cfg.supply_heal_cap_per_visit, abs=1e-5)
+
+
+def test_terminal_score_win_loss_bonus() -> None:
+    """Verify V4 score-based terminal bonus (+5.0 / -5.0) on episode truncation."""
+    cfg = MatchConfig(
+        mining_end_s=500.0,
+        mounting_barrel_end_s=600.0,
+        match_duration_s=1.0,
+    )
+    env_win = RMUC2027SentryEnv(arena=SyntheticArena25D(), config=cfg, seed=88)
+    env_win.reset(seed=88)
+    env_win.blue_control_score = 50.0
+    env_win.red_control_score = 10.0
+    env_win.step(int(TacticalAction.DEFEND_BASE))
+    _, r_win, term_w, trunc_w, _ = env_win.step(int(TacticalAction.DEFEND_BASE))
+    assert not term_w and trunc_w
+
+    env_loss = RMUC2027SentryEnv(arena=SyntheticArena25D(), config=cfg, seed=88)
+    env_loss.reset(seed=88)
+    env_loss.blue_control_score = 10.0
+    env_loss.red_control_score = 50.0
+    env_loss.step(int(TacticalAction.DEFEND_BASE))
+    _, r_loss, term_l, trunc_l, _ = env_loss.step(int(TacticalAction.DEFEND_BASE))
+    assert not term_l and trunc_l
+
+    assert (r_win - r_loss) == pytest.approx(10.0, abs=1e-4)
+
+

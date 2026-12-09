@@ -388,6 +388,11 @@ class MatchConfig:
     outpost_max_hp: float = 1000.0
     base_max_hp: float = 10000.0
 
+    # Supply zone healing economy & anti-camping constraints (V4)
+    supply_heal_cooldown_s: float = 20.0
+    supply_heal_cap_per_visit: float = 120.0
+    supply_camp_penalty_per_s: float = 0.08
+
     # Domain randomization (sim-to-real robustness)
     domain_randomization: bool = False
     obs_noise_std: float = 0.0
@@ -450,6 +455,10 @@ class RobotState:
             SentryPosture.DEFENSE: 15.0,
         }
     )
+
+    # Supply zone healing cap & cooldown state (V4)
+    supply_heal_remaining: float = 120.0
+    supply_cooldown_until_s: float = 0.0
 
 
 class RMUC2027SentryEnv:
@@ -516,6 +525,7 @@ class RMUC2027SentryEnv:
 
         # Restricted zone violation counter (must stay 0 under Hard Safety Shield)
         self.restricted_zone_violations: int = 0
+        self._step_supply_camp_penalty: float = 0.0
 
         # Episode-level domain randomization multipliers & Sim2Real obs noise
         self._episode_hit_prob_mult: float = 1.0
@@ -586,6 +596,7 @@ class RMUC2027SentryEnv:
         self.max_base_hp_deficit = {"blue": 0.0, "red": 0.0}
         self.max_control_deficit = {"blue": 0.0, "red": 0.0}
         self.restricted_zone_violations = 0
+        self._step_supply_camp_penalty = 0.0
 
         self._last_ego_action = int(TacticalAction.CONTEST_CENTRAL_BUFF)
         self._last_opp_action = int(TacticalAction.CONTEST_CENTRAL_BUFF)
@@ -660,6 +671,8 @@ class RMUC2027SentryEnv:
                     SentryPosture.ATTACK: self.config.posture_reinforced_budget_s,
                     SentryPosture.DEFENSE: self.config.posture_reinforced_budget_s,
                 },
+                supply_heal_remaining=self.config.supply_heal_cap_per_visit,
+                supply_cooldown_until_s=0.0,
             )
             # 2027 Merged Heavy Robot: starts 400 HP -> 450 -> 500 -> 600; 42mm in combat
             self.robots[f"{team}_hero_engineer"] = RobotState(
@@ -966,6 +979,7 @@ class RMUC2027SentryEnv:
 
         interrupt = EventInterrupt.NONE
         substeps_executed = 0
+        self._step_supply_camp_penalty = 0.0
 
         for _ in range(n_substeps):
             self._physics_substep(self.config.physics_dt)
@@ -1017,8 +1031,9 @@ class RMUC2027SentryEnv:
         reward = (
             0.01 * dmg_dealt
             - 0.008 * dmg_taken
-            + 0.08 * ctrl_delta
-            + 0.04 * mining_delta
+            + 0.14 * ctrl_delta
+            + 0.12 * mining_delta
+            - self._step_supply_camp_penalty
         )
         if self.central_buff_owner == 1:
             reward += 0.03
@@ -1029,6 +1044,14 @@ class RMUC2027SentryEnv:
             if not self.robots["red_sentry"].alive or self.red_base_hp <= 0.0:
                 reward += 5.0
             elif not ego.alive or self.blue_base_hp <= 0.0:
+                reward -= 5.0
+
+        if terminated or truncated:
+            blue_total_score = self.blue_control_score + self.blue_mining_score
+            red_total_score = self.red_control_score + self.red_mining_score
+            if blue_total_score > red_total_score:
+                reward += 5.0
+            elif blue_total_score < red_total_score:
                 reward -= 5.0
 
         obs = self._build_observation()
@@ -1046,6 +1069,7 @@ class RMUC2027SentryEnv:
             "blue_control_score": self.blue_control_score,
             "red_control_score": self.red_control_score,
             "restricted_zone_violations": self.restricted_zone_violations,
+            "supply_camp_penalty": self._step_supply_camp_penalty,
         }
         return obs, float(reward), terminated, truncated, info
 
@@ -1409,9 +1433,36 @@ class RMUC2027SentryEnv:
             if self.is_in_restricted_zone(r.team, r.x, r.y):
                 self.restricted_zone_violations += 1
 
-            # Supply zone heal + ammo replenishment
+            # Supply zone heal + ammo replenishment (V4: sentry cap + cooldown + anti-camping penalty)
             sx, sy = _semantic_anchor(self.arena, "supply", r.team)
-            if math.hypot(r.x - sx, r.y - sy) < 2.0:
+            supply_dist = math.hypot(r.x - sx, r.y - sy)
+            if r.role == "sentry":
+                if supply_dist < 2.2:
+                    heal_rate = 0.10 * r.max_hp  # RMUC 2027: 10% Max HP/s
+                    if (
+                        self.match_time_s + 1e-9 >= r.supply_cooldown_until_s
+                        and r.hp < r.max_hp
+                        and r.supply_heal_remaining > 0.0
+                    ):
+                        heal_amt = min(heal_rate * dt, r.max_hp - r.hp, r.supply_heal_remaining)
+                        r.hp = min(r.max_hp, r.hp + heal_amt)
+                        r.supply_heal_remaining = max(0.0, r.supply_heal_remaining - heal_amt)
+                        if r.supply_heal_remaining <= 1e-9 or r.hp >= r.max_hp - 1e-9:
+                            r.supply_cooldown_until_s = (
+                                self.match_time_s + self.config.supply_heal_cooldown_s
+                            )
+                            r.supply_heal_remaining = self.config.supply_heal_cap_per_visit
+                    if r.ammo < r.max_ammo:
+                        r.ammo = min(r.max_ammo, r.ammo + max(1, int(40 * dt)))
+
+                    if rid == "blue_sentry":
+                        hp_ratio = r.hp / max(1.0, r.max_hp)
+                        on_cooldown = (self.match_time_s + 1e-9) < r.supply_cooldown_until_s
+                        if hp_ratio > 0.80 or (on_cooldown and hp_ratio > 0.50):
+                            self._step_supply_camp_penalty += (
+                                self.config.supply_camp_penalty_per_s * dt
+                            )
+            elif supply_dist < 2.0:
                 heal_rate = 0.10 * r.max_hp  # RMUC 2027: 10% Max HP/s
                 r.hp = min(r.max_hp, r.hp + heal_rate * dt)
                 if r.ammo < r.max_ammo:
