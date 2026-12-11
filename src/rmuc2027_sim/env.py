@@ -407,6 +407,14 @@ class MatchConfig:
     red_sentry_step_limit_m: float = 0.40
     red_sentry_step_probability: float = 0.50
 
+    # Dual infantry & opening small power rune (RMUC 2027 V1.0.0 §5.6.3; enabled in V5)
+    enable_second_infantry: bool = False
+    opening_rune_probability: float = 0.90
+    opening_rune_window_s: float = 20.0
+    opening_rune_channel_s: float = 5.0
+    small_rune_defense_buff: float = 0.25
+    small_rune_duration_s: float = 45.0
+
     # Domain randomization (sim-to-real robustness)
     domain_randomization: bool = False
     obs_noise_std: float = 0.0
@@ -516,10 +524,16 @@ class RMUC2027SentryEnv:
             "blue_sentry",
             "blue_hero_engineer",
             "blue_standard",
+            *(["blue_standard_2"] if self.config.enable_second_infantry else []),
             "red_sentry",
             "red_hero_engineer",
             "red_standard",
+            *(["red_standard_2"] if self.config.enable_second_infantry else []),
         ]
+        self.team_opening_rune_enabled: Dict[str, bool] = {"blue": False, "red": False}
+        self.rune_channel_progress_s: Dict[str, float] = {"blue": 0.0, "red": 0.0}
+        self.rune_activated: Dict[str, bool] = {"blue": False, "red": False}
+        self.rune_buff_remaining_s: Dict[str, float] = {"blue": 0.0, "red": 0.0}
 
         # Objective & Battlefield Control states
         self.central_buff_owner: int = 0  # +1 blue, -1 red, 0 neutral
@@ -590,6 +604,14 @@ class RMUC2027SentryEnv:
         self.red_sentry_can_cross_steps = bool(
             terrain_rng.random() < self.config.red_sentry_step_probability
         )
+        rune_rng = np.random.default_rng(np.random.SeedSequence([self._base_seed, 9203]))
+        self.team_opening_rune_enabled = {
+            "blue": bool(self.config.enable_second_infantry and rune_rng.random() < self.config.opening_rune_probability),
+            "red": bool(self.config.enable_second_infantry and rune_rng.random() < self.config.opening_rune_probability),
+        }
+        self.rune_channel_progress_s = {"blue": 0.0, "red": 0.0}
+        self.rune_activated = {"blue": False, "red": False}
+        self.rune_buff_remaining_s = {"blue": 0.0, "red": 0.0}
         self.match_time_s = 0.0
         self._substep_residual = 0.0
         self.done = False
@@ -751,6 +773,28 @@ class RMUC2027SentryEnv:
                 target_xy=(ox, oy),
                 planned_goal_xy=(ox, oy),
             )
+            if self.config.enable_second_infantry:
+                ox2, oy2 = _snap_to_navigable(self.arena, ox + (0.6 if team == "blue" else -0.6), oy)
+                self.robots[f"{team}_standard_2"] = RobotState(
+                    robot_id=f"{team}_standard_2",
+                    team=team,
+                    role="standard",
+                    x=ox2,
+                    y=oy2,
+                    z=_arena_elevation(self.arena, ox2, oy2),
+                    hp=250.0,
+                    max_hp=250.0,
+                    max_heat=220.0,
+                    cooling_per_s=40.0,
+                    ammo=250,
+                    max_ammo=250,
+                    speed_mps=3.0,
+                    fire_interval_s=1.0 / self.config.standard_fire_rate_hz,
+                    damage_per_shot=20.0,
+                    heat_per_shot=10.0,
+                    target_xy=(ox2, oy2),
+                    planned_goal_xy=(ox2, oy2),
+                )
 
         self._last_spotted_enemies = self._currently_spotted_enemies("blue")
         obs = self._build_observation()
@@ -1102,6 +1146,16 @@ class RMUC2027SentryEnv:
             std = self.robots[f"{team}_standard"]
             if std.alive:
                 self._plan_waypoints(std, _semantic_anchor(self.arena, "central_highland", team))
+            std2 = self.robots.get(f"{team}_standard_2")
+            if std2 is not None and std2.alive:
+                if (
+                    self.team_opening_rune_enabled[team]
+                    and not self.rune_activated[team]
+                    and self.match_time_s < self.config.opening_rune_window_s
+                ):
+                    self._plan_waypoints(std2, self._opening_rune_point(team))
+                else:
+                    self._plan_waypoints(std2, _semantic_anchor(self.arena, "central_highland", team))
 
         # Exact average 2 Hz stepping with 25 Hz physics (12 / 13 substeps alternating)
         exact_substeps = self.config.decision_dt / self.config.physics_dt + self._substep_residual
@@ -1693,6 +1747,8 @@ class RMUC2027SentryEnv:
                 ):
                     # RMUC 2027 V1.0.0: Heavy Robot 50% defense buff in first 180s before 42mm
                     dmg *= 0.50
+                if self.rune_buff_remaining_s.get(target.team, 0.0) > 0.0:
+                    dmg *= max(0.0, 1.0 - self.config.small_rune_defense_buff)
 
                 target.hp = max(0.0, target.hp - dmg)
                 target.last_damaged_time_s = self.match_time_s
@@ -1705,8 +1761,51 @@ class RMUC2027SentryEnv:
                         if robot.locked_target_id == target.robot_id:
                             robot.locked_target_id = None
 
-        # 3) Battlefield Control & Central Buff
+        # 3) Battlefield Control, Central Buff & Opening Small Power Rune
+        self._update_opening_rune(dt)
         self._update_battlefield_control(dt)
+
+    def _opening_rune_point(self, team: str) -> Tuple[float, float]:
+        """Point below central highland where infantry channels the opening small rune."""
+        cache = self.__dict__.get("_opening_rune_points")
+        if cache is None:
+            ch_b = _semantic_anchor(self.arena, "central_highland", "blue")
+            ch_r = _semantic_anchor(self.arena, "central_highland", "red")
+            if isinstance(self.arena, ArenaMap25D):
+                cache = {
+                    "blue": _snap_to_navigable(self.arena, ch_b[0] + 3.2, ch_b[1]),
+                    "red": _snap_to_navigable(self.arena, ch_r[0] - 3.2, ch_r[1]),
+                }
+            else:
+                cache = {
+                    "blue": _snap_to_navigable(self.arena, ch_b[0] - 2.0, ch_b[1]),
+                    "red": _snap_to_navigable(self.arena, ch_r[0] + 2.0, ch_r[1]),
+                }
+            self.__dict__["_opening_rune_points"] = cache
+        return cache[team]
+
+    def _update_opening_rune(self, dt: float) -> None:
+        """Update opening small power rune channeling (5s within 20s) and 45s 25% defense buff."""
+        for team in ("blue", "red"):
+            if self.rune_buff_remaining_s[team] > 0.0:
+                self.rune_buff_remaining_s[team] = max(0.0, self.rune_buff_remaining_s[team] - dt)
+            if (
+                not self.team_opening_rune_enabled[team]
+                or self.rune_activated[team]
+                or self.match_time_s > self.config.opening_rune_window_s
+            ):
+                continue
+            std2 = self.robots.get(f"{team}_standard_2")
+            if std2 is None or not std2.alive:
+                continue
+            rx, ry = self._opening_rune_point(team)
+            dx = std2.x - rx
+            dy = std2.y - ry
+            if dx * dx + dy * dy <= 2.25:
+                self.rune_channel_progress_s[team] += dt
+                if self.rune_channel_progress_s[team] >= self.config.opening_rune_channel_s:
+                    self.rune_activated[team] = True
+                    self.rune_buff_remaining_s[team] = self.config.small_rune_duration_s
 
     def _hit_probability(self, distance_m: float, *, elevated: bool = False) -> float:
         nominal_peak = 0.27

@@ -465,3 +465,29 @@ def test_terminal_score_win_loss_bonus() -> None:
     assert (r_win - r_loss) == pytest.approx(10.0, abs=1e-4)
 
 
+def test_dual_infantry_and_opening_small_rune() -> None:
+    """Verify dual infantry spawns and channels opening small rune (5s within 20s -> 45s 25% defense buff)."""
+    cfg = MatchConfig(
+        enable_second_infantry=True,
+        opening_rune_probability=1.0,
+        opening_rune_window_s=20.0,
+        opening_rune_channel_s=5.0,
+        small_rune_defense_buff=0.25,
+        small_rune_duration_s=45.0,
+    )
+    env = RMUC2027SentryEnv(arena=SyntheticArena25D(), config=cfg, seed=77)
+    env.reset(seed=77)
+    assert "blue_standard_2" in env.robots
+    assert "red_standard_2" in env.robots
+    assert env.team_opening_rune_enabled["blue"] is True
+    assert env.team_opening_rune_enabled["red"] is True
+
+    # Place blue_standard_2 at its rune point and channel for 5.0s
+    rx, ry = env._opening_rune_point("blue")
+    env.robots["blue_standard_2"].x, env.robots["blue_standard_2"].y = rx, ry
+    for _ in range(125):  # 125 * 0.04s = 5.0s
+        env._update_opening_rune(0.04)
+    assert env.rune_activated["blue"] is True
+    assert env.rune_buff_remaining_s["blue"] == pytest.approx(45.0, abs=0.05)
+
+
