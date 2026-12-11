@@ -169,8 +169,7 @@ def _arena_has_los(
     z2: float,
 ) -> bool:
     if isinstance(arena, ArenaMap25D):
-        # Use 0.25 m step for fast, accurate 3D LOS against 2.5D heightfield
-        return arena.line_of_sight_3d((x1, y1, z1), (x2, y2, z2), step_m=0.25)
+        return arena.line_of_sight_3d((x1, y1, z1), (x2, y2, z2))
     return bool(arena.has_los(x1, y1, z1, x2, y2, z2))
 
 
@@ -300,6 +299,14 @@ def _semantic_anchor(arena: ArenaLike, name: str, team: str) -> Tuple[float, flo
     return _build_arena_landmarks(arena)[team][name]
 
 
+def _tunnel_guard_target(arena: ArenaLike, team: str) -> Tuple[float, float]:
+    """Guard outside the CAD tunnel while preserving landmark observations."""
+    if isinstance(arena, ArenaMap25D):
+        # Independently checked sides: 0.60 m clearance from each tunnel box.
+        return (4.55, 5.60) if team == "blue" else (-4.55, -2.40)
+    return _semantic_anchor(arena, "tunnel_choke", team)
+
+
 class HeroEngineerPhase(str, Enum):
     """3-phase lifecycle for the merged RMUC 2027 Heavy Robot (重装机器人)."""
 
@@ -382,7 +389,9 @@ class MatchConfig:
     standard_fire_rate_hz: float = 8.0
     hero_combat_fire_rate_hz: float = 2.0
     sensor_height_m: float = 0.55
-    engagement_range_m: float = 8.5
+    engagement_range_m: float = 6.5  # Infantry / hero-engineer combat range.
+    sentry_target_range_m: float = 6.5
+    sentry_lock_probability: float = 0.90
 
     # Objective HP (RMUC 2027 V1.0.0: Base 10000, Outpost 1000)
     outpost_max_hp: float = 1000.0
@@ -392,6 +401,11 @@ class MatchConfig:
     supply_heal_cooldown_s: float = 20.0
     supply_heal_cap_per_visit: float = 120.0
     supply_camp_penalty_per_s: float = 0.08
+
+    # Adjacent 5 cm CAD cells: provisional chassis limits for ascent and descent.
+    sentry_step_limit_m: float = 0.06
+    red_sentry_step_limit_m: float = 0.40
+    red_sentry_step_probability: float = 0.50
 
     # Domain randomization (sim-to-real robustness)
     domain_randomization: bool = False
@@ -427,6 +441,9 @@ class RobotState:
     target_xy: Tuple[float, float] = field(default_factory=lambda: (0.0, 0.0))
     waypoints: List[Tuple[float, float]] = field(default_factory=list)
     planned_goal_xy: Tuple[float, float] = field(default_factory=lambda: (0.0, 0.0))
+    navigation_stall_s: float = 0.0
+    navigation_replans: int = 0
+    locked_target_id: Optional[str] = None
 
     # Heavy Robot (重装机器人) state
     assembly_level: int = 0
@@ -459,6 +476,7 @@ class RobotState:
     # Supply zone healing cap & cooldown state (V4)
     supply_heal_remaining: float = 120.0
     supply_cooldown_until_s: float = 0.0
+    fire_block_reason: Optional[str] = None
 
 
 class RMUC2027SentryEnv:
@@ -493,6 +511,7 @@ class RMUC2027SentryEnv:
         self._substep_residual: float = 0.0
         self.robots: Dict[str, RobotState] = {}
         self._robot_rngs: Dict[str, np.random.Generator] = {}
+        self._target_lock_rngs: Dict[str, np.random.Generator] = {}
         self._robot_order: List[str] = [
             "blue_sentry",
             "blue_hero_engineer",
@@ -567,6 +586,10 @@ class RMUC2027SentryEnv:
         if opponent_policy is not None:
             self.opponent_policy = opponent_policy
 
+        terrain_rng = np.random.default_rng(np.random.SeedSequence([self._base_seed, 9197]))
+        self.red_sentry_can_cross_steps = bool(
+            terrain_rng.random() < self.config.red_sentry_step_probability
+        )
         self.match_time_s = 0.0
         self._substep_residual = 0.0
         self.done = False
@@ -608,6 +631,13 @@ class RMUC2027SentryEnv:
         self._robot_rngs = {
             rid: np.random.default_rng(np.random.SeedSequence([self._base_seed, idx]))
             for idx, rid in enumerate(self._robot_order)
+        }
+
+        # Acquisition must not consume the independent shot-hit RNG streams.
+        self._target_lock_rngs = {
+            rid: np.random.default_rng(np.random.SeedSequence([self._base_seed, 18293, idx]))
+            for idx, rid in enumerate(self._robot_order)
+            if rid.endswith("_sentry")
         }
 
         dr_rng: Optional[np.random.Generator] = None
@@ -792,6 +822,104 @@ class RMUC2027SentryEnv:
                 return (nx, ny)
         return (cx, cy)
 
+    def _step_limit(self, robot: RobotState) -> Optional[float]:
+        if robot.role != "sentry" or not isinstance(self.arena, ArenaMap25D):
+            return None
+        if robot.team == "red" and self.red_sentry_can_cross_steps:
+            return self.config.red_sentry_step_limit_m
+        return self.config.sentry_step_limit_m
+
+    def _plan_height_aware_path(
+        self, robot: RobotState, goal: Tuple[float, float], limit: float
+    ) -> List[Tuple[float, float]]:
+        arena = self.arena
+        assert isinstance(arena, ArenaMap25D)
+        start = (robot.x, robot.y)
+        if arena.can_move(start, goal, max_step_m=limit):
+            return [goal]
+
+        # Reuse routes between nearby positions with clear access to the same grid anchors.
+        def anchor(point: Tuple[float, float]) -> Tuple[int, int]:
+            row, col = arena.world_to_grid(*point)
+            candidate = (min(row // 10 * 10 + 5, arena.rows - 1),
+                         min(col // 10 * 10 + 5, arena.cols - 1))
+            if arena.can_move(point, arena.grid_to_world(*candidate), max_step_m=limit):
+                return candidate
+            return row, col
+
+        start_cell = anchor(start)
+        goal_cell = anchor(goal)
+        key = (limit, start_cell, goal_cell)
+        cache = arena.__dict__.setdefault("_sentry_path_cache", {})
+        if key not in cache:
+            if len(cache) >= 8192:
+                cache.clear()
+            raw = arena.astar_path(
+                arena.grid_to_world(*start_cell), arena.grid_to_world(*goal_cell),
+                max_step_m=limit, heuristic_weight=1.5,
+            )
+            points = []
+            if raw:
+                if len(raw) == 1:
+                    points.append(raw[0])
+                index = 0
+                while index < len(raw) - 1:
+                    stride = min(64, len(raw) - 1 - index)
+                    while stride > 1 and not arena.can_move(
+                        raw[index], raw[index + stride], max_step_m=limit
+                    ):
+                        stride //= 2
+                    index += stride
+                    points.append(raw[index])
+            cache[key] = points
+        points = list(cache[key])
+        if not points:
+            return []
+        if not arena.can_move(start, points[0], max_step_m=limit):
+            points.insert(0, arena.grid_to_world(*start_cell))
+        approach = points[-2] if len(points) > 1 else start
+        if arena.can_move(approach, goal, max_step_m=limit):
+            points[-1] = goal
+        elif points[-1] != goal:
+            points.append(goal)
+        return points
+
+    def _recover_stalled_navigation(self, robot: RobotState, dt: float) -> None:
+        """Replan a stationary CAD sentry from its actual cell after one second."""
+        limit = self._step_limit(robot)
+        if limit is None:
+            return
+        if math.hypot(robot.vx, robot.vy) > 1e-6 or math.hypot(
+            robot.target_xy[0] - robot.x, robot.target_xy[1] - robot.y
+        ) <= 0.005:
+            robot.navigation_stall_s = 0.0
+            return
+        robot.navigation_stall_s += dt
+        if robot.navigation_stall_s < 1.0:
+            return
+        robot.navigation_stall_s = 0.0
+        robot.navigation_replans += 1
+        assert isinstance(self.arena, ArenaMap25D)
+        # Bypass the cached, compressed route. Keep cell centers at tight corners
+        # and retain the same height/collision checks for every movement step.
+        goal = robot.target_xy
+        route = self.arena.astar_path(
+            (robot.x, robot.y), goal, max_step_m=limit, heuristic_weight=1.5
+        )
+        robot.waypoints = list(route or [])
+        if route:
+            robot.planned_goal_xy = goal
+        if route and route[-1] != goal:
+            robot.waypoints.append(goal)
+
+    def _movement_clear(
+        self, robot: RobotState, x: float, y: float, limit: Optional[float]
+    ) -> bool:
+        if limit is None:
+            return _arena_is_passable(self.arena, x, y)
+        assert isinstance(self.arena, ArenaMap25D)
+        return self.arena.can_move((robot.x, robot.y), (x, y), max_step_m=limit)
+
     def _plan_waypoints(
         self,
         r: RobotState,
@@ -809,6 +937,13 @@ class RMUC2027SentryEnv:
             return
 
         r.planned_goal_xy = (gx, gy)
+        limit = self._step_limit(r)
+        if limit is not None:
+            r.waypoints = self._plan_height_aware_path(r, (gx, gy), limit)
+            if not r.waypoints:
+                r.target_xy = (r.x, r.y)
+            return
+
         dist = math.hypot(gx - r.x, gy - r.y)
         if dist < 0.5:
             r.waypoints = [(gx, gy)]
@@ -875,7 +1010,7 @@ class RMUC2027SentryEnv:
             else:
                 raw = _semantic_anchor(self.arena, "enemy_outpost", team)
         elif act == TacticalAction.HOLD_TUNNEL_CHOKE:
-            raw = _semantic_anchor(self.arena, "tunnel_choke", team)
+            raw = _tunnel_guard_target(self.arena, team)
         elif act == TacticalAction.SUPPORT_ALLY:
             ally_std = self.robots[f"{team}_standard"]
             raw = (
@@ -1070,6 +1205,7 @@ class RMUC2027SentryEnv:
             "red_control_score": self.red_control_score,
             "restricted_zone_violations": self.restricted_zone_violations,
             "supply_camp_penalty": self._step_supply_camp_penalty,
+            "red_sentry_can_cross_steps": self.red_sentry_can_cross_steps,
         }
         return obs, float(reward), terminated, truncated, info
 
@@ -1332,6 +1468,8 @@ class RMUC2027SentryEnv:
 
     def _physics_substep(self, dt: float) -> None:
         self.match_time_s += dt
+        cad_arena = self.arena if isinstance(self.arena, ArenaMap25D) else None
+        ordinary_step_limit = self.config.sentry_step_limit_m
 
         # 0) Update Heavy Robot lifecycle for both teams
         self._update_heavy_robot_lifecycle("blue", dt)
@@ -1340,6 +1478,7 @@ class RMUC2027SentryEnv:
         # 1) Movement, posture timers, cooling, supply reload/heal
         for rid in self._robot_order:
             r = self.robots[rid]
+            r.fire_block_reason = None
             if not r.alive:
                 r.vx = 0.0
                 r.vy = 0.0
@@ -1374,6 +1513,8 @@ class RMUC2027SentryEnv:
                     r.alive = False
                     continue
 
+            x_before, y_before, z_before = r.x, r.y, r.z
+            step_limit = self._step_limit(r)
             # Waypoint following (frozen while actively mounting at workbench)
             mounting_frozen = (
                 r.role == "hero_engineer"
@@ -1392,7 +1533,11 @@ class RMUC2027SentryEnv:
             else:
                 if r.waypoints:
                     tx, ty = r.waypoints[0]
-                    if len(r.waypoints) > 1 and math.hypot(tx - r.x, ty - r.y) < 0.45:
+                    close_to_waypoint = math.hypot(tx - r.x, ty - r.y) < 0.45
+                    if close_to_waypoint and len(r.waypoints) > 1 and (
+                        step_limit is None
+                        or self._movement_clear(r, *r.waypoints[1], step_limit)
+                    ):
                         r.waypoints.pop(0)
                         tx, ty = r.waypoints[0]
                 else:
@@ -1400,25 +1545,32 @@ class RMUC2027SentryEnv:
 
                 dx, dy = tx - r.x, ty - r.y
                 dist = math.hypot(dx, dy)
-                if dist > 0.15:
+                # At a tight grid corner, being within the final-goal tolerance
+                # does not make the next segment reachable. Finish an intermediate
+                # waypoint precisely when the shortcut check above refused it.
+                stop_distance = (
+                    1e-9 if step_limit is not None and len(r.waypoints) > 1
+                    else 0.005 if step_limit is not None else 0.15
+                )
+                if dist > stop_distance:
                     step_dist = min(dist, r.speed_mps * speed_mult * dt)
                     nx = r.x + (dx / dist) * step_dist
                     ny = r.y + (dy / dist) * step_dist
-                    if _arena_is_passable(self.arena, nx, ny) and not self.is_in_restricted_zone(
+                    if self._movement_clear(r, nx, ny, step_limit) and not self.is_in_restricted_zone(
                         r.team, nx, ny
                     ):
                         r.vx = (nx - r.x) / dt
                         r.vy = (ny - r.y) / dt
                         r.x, r.y = nx, ny
                         r.z = _arena_elevation(self.arena, nx, ny)
-                    elif _arena_is_passable(self.arena, nx, r.y) and not self.is_in_restricted_zone(
+                    elif self._movement_clear(r, nx, r.y, step_limit) and not self.is_in_restricted_zone(
                         r.team, nx, r.y
                     ):
                         r.vx = (nx - r.x) / dt
                         r.vy = 0.0
                         r.x = nx
                         r.z = _arena_elevation(self.arena, r.x, r.y)
-                    elif _arena_is_passable(self.arena, r.x, ny) and not self.is_in_restricted_zone(
+                    elif self._movement_clear(r, r.x, ny, step_limit) and not self.is_in_restricted_zone(
                         r.team, r.x, ny
                     ):
                         r.vx = 0.0
@@ -1429,6 +1581,23 @@ class RMUC2027SentryEnv:
                         r.vx, r.vy = 0.0, 0.0
                 else:
                     r.vx, r.vy = 0.0, 0.0
+
+            if cad_arena is not None:
+                self._recover_stalled_navigation(r, dt)
+                # Both ends count so the robot cannot fire on the step that leaves a tunnel.
+                in_tunnel = (r.y >= 6.20 or r.y <= -3.00) and cad_arena.is_in_tunnel(r.x, r.y)
+                leaving_tunnel = (
+                    (r.vx or r.vy)
+                    and (y_before >= 6.20 or y_before <= -3.00)
+                    and cad_arena.is_in_tunnel(x_before, y_before)
+                )
+                if in_tunnel or leaving_tunnel:
+                    r.fire_block_reason = "tunnel"
+                # A continuous ramp can accumulate height within a single substep.
+                elif abs(r.z - z_before) > ordinary_step_limit and not cad_arena.can_move(
+                    (x_before, y_before), (r.x, r.y), max_step_m=ordinary_step_limit
+                ):
+                    r.fire_block_reason = "terrain_step"
 
             if self.is_in_restricted_zone(r.team, r.x, r.y):
                 self.restricted_zone_violations += 1
@@ -1471,7 +1640,11 @@ class RMUC2027SentryEnv:
         # 2) Combat / firing using per-robot independent RNG streams
         for rid in self._robot_order:
             shooter = self.robots[rid]
-            if not shooter.alive:
+            if shooter.role == "sentry" and shooter.locked_target_id is not None:
+                locked = self.robots.get(shooter.locked_target_id)
+                if locked is None or not self._valid_combat_target(shooter, locked):
+                    shooter.locked_target_id = None
+            if not shooter.alive or shooter.fire_block_reason is not None:
                 continue
             if shooter.role == "hero_engineer" and shooter.phase != HeroEngineerPhase.COMBAT:
                 continue
@@ -1491,9 +1664,7 @@ class RMUC2027SentryEnv:
 
             rng = self._robot_rngs[rid]
             dist = math.hypot(target.x - shooter.x, target.y - shooter.y)
-            elev_bonus = 0.05 if shooter.z > target.z + 0.2 else 0.0
-            base_hit = (0.85 - 0.05 * dist + elev_bonus) * self._episode_hit_prob_mult
-            hit_prob = float(np.clip(base_hit, 0.15, 0.92))
+            hit_prob = self._hit_probability(dist, elevated=shooter.z > target.z + 0.2)
 
             shooter.ammo -= 1
             shooter.heat += shot_heat
@@ -1517,25 +1688,72 @@ class RMUC2027SentryEnv:
                 target.last_damaged_time_s = self.match_time_s
                 if target.hp <= 0.0:
                     target.alive = False
+                    target.locked_target_id = None
+                    # Later shooters may kill a target after a sentry's turn.
+                    # Clear stale locks in this same physics step, even at terminal.
+                    for robot in self.robots.values():
+                        if robot.locked_target_id == target.robot_id:
+                            robot.locked_target_id = None
 
         # 3) Battlefield Control & Central Buff
         self._update_battlefield_control(dt)
+
+    def _hit_probability(self, distance_m: float, *, elevated: bool = False) -> float:
+        nominal_peak = 0.27
+        nominal_floor = 0.14
+        distance_fraction = min(1.0, max(0.0, (distance_m - 3.0) / 3.0))
+        nominal_probability = nominal_peak + (nominal_floor - nominal_peak) * distance_fraction
+
+        # Scale the curve together when elevation or episode modifiers change the peak.
+        elevation_bonus = 0.05 if elevated else 0.0
+        peak = (nominal_peak + elevation_bonus) * self._episode_hit_prob_mult
+        peak = min(0.92, max(0.15, peak))
+        return nominal_probability * (peak / nominal_peak)
 
     def _has_robot_los(self, a: RobotState, b: RobotState) -> bool:
         sh = self.config.sensor_height_m
         return _arena_has_los(self.arena, a.x, a.y, a.z + sh, b.x, b.y, b.z + sh)
 
+    def _combat_range(self, shooter: RobotState) -> float:
+        return (self.config.sentry_target_range_m if shooter.role == "sentry"
+                else self.config.engagement_range_m)
+
+    def _valid_combat_target(self, shooter: RobotState, target: RobotState) -> bool:
+        return (
+            shooter.alive
+            and target.alive
+            and target.team != shooter.team
+            and math.hypot(target.x - shooter.x, target.y - shooter.y)
+            <= self._combat_range(shooter)
+            and self._has_robot_los(shooter, target)
+        )
+
     def _select_combat_target(self, shooter: RobotState) -> Optional[RobotState]:
+        """Select at a fire-ready physics step; sentry acquisition retries at <=25 Hz.
+
+        A sentry keeps a valid lock without rerolling or switching to a closer
+        enemy. An invalid lock is cleared before a single acquisition attempt.
+        The 90% setting concerns acquisition, not bullet hit probability.
+        """
+        if shooter.role == "sentry":
+            locked = self.robots.get(shooter.locked_target_id)
+            if locked is not None and self._valid_combat_target(shooter, locked):
+                return locked
+            shooter.locked_target_id = None
         best: Optional[RobotState] = None
-        best_dist = self.config.engagement_range_m
+        best_dist = self._combat_range(shooter)
         for rid in self._robot_order:
             other = self.robots[rid]
-            if not other.alive or other.team == shooter.team:
+            if not other.alive or other.team == shooter.team or not shooter.alive:
                 continue
             dist = math.hypot(other.x - shooter.x, other.y - shooter.y)
             if dist <= best_dist and self._has_robot_los(shooter, other):
                 best_dist = dist
                 best = other
+        if best is not None and shooter.role == "sentry":
+            if self._target_lock_rngs[shooter.robot_id].random() >= self.config.sentry_lock_probability:
+                return None
+            shooter.locked_target_id = best.robot_id
         return best
 
     def _currently_spotted_enemies(self, team: str) -> set[str]:
@@ -1547,7 +1765,7 @@ class RMUC2027SentryEnv:
             if other.team != team and other.alive:
                 if (
                     math.hypot(other.x - ego.x, other.y - ego.y)
-                    <= self.config.engagement_range_m * 1.35
+                    <= self.config.sentry_target_range_m
                     and self._has_robot_los(ego, other)
                 ):
                     spotted.add(rid)

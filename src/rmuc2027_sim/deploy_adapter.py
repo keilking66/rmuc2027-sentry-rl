@@ -23,6 +23,7 @@ from .env import (
     TacticalAction,
     _arena_is_passable,
     _semantic_anchor,
+    _tunnel_guard_target,
     load_default_arena,
 )
 
@@ -231,7 +232,7 @@ class SentryPolicyAdapter:
                 else _semantic_anchor(self.arena, "enemy_outpost", self.team)
             )
         elif act == TacticalAction.HOLD_TUNNEL_CHOKE:
-            raw = _semantic_anchor(self.arena, "tunnel_choke", self.team)
+            raw = _tunnel_guard_target(self.arena, self.team)
         elif act == TacticalAction.SUPPORT_ALLY:
             raw = (
                 tuple(ctx["ally_std_xy"])

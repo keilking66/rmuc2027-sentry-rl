@@ -116,14 +116,14 @@ def eval_vs_scripted(
     trajectories: dict[str, list[tuple[float, float]]] = {}
     phase_counts = {ph: np.zeros(len(TacticalAction), dtype=np.int64) for ph in PHASES}
 
-    total_wins = total_surv = total_eps = total_viol = 0
+    total_wins = total_surv = total_red_defeats = total_red_step = total_eps = total_viol = 0
     total_rets: list[float] = []
     total_ctrls: list[float] = []
     total_mines: list[float] = []
     total_retreat_shares: list[float] = []
 
     for s_idx, style in enumerate(OPPONENT_STYLES):
-        wins = surv = viol = 0
+        wins = surv = red_defeats = red_step = viol = 0
         rets: list[float] = []
         ctrls: list[float] = []
         mines: list[float] = []
@@ -169,6 +169,8 @@ def eval_vs_scripted(
             alive = bool(env.robots["blue_sentry"].alive)
             wins += int(outcome == 1)
             surv += int(alive)
+            red_defeats += int(not env.robots["red_sentry"].alive)
+            red_step += int(env.red_sentry_can_cross_steps)
             rets.append(ep_ret)
             ctrls.append(
                 float(info.get("blue_control_score", 0.0)) - float(info.get("red_control_score", 0.0))
@@ -184,6 +186,8 @@ def eval_vs_scripted(
         per_style[style] = {
             "win_rate": wins / episodes_per_style,
             "survival_rate": surv / episodes_per_style,
+            "red_sentry_defeat_rate": red_defeats / episodes_per_style,
+            "red_step_enabled_episodes": red_step,
             "mean_return": float(np.mean(rets)),
             "mean_control_diff": float(np.mean(ctrls)),
             "mean_mining_diff": float(np.mean(mines)),
@@ -192,6 +196,8 @@ def eval_vs_scripted(
         }
         total_wins += wins
         total_surv += surv
+        total_red_defeats += red_defeats
+        total_red_step += red_step
         total_eps += episodes_per_style
         total_viol += viol
         total_rets.extend(rets)
@@ -201,6 +207,9 @@ def eval_vs_scripted(
 
     phase_counts_list = {k: v.tolist() for k, v in phase_counts.items()}
     return {
+        "episodes_total": total_eps,
+        "red_step_enabled_episodes": total_red_step,
+        "overall_red_sentry_defeat_rate": total_red_defeats / max(total_eps, 1),
         "overall_win_rate": total_wins / max(total_eps, 1),
         "overall_survival_rate": total_surv / max(total_eps, 1),
         "overall_mean_return": float(np.mean(total_rets)),
@@ -227,6 +236,7 @@ def eval_head_to_head(
     ctrl_diffs: list[float] = []
     mine_diffs: list[float] = []
     total_viol = 0
+    red_step = {"a_as_blue": 0, "b_as_blue": 0}
 
     for side in ("a_as_blue", "b_as_blue"):
         for ep in range(episodes_per_side):
@@ -255,6 +265,7 @@ def eval_head_to_head(
                 info.get("red_mining_score", 0.0)
             )
             total_viol += int(info.get("restricted_zone_violations", 0))
+            red_step[side] += int(env.red_sentry_can_cross_steps)
 
             if side == "a_as_blue":
                 if outcome == 1:
@@ -281,6 +292,7 @@ def eval_head_to_head(
     draws = draws_blue + draws_red
     return {
         "episodes_total": total,
+        "red_step_enabled_episodes": red_step,
         "a_wins": a_wins,
         "b_wins": b_wins,
         "draws": draws,

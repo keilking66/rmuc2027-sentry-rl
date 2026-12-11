@@ -33,6 +33,98 @@ def test_default_arena_is_real_cad_map_with_snapped_landmarks() -> None:
             assert env.arena.is_navigable(lx, ly), f"Landmark {team}.{name} ({lx}, {ly}) not navigable"
 
 
+def test_hit_probability_falls_linearly_between_three_and_six_meters() -> None:
+    env = RMUC2027SentryEnv(arena=SyntheticArena25D(), seed=0)
+    assert env._hit_probability(1.0) == pytest.approx(0.27)
+    assert env._hit_probability(3.0) == pytest.approx(0.27)
+    assert env._hit_probability(4.5) == pytest.approx(0.205)
+    assert env._hit_probability(6.0) == pytest.approx(0.14)
+    assert env._hit_probability(env.config.engagement_range_m) == pytest.approx(0.14)
+
+    env._episode_hit_prob_mult = 1.10
+    peak = env._hit_probability(3.0, elevated=True)
+    assert peak == pytest.approx(0.32 * 1.10)
+    assert env._hit_probability(6.0, elevated=True) == pytest.approx(peak * 0.14 / 0.27)
+
+
+def test_sentry_crosses_cad_step_only_with_red_episode_capability() -> None:
+    env = RMUC2027SentryEnv(seed=221004)
+    arena = env.arena
+    assert isinstance(arena, ArenaMap25D)
+    low, high = arena.grid_to_world(147, 240), arena.grid_to_world(147, 241)
+    assert 0.34 < arena.height_m[147, 241] - arena.height_m[147, 240] < 0.37
+
+    for seed, team, expected in ((221004, "blue", False), (221004, "red", True)):
+        env.reset(seed=seed)
+        assert env.red_sentry_can_cross_steps
+        sentry = env.robots[f"{team}_sentry"]
+        sentry.x, sentry.y = low
+        sentry.z = float(arena.height_m[147, 240])
+        sentry.waypoints = [high]
+        env._physics_substep(0.04)
+        assert (arena.world_to_grid(sentry.x, sentry.y) == (147, 241)) is expected
+
+    env.reset(seed=0)
+    assert not env.red_sentry_can_cross_steps
+    red = env.robots["red_sentry"]
+    red.x, red.y = low
+    red.waypoints = [high]
+    env._physics_substep(0.04)
+    assert arena.world_to_grid(red.x, red.y) == (147, 240)
+
+
+def test_blue_sentry_climbs_cad_highland_via_continuous_route() -> None:
+    env = RMUC2027SentryEnv(seed=0)
+    sentry = env.robots["blue_sentry"]
+    start, goal = (7.0, 3.0), (2.0, 4.0)
+    sentry.x, sentry.y = start
+    env._plan_waypoints(sentry, goal)
+    assert len(sentry.waypoints) > 1
+    for _ in range(400):
+        env._physics_substep(0.04)
+        assert sentry.fire_block_reason != "terrain_step"
+    assert (sentry.x, sentry.y) == pytest.approx(goal, abs=0.02)
+    assert sentry.z == pytest.approx(0.30, abs=0.02)
+
+
+@pytest.mark.parametrize(
+    ("team", "start", "end", "reason"),
+    [
+        ("blue", (269, 260), (269, 260), "tunnel"),
+        ("blue", (267, 373), (269, 373), "tunnel"),
+        ("red", (147, 240), (147, 241), "terrain_step"),
+    ],
+)
+def test_cad_traversal_blocks_ready_weapon(monkeypatch, team, start, end, reason) -> None:
+    env = RMUC2027SentryEnv(seed=221004)
+    env.reset(seed=221004)
+    arena = env.arena
+    assert isinstance(arena, ArenaMap25D)
+    shooter = env.robots[f"{team}_sentry"]
+    target = env.robots["red_sentry" if team == "blue" else "blue_sentry"]
+    monkeypatch.setattr(env, "_select_combat_target", lambda robot: target if robot is shooter else None)
+    shooter.x, shooter.y = arena.grid_to_world(*start)
+    shooter.z = float(arena.height_m[start])
+    shooter.target_xy = arena.grid_to_world(*end)
+    shooter.waypoints = [shooter.target_xy]
+    ammo, hp = shooter.ammo, target.hp
+
+    env._physics_substep(0.04)
+    assert arena.world_to_grid(shooter.x, shooter.y) == end
+    assert shooter.fire_block_reason == reason
+    assert shooter.ammo == ammo
+    assert shooter.heat == shooter.fire_cooldown_s == 0.0
+    assert target.hp == hp
+
+    if start == end:
+        shooter.x, shooter.y = (2.0, 1.0)
+        shooter.target_xy = (shooter.x, shooter.y)
+        shooter.waypoints.clear()
+    env._physics_substep(0.04)
+    assert shooter.fire_block_reason is None
+    assert shooter.ammo == ammo - 1
+
+
 def test_hero_engineer_three_phase_transition() -> None:
     """Verify mining -> mounting_barrel -> combat transitions driven by match_time_s."""
     cfg = MatchConfig(

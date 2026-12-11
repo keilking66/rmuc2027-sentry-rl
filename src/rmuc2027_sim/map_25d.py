@@ -15,12 +15,37 @@ from __future__ import annotations
 import heapq
 import json
 import math
+from array import array
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional, Sequence, Tuple
 
 import numpy as np
 from scipy.ndimage import maximum_filter, minimum_filter
+from scipy.sparse import csr_matrix
+from scipy.sparse.csgraph import connected_components, dijkstra
+
+_DIAGONAL_COST = math.sqrt(2.0)
+_NEIGHBORS = (
+    (-1, 0, 1.0), (1, 0, 1.0), (0, -1, 1.0), (0, 1, 1.0),
+    (-1, -1, _DIAGONAL_COST), (-1, 1, _DIAGONAL_COST),
+    (1, -1, _DIAGONAL_COST), (1, 1, _DIAGONAL_COST),
+)
+_NEIGHBORS_BY_MASK = tuple(
+    tuple(neighbor for bit, neighbor in enumerate(_NEIGHBORS) if mask & (1 << bit))
+    for mask in range(256)
+)
+
+# Passage mouths from the existing CAD navigation landmarks, in world meters.
+# Bounds are (min x, max x, min y, max y).
+TUNNEL_BOUNDS = (
+    (-1.50, -0.40, 7.20, 8.00),
+    (-0.60, 0.60, 8.15, 8.95),
+    (0.40, 1.50, -4.75, -3.95),
+    (-0.60, 0.60, -5.70, -4.90),
+    (4.15, 4.95, 6.20, 7.50),
+    (-4.95, -4.15, -4.30, -3.00),
+)
 
 # Official RMUC 2027 competition rectangle (28.0 m x 15.0 m)
 DEFAULT_X_MIN = -14.0
@@ -285,23 +310,63 @@ class ArenaMap25D:
             return False
         return not bool(self.nav_blocked[r, c])
 
+    def is_in_tunnel(self, x: float, y: float) -> bool:
+        """Whether a robot center is in one of the six CAD tunnel passages."""
+        for xmin, xmax, ymin, ymax in TUNNEL_BOUNDS:
+            if ymin <= y <= ymax and xmin <= x <= xmax:
+                return True
+        return False
+
     def can_move(
         self,
         p0: Sequence[float],
         p1: Sequence[float],
         step_m: Optional[float] = None,
+        *,
+        max_step_m: Optional[float] = None,
     ) -> bool:
         """Return True if the straight-line segment p0 -> p1 is collision-free on nav_blocked."""
         x0, y0 = float(p0[0]), float(p0[1])
         x1, y1 = float(p1[0]), float(p1[1])
-        if not self.is_navigable(x0, y0) or not self.is_navigable(x1, y1):
-            return False
+        if max_step_m is None:
+            if not self.is_navigable(x0, y0) or not self.is_navigable(x1, y1):
+                return False
+        else:
+            prev_r, prev_c = self.world_to_grid(x0, y0)
+            end_r, end_c = self.world_to_grid(x1, y1)
+            if not (0 <= prev_r < self.rows and 0 <= end_r < self.rows
+                    and 0 <= prev_c < self.cols and 0 <= end_c < self.cols):
+                return False
+            if self.nav_blocked[prev_r, prev_c] or self.nav_blocked[end_r, end_c]:
+                return False
+            row_delta, col_delta = end_r - prev_r, end_c - prev_c
+            if row_delta == col_delta == 0:
+                return True
+            edges = self._step_edges(max_step_m)
+            if abs(row_delta) + abs(col_delta) == 1:
+                return bool(edges[row_delta + 1, col_delta + 1, prev_r, prev_c])
 
         dist = math.hypot(x1 - x0, y1 - y0)
         if dist == 0.0:
             return True
 
         step = step_m if step_m is not None else self.resolution_m * 0.5
+        if max_step_m is not None:
+            step = min(step, self.resolution_m / 3)
+            n = max(1, math.ceil(dist / step))
+            if n > 12:
+                ts = np.linspace(0.0, 1.0, n + 1)
+                rr = np.floor((y0 + ts * (y1 - y0) - self.y_min) / self.resolution_m).astype(np.intp)
+                cc = np.floor((x0 + ts * (x1 - x0) - self.x_min) / self.resolution_m).astype(np.intp)
+                return bool(np.all(edges[np.diff(rr) + 1, np.diff(cc) + 1, rr[:-1], cc[:-1]]))
+            for i in range(1, n + 1):
+                t = i / n
+                r, c = self.world_to_grid(x0 + (x1 - x0) * t, y0 + (y1 - y0) * t)
+                dr, dc = r - prev_r, c - prev_c
+                if (dr or dc) and not edges[dr + 1, dc + 1, prev_r, prev_c]:
+                    return False
+                prev_r, prev_c = r, c
+            return True
         n_steps = max(1, int(math.ceil(dist / step)))
         ts = np.linspace(0.0, 1.0, n_steps + 1)
         xs = x0 + ts * (x1 - x0)
@@ -313,13 +378,70 @@ class ArenaMap25D:
             return False
         return not bool(np.any(self.nav_blocked[rr, cc]))
 
+    def _step_edges(self, limit_m: float) -> np.ndarray:
+        cache = self.__dict__.setdefault("_step_edges_by_limit", {})
+        if limit_m in cache:
+            return cache[limit_m]
+
+        free = ~self.nav_blocked
+        # On navigable cells height_m is the walkable surface above the base floor.
+        floor = self.height_m
+        edges = np.zeros((3, 3, self.rows, self.cols), dtype=bool)
+        for dr in (-1, 0, 1):
+            for dc in (-1, 0, 1):
+                r0 = slice(max(0, -dr), self.rows - max(0, dr))
+                c0 = slice(max(0, -dc), self.cols - max(0, dc))
+                r1 = slice(max(0, dr), self.rows - max(0, -dr))
+                c1 = slice(max(0, dc), self.cols - max(0, -dc))
+                origin, dest = (r0, c0), (r1, c1)
+                allowed = free[origin] & free[dest] & (np.abs(floor[dest] - floor[origin]) <= limit_m)
+                if dr and dc:
+                    for corner in ((r1, c0), (r0, c1)):
+                        allowed &= free[corner]
+                        allowed &= np.abs(floor[corner] - floor[origin]) <= limit_m
+                        allowed &= np.abs(floor[dest] - floor[corner]) <= limit_m
+                edges[dr + 1, dc + 1, r0, c0] = allowed
+        cache[limit_m] = edges
+        return edges
+
+    def _step_route_index(self, limit_m: float) -> tuple[np.ndarray, np.ndarray, bytes]:
+        cache = self.__dict__.setdefault("_step_route_indexes", {})
+        if limit_m in cache:
+            return cache[limit_m]
+
+        edges = self._step_edges(limit_m).copy()
+        edges[1, 1] = False
+        dr, dc, r, c = np.nonzero(edges)
+        origin = r * self.cols + c
+        dest = (r + dr - 1) * self.cols + c + dc - 1
+        cost = np.where((dr == 1) | (dc == 1), 1.0, math.sqrt(2.0))
+        size = self.rows * self.cols
+        graph = csr_matrix((cost, (origin, dest)), shape=(size, size))
+        _, labels = connected_components(graph, directed=False)
+
+        # Landmark distances tighten A*'s lower bound around walls and cliffs.
+        largest = int(np.bincount(labels).argmax())
+        cells = np.flatnonzero(labels == largest)
+        landmarks = [int(cells[0])]
+        distances = []
+        for _ in range(min(8, len(cells))):
+            distances.append(dijkstra(graph, indices=landmarks[-1]))
+            farthest = np.min(np.asarray(distances)[:, cells], axis=0).argmax()
+            landmarks.append(int(cells[farthest]))
+        neighbor_mask = np.zeros((self.rows, self.cols), dtype=np.uint8)
+        for bit, (dr, dc, _) in enumerate(_NEIGHBORS):
+            neighbor_mask[edges[dr + 1, dc + 1]] |= 1 << bit
+        index = (labels.reshape(self.rows, self.cols),
+                 np.asarray(distances).reshape(-1, self.rows, self.cols), neighbor_mask.tobytes())
+        cache[limit_m] = index
+        return index
+
     def line_of_sight_3d(
         self,
         p0: Sequence[float],
         p1: Sequence[float],
         z_eye: float = 0.45,
         z_target: Optional[float] = None,
-        step_m: Optional[float] = None,
     ) -> bool:
         """3D line-of-sight raycast against the 2.5D heightfield ``height_m``.
 
@@ -332,38 +454,42 @@ class ArenaMap25D:
         z0 = float(p0[2]) if len(p0) >= 3 else float(z_eye)
         z1 = float(p1[2]) if len(p1) >= 3 else (float(z_target) if z_target is not None else float(z_eye))
 
-        dist = math.hypot(x1 - x0, y1 - y0)
-        if dist == 0.0:
-            r, c = self.world_to_grid(x0, y0)
-            if r < 0 or r >= self.rows or c < 0 or c >= self.cols:
-                return False
-            return min(z0, z1) > float(self.height_m[r, c])
-
-        step = step_m if step_m is not None else self.resolution_m * 0.5
-        n_steps = max(2, int(math.ceil(dist / step)))
-        # Exclude exact endpoints only if needed? Check interior + endpoints.
-        ts = np.linspace(0.0, 1.0, n_steps + 1)
-        xs = x0 + ts * (x1 - x0)
-        ys = y0 + ts * (y1 - y0)
-        zs = z0 + ts * (z1 - z0)
-
-        cc = np.floor((xs - self.x_min) / self.resolution_m).astype(np.int32)
-        rr = np.floor((ys - self.y_min) / self.resolution_m).astype(np.int32)
-        if np.any((rr < 0) | (rr >= self.rows) | (cc < 0) | (cc >= self.cols)):
+        x0, x1 = (x0 - self.x_min) / self.resolution_m, (x1 - self.x_min) / self.resolution_m
+        y0, y1 = (y0 - self.y_min) / self.resolution_m, (y1 - self.y_min) / self.resolution_m
+        if not (0 <= x0 < self.cols and 0 <= x1 < self.cols
+                and 0 <= y0 < self.rows and 0 <= y1 < self.rows):
+            return False
+        if self.height_m[int(y0), int(x0)] >= z0 or self.height_m[int(y1), int(x1)] >= z1:
             return False
 
-        terrain_h = self.height_m[rr, cc]
-        return not bool(np.any(terrain_h >= zs))
+        # Split the ray at grid boundaries. Every nonzero interval lies in one cell.
+        crossings = [np.array([0.0, 1.0])]
+        for start, end in ((x0, x1), (y0, y1)):
+            low, high = sorted((start, end))
+            if math.floor(low) + 1 < math.ceil(high):
+                boundaries = np.arange(math.floor(low) + 1, math.ceil(high))
+                crossings.append((boundaries - start) / (end - start))
+        times = np.unique(np.concatenate(crossings))
+        enter, leave = times[:-1], times[1:]
+        middle = (enter + leave) * 0.5
+        cols = (x0 + middle * (x1 - x0)).astype(np.intp)
+        rows = (y0 + middle * (y1 - y0)).astype(np.intp)
+        lowest_ray_z = z0 + (z1 - z0) * (enter if z1 >= z0 else leave)
+        return not bool(np.any(self.height_m[rows, cols] >= lowest_ray_z))
 
     def astar_path(
         self,
         p0: Sequence[float],
         p1: Sequence[float],
+        *,
+        max_step_m: Optional[float] = None,
+        heuristic_weight: float = 1.0,
     ) -> Optional[list[Tuple[float, float]]]:
-        """8-connected A* shortest path on ``nav_blocked``.
+        """8-connected A* path on ``nav_blocked``.
 
         Returns a list of ``(x, y)`` world coordinates from ``p0`` to ``p1``,
         or ``None`` if either endpoint is blocked or no path exists.
+        A heuristic weight above 1 trades shortest-path optimality for speed.
         """
         sr, sc = self.world_to_grid(float(p0[0]), float(p0[1]))
         gr, gc = self.world_to_grid(float(p1[0]), float(p1[1]))
@@ -378,31 +504,39 @@ class ArenaMap25D:
             return [self.grid_to_world(sr, sc)]
 
         blocked = self.nav_blocked
+        landmark_h = None
+        neighbor_mask = None
+        if max_step_m is not None:
+            labels, distances, neighbor_mask = self._step_route_index(max_step_m)
+            if labels[sr, sc] != labels[gr, gc]:
+                return None
+            to_goal = distances[:, gr, gc]
+            if np.isfinite(to_goal).all():
+                first, second = np.argsort(np.abs(distances[:, sr, sc] - to_goal))[-2:]
+                landmark_h = np.maximum(np.abs(distances[first] - to_goal[first]),
+                                        np.abs(distances[second] - to_goal[second]))
         rows, cols = self.rows, self.cols
-        diag_cost = math.sqrt(2.0)
-        neighbors = (
-            (-1, 0, 1.0), (1, 0, 1.0), (0, -1, 1.0), (0, 1, 1.0),
-            (-1, -1, diag_cost), (-1, 1, diag_cost),
-            (1, -1, diag_cost), (1, 1, diag_cost),
-        )
 
-        g_score = np.full((rows, cols), np.inf, dtype=np.float64)
-        g_score[sr, sc] = 0.0
+        g_score = array("d", [math.inf]) * (rows * cols)
+        g_score[sr * cols + sc] = 0.0
         came_from: dict[Tuple[int, int], Tuple[int, int]] = {}
-        closed = np.zeros((rows, cols), dtype=bool)
+        closed = bytearray(rows * cols)
 
         def _h(r: int, c: int) -> float:
             dr = abs(r - gr)
             dc = abs(c - gc)
-            return (dr + dc) + (diag_cost - 2.0) * min(dr, dc)
+            diagonal = dr if dr < dc else dc
+            geometric = (dr + dc) + (_DIAGONAL_COST - 2.0) * diagonal
+            return max(geometric, float(landmark_h[r, c])) if landmark_h is not None else geometric
 
-        open_heap: list[Tuple[float, float, int, int]] = [(_h(sr, sc), 0.0, sr, sc)]
+        open_heap: list[Tuple[float, float, int, int]] = [(heuristic_weight * _h(sr, sc), 0.0, sr, sc)]
 
         while open_heap:
             _, g_cur, r, c = heapq.heappop(open_heap)
-            if closed[r, c]:
+            cell = r * cols + c
+            if closed[cell]:
                 continue
-            closed[r, c] = True
+            closed[cell] = 1
 
             if r == gr and c == gc:
                 path_cells: list[Tuple[int, int]] = [(r, c)]
@@ -413,20 +547,23 @@ class ArenaMap25D:
                 path_cells.reverse()
                 return [self.grid_to_world(pr, pc) for pr, pc in path_cells]
 
+            neighbors = _NEIGHBORS if neighbor_mask is None else _NEIGHBORS_BY_MASK[neighbor_mask[cell]]
             for dr, dc, step_cost in neighbors:
                 nr, nc = r + dr, c + dc
-                if nr < 0 or nr >= rows or nc < 0 or nc >= cols:
-                    continue
-                if closed[nr, nc] or blocked[nr, nc]:
-                    continue
-                # Prevent corner-cutting through diagonal gaps
-                if dr != 0 and dc != 0 and (blocked[r + dr, c] or blocked[r, c + dc]):
+                if neighbor_mask is None:
+                    if nr < 0 or nr >= rows or nc < 0 or nc >= cols or blocked[nr, nc]:
+                        continue
+                    if dr and dc and (blocked[r + dr, c] or blocked[r, c + dc]):
+                        continue
+                next_cell = nr * cols + nc
+                if closed[next_cell]:
                     continue
                 tentative_g = g_cur + step_cost
-                if tentative_g < g_score[nr, nc]:
-                    g_score[nr, nc] = tentative_g
+                if tentative_g < g_score[next_cell]:
+                    g_score[next_cell] = tentative_g
                     came_from[(nr, nc)] = (r, c)
-                    heapq.heappush(open_heap, (tentative_g + _h(nr, nc), tentative_g, nr, nc))
+                    priority = tentative_g + heuristic_weight * _h(nr, nc)
+                    heapq.heappush(open_heap, (priority, tentative_g, nr, nc))
 
         return None
 

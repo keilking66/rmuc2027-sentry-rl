@@ -129,3 +129,12 @@ def test_los_3d_distinguishes_high_and_low_cover(arena: ArenaMap25D) -> None:
                 found_low_case = True
                 break
     assert found_low_case, "Could not find a low-cover test pair"
+
+
+def test_replay_ray_is_blocked_by_thin_cad_cover(arena: ArenaMap25D) -> None:
+    # Sentry shot at 4.84 s in the V4 seed-221000 replay.
+    blue = (2.537595, 6.446257, 0.848737)
+    red = (0.357268, 0.373565, 0.982194)
+    assert not arena.line_of_sight_3d(blue, red)
+    assert not arena.line_of_sight_3d(red, blue)
+    assert arena.line_of_sight_3d((*blue[:2], 2.5), (*red[:2], 2.5))
