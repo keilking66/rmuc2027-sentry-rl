@@ -787,21 +787,27 @@ class RMUC2027SentryEnv:
 
     def is_in_restricted_zone(self, team: str, x: float, y: float) -> bool:
         """Check R56 (enemy base), R57 (enemy supply/assembly), and R64 (dart launch)."""
-        # R56: Enemy Base Restricted Zone
-        eb_x, eb_y = _semantic_anchor(self.arena, "enemy_base", team)
-        if math.hypot(x - eb_x, y - eb_y) < self.config.restricted_base_radius_m:
-            return True
-        # R57: Enemy Supply & Assembly Restricted Zone
-        es_x, es_y = _semantic_anchor(self.arena, "enemy_supply", team)
-        if math.hypot(x - es_x, y - es_y) < self.config.restricted_supply_radius_m:
-            return True
-        ew_x, ew_y = _semantic_anchor(self.arena, "enemy_workbench", team)
-        if math.hypot(x - ew_x, y - ew_y) < self.config.restricted_supply_radius_m:
-            return True
-        # R64: Both Dart Launch Station Restricted Zones
-        for d_name in ("dart_launch", "enemy_dart_launch"):
-            dx, dy = _semantic_anchor(self.arena, d_name, team)
-            if math.hypot(x - dx, y - dy) < self.config.restricted_dart_radius_m:
+        zones_by_team = self.__dict__.get("_restricted_zones_cache")
+        if zones_by_team is None:
+            lm = _build_arena_landmarks(self.arena)
+            r_base_sq = self.config.restricted_base_radius_m ** 2
+            r_sup_sq = self.config.restricted_supply_radius_m ** 2
+            r_dart_sq = self.config.restricted_dart_radius_m ** 2
+            zones_by_team = {
+                t: (
+                    (*lm[t]["enemy_base"], r_base_sq),
+                    (*lm[t]["enemy_supply"], r_sup_sq),
+                    (*lm[t]["enemy_workbench"], r_sup_sq),
+                    (*lm[t]["dart_launch"], r_dart_sq),
+                    (*lm[t]["enemy_dart_launch"], r_dart_sq),
+                )
+                for t in ("blue", "red")
+            }
+            self.__dict__["_restricted_zones_cache"] = zones_by_team
+        for zx, zy, r_sq in zones_by_team[team]:
+            dx = x - zx
+            dy = y - zy
+            if dx * dx + dy * dy < r_sq:
                 return True
         return False
 
@@ -955,7 +961,8 @@ class RMUC2027SentryEnv:
                 r.waypoints = [(gx, gy)]
                 return
 
-            # Bucketed A* cache (1.0 m grid buckets)
+            # Bucketed A* cache (1.0 m grid buckets); endpoints derived purely from key
+            # so cached routes are deterministic and free of cross-episode order dependence.
             aid = id(self.arena)
             cache = _ASTAR_CACHE.setdefault(aid, {})
             key = (
@@ -966,8 +973,8 @@ class RMUC2027SentryEnv:
             )
             cached = cache.get(key)
             if cached is None:
-                p0 = _snap_to_navigable(self.arena, r.x, r.y)
-                p1 = _snap_to_navigable(self.arena, gx, gy)
+                p0 = _snap_to_navigable(self.arena, float(key[0]), float(key[1]))
+                p1 = _snap_to_navigable(self.arena, float(key[2]), float(key[3]))
                 raw_path = self.arena.astar_path(p0, p1)
                 if raw_path and len(raw_path) > 1:
                     # Subsample every ~16 cells (0.8 m) for fast waypoint following
@@ -978,7 +985,10 @@ class RMUC2027SentryEnv:
                 else:
                     cached = [p1]
                 cache[key] = cached
-            r.waypoints = list(cached)
+            waypoints = list(cached)
+            if waypoints:
+                waypoints[-1] = (gx, gy)
+            r.waypoints = waypoints
         else:
             r.waypoints = [(gx, gy)]
 
@@ -1369,36 +1379,36 @@ class RMUC2027SentryEnv:
 
     def _update_battlefield_control(self, dt: float) -> None:
         """RMUC 2027 V1.0.0 Battlefield Control Positions & Control Score."""
-        # Position anchor pairs
-        pos_points = {
-            "blue_outpost_pos": (
-                _semantic_anchor(self.arena, "outpost", "blue"),
-                _semantic_anchor(self.arena, "central_highland", "blue"),
-            ),
-            "red_outpost_pos": (
-                _semantic_anchor(self.arena, "outpost", "red"),
-                _semantic_anchor(self.arena, "central_highland", "red"),
-            ),
-            "blue_base_pos": (
-                _semantic_anchor(self.arena, "base", "blue"),
-                _semantic_anchor(self.arena, "fortress", "blue"),
-            ),
-            "red_base_pos": (
-                _semantic_anchor(self.arena, "base", "red"),
-                _semantic_anchor(self.arena, "fortress", "red"),
-            ),
-        }
+        pos_points = self.__dict__.get("_battlefield_pos_points")
+        if pos_points is None:
+            lm = _build_arena_landmarks(self.arena)
+            pos_points = (
+                ("blue_outpost_pos", lm["blue"]["outpost"], lm["blue"]["central_highland"]),
+                ("red_outpost_pos", lm["red"]["outpost"], lm["red"]["central_highland"]),
+                ("blue_base_pos", lm["blue"]["base"], lm["blue"]["fortress"]),
+                ("red_base_pos", lm["red"]["base"], lm["red"]["fortress"]),
+            )
+            self.__dict__["_battlefield_pos_points"] = pos_points
 
-        for pos_name, pts in pos_points.items():
+        alive_robots = [r for r in self.robots.values() if r.alive]
+        for pos_name, (p1x, p1y), (p2x, p2y) in pos_points:
             owner = self.position_owner[pos_name]
             attacker = "red" if owner == "blue" else "blue"
 
             owner_present = False
             attacker_present = False
-            for r in self.robots.values():
-                if not r.alive:
+            for r in alive_robots:
+                dx1 = r.x - p1x
+                dy1 = r.y - p1y
+                if dx1 * dx1 + dy1 * dy1 < 4.84:
+                    if r.team == owner:
+                        owner_present = True
+                    else:
+                        attacker_present = True
                     continue
-                if any(math.hypot(r.x - px, r.y - py) < 2.2 for px, py in pts):
+                dx2 = r.x - p2x
+                dy2 = r.y - p2y
+                if dx2 * dx2 + dy2 * dy2 < 4.84:
                     if r.team == owner:
                         owner_present = True
                     else:

@@ -359,9 +359,14 @@ class ArenaMap25D:
                 rr = np.floor((y0 + ts * (y1 - y0) - self.y_min) / self.resolution_m).astype(np.intp)
                 cc = np.floor((x0 + ts * (x1 - x0) - self.x_min) / self.resolution_m).astype(np.intp)
                 return bool(np.all(edges[np.diff(rr) + 1, np.diff(cc) + 1, rr[:-1], cc[:-1]]))
+            inv_res = 1.0 / self.resolution_m
+            x_min = self.x_min
+            y_min = self.y_min
+            dx = (x1 - x0) / n
+            dy = (y1 - y0) / n
             for i in range(1, n + 1):
-                t = i / n
-                r, c = self.world_to_grid(x0 + (x1 - x0) * t, y0 + (y1 - y0) * t)
+                r = int(math.floor((y0 + dy * i - y_min) * inv_res))
+                c = int(math.floor((x0 + dx * i - x_min) * inv_res))
                 dr, dc = r - prev_r, c - prev_c
                 if (dr or dc) and not edges[dr + 1, dc + 1, prev_r, prev_c]:
                     return False
@@ -459,23 +464,70 @@ class ArenaMap25D:
         if not (0 <= x0 < self.cols and 0 <= x1 < self.cols
                 and 0 <= y0 < self.rows and 0 <= y1 < self.rows):
             return False
-        if self.height_m[int(y0), int(x0)] >= z0 or self.height_m[int(y1), int(x1)] >= z1:
+        height_flat = self.__dict__.get("_height_mv")
+        if height_flat is None:
+            height_flat = memoryview(np.ascontiguousarray(self.height_m, dtype=np.float64).ravel())
+            self.__dict__["_height_mv"] = height_flat
+        cols = self.cols
+        rows = self.rows
+        cx, cy = int(x0), int(y0)
+        ex, ey = int(x1), int(y1)
+        if height_flat[cy * cols + cx] >= z0 or height_flat[ey * cols + ex] >= z1:
             return False
+        if cx == ex and cy == ey:
+            return True
 
-        # Split the ray at grid boundaries. Every nonzero interval lies in one cell.
-        crossings = [np.array([0.0, 1.0])]
-        for start, end in ((x0, x1), (y0, y1)):
-            low, high = sorted((start, end))
-            if math.floor(low) + 1 < math.ceil(high):
-                boundaries = np.arange(math.floor(low) + 1, math.ceil(high))
-                crossings.append((boundaries - start) / (end - start))
-        times = np.unique(np.concatenate(crossings))
-        enter, leave = times[:-1], times[1:]
-        middle = (enter + leave) * 0.5
-        cols = (x0 + middle * (x1 - x0)).astype(np.intp)
-        rows = (y0 + middle * (y1 - y0)).astype(np.intp)
-        lowest_ray_z = z0 + (z1 - z0) * (enter if z1 >= z0 else leave)
-        return not bool(np.any(self.height_m[rows, cols] >= lowest_ray_z))
+        # Exact grid-boundary DDA traversal: every nonzero interval lies in one cell.
+        dx = x1 - x0
+        dy = y1 - y0
+        dz = z1 - z0
+        dz_nonneg = dz >= 0.0
+        if dx > 0.0:
+            step_x = 1
+            t_max_x = (cx + 1.0 - x0) / dx
+            t_delta_x = 1.0 / dx
+        elif dx < 0.0:
+            step_x = -1
+            t_max_x = (cx - x0) / dx
+            t_delta_x = -1.0 / dx
+        else:
+            step_x = 0
+            t_max_x = math.inf
+            t_delta_x = math.inf
+
+        if dy > 0.0:
+            step_y = 1
+            t_max_y = (cy + 1.0 - y0) / dy
+            t_delta_y = 1.0 / dy
+        elif dy < 0.0:
+            step_y = -1
+            t_max_y = (cy - y0) / dy
+            t_delta_y = -1.0 / dy
+        else:
+            step_y = 0
+            t_max_y = math.inf
+            t_delta_y = math.inf
+
+        t_cur = 0.0
+        while True:
+            t_next = t_max_x if t_max_x < t_max_y else t_max_y
+            if t_next > 1.0:
+                t_next = 1.0
+            if t_next > t_cur:
+                lowest_ray_z = z0 + dz * (t_cur if dz_nonneg else t_next)
+                if height_flat[cy * cols + cx] >= lowest_ray_z:
+                    return False
+            if t_next >= 1.0:
+                return True
+            t_cur = t_next
+            if t_max_x <= t_next:
+                cx += step_x
+                t_max_x += t_delta_x
+            if t_max_y <= t_next:
+                cy += step_y
+                t_max_y += t_delta_y
+            if cx < 0 or cx >= cols or cy < 0 or cy >= rows:
+                return True
 
     def astar_path(
         self,
@@ -504,7 +556,7 @@ class ArenaMap25D:
             return [self.grid_to_world(sr, sc)]
 
         blocked = self.nav_blocked
-        landmark_h = None
+        landmark_flat = None
         neighbor_mask = None
         if max_step_m is not None:
             labels, distances, neighbor_mask = self._step_route_index(max_step_m)
@@ -515,24 +567,29 @@ class ArenaMap25D:
                 first, second = np.argsort(np.abs(distances[:, sr, sc] - to_goal))[-2:]
                 landmark_h = np.maximum(np.abs(distances[first] - to_goal[first]),
                                         np.abs(distances[second] - to_goal[second]))
+                landmark_flat = memoryview(np.ascontiguousarray(landmark_h, dtype=np.float64).ravel())
         rows, cols = self.rows, self.cols
 
         g_score = array("d", [math.inf]) * (rows * cols)
-        g_score[sr * cols + sc] = 0.0
+        start_cell = sr * cols + sc
+        g_score[start_cell] = 0.0
         came_from: dict[Tuple[int, int], Tuple[int, int]] = {}
         closed = bytearray(rows * cols)
+        diag_extra = _DIAGONAL_COST - 2.0
+        heappop = heapq.heappop
+        heappush = heapq.heappush
 
-        def _h(r: int, c: int) -> float:
-            dr = abs(r - gr)
-            dc = abs(c - gc)
-            diagonal = dr if dr < dc else dc
-            geometric = (dr + dc) + (_DIAGONAL_COST - 2.0) * diagonal
-            return max(geometric, float(landmark_h[r, c])) if landmark_h is not None else geometric
-
-        open_heap: list[Tuple[float, float, int, int]] = [(heuristic_weight * _h(sr, sc), 0.0, sr, sc)]
+        dr0 = abs(sr - gr)
+        dc0 = abs(sc - gc)
+        h0 = (dr0 + dc0) + diag_extra * (dr0 if dr0 < dc0 else dc0)
+        if landmark_flat is not None:
+            lh0 = landmark_flat[start_cell]
+            if lh0 > h0:
+                h0 = lh0
+        open_heap: list[Tuple[float, float, int, int]] = [(heuristic_weight * h0, 0.0, sr, sc)]
 
         while open_heap:
-            _, g_cur, r, c = heapq.heappop(open_heap)
+            _, g_cur, r, c = heappop(open_heap)
             cell = r * cols + c
             if closed[cell]:
                 continue
@@ -562,8 +619,14 @@ class ArenaMap25D:
                 if tentative_g < g_score[next_cell]:
                     g_score[next_cell] = tentative_g
                     came_from[(nr, nc)] = (r, c)
-                    priority = tentative_g + heuristic_weight * _h(nr, nc)
-                    heapq.heappush(open_heap, (priority, tentative_g, nr, nc))
+                    hdr = abs(nr - gr)
+                    hdc = abs(nc - gc)
+                    h_val = (hdr + hdc) + diag_extra * (hdr if hdr < hdc else hdc)
+                    if landmark_flat is not None:
+                        lh = landmark_flat[next_cell]
+                        if lh > h_val:
+                            h_val = lh
+                    heappush(open_heap, (tentative_g + heuristic_weight * h_val, tentative_g, nr, nc))
 
         return None
 

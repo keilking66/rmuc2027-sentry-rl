@@ -172,3 +172,35 @@ def test_adapter_and_environment_agree_on_tunnel_hold(arena, team):
     assert command["goal_xy_m"] == pytest.approx(goal)
     assert not arena.is_in_tunnel(*command["goal_xy_m"])
     assert not command["safety_shield_applied"]
+
+
+def test_navigation_caches_have_no_cross_episode_order_dependence(arena):
+    from rmuc2027_sim import env as env_mod
+
+    def rollout_signature(env_inst: env_mod.RMUC2027SentryEnv, seed: int):
+        obs, _ = env_inst.reset(seed=seed)
+        sig = [obs.tolist()]
+        for i in range(40):
+            obs, reward, term, trunc, _ = env_inst.step(i % env_inst.NUM_ACTIONS)
+            robots_state = tuple(
+                (rid, round(r.x, 6), round(r.y, 6), round(r.hp, 4))
+                for rid, r in sorted(env_inst.robots.items())
+            )
+            sig.append((round(float(reward), 8), term, trunc, robots_state))
+            if term or trunc:
+                break
+        return sig
+
+    # Cold start
+    env_mod._ASTAR_CACHE.pop(id(arena), None)
+    arena.__dict__.pop("_sentry_path_cache", None)
+    env_cold = env_mod.RMUC2027SentryEnv(arena=arena)
+    cold_sig = rollout_signature(env_cold, 221003)
+
+    # Warmed with different prior episodes sharing the same arena caches
+    env_warm = env_mod.RMUC2027SentryEnv(arena=arena)
+    for prior_seed in (221001, 221002):
+        rollout_signature(env_warm, prior_seed)
+    warm_sig = rollout_signature(env_warm, 221003)
+
+    assert warm_sig == cold_sig
