@@ -51,6 +51,29 @@ _AGGRESSION_INDEX = {name: i for i, name in enumerate(SEMANTIC_AGGRESSIONS)}
 SEMANTIC_OBS_DIM: int = len(SEMANTIC_TACTICS) + len(SEMANTIC_PRIORITIES) + len(SEMANTIC_AGGRESSIONS) + 1
 # 当前任务 (16 维) + 下一个排队预告任务 (16 维) = 32 维
 SEMANTIC_PAIR_OBS_DIM: int = SEMANTIC_OBS_DIM * 2
+SEMANTIC_SCHEMA_VERSION: str = "rmuc2027_semantic_v1"
+
+
+def semantic_schema_metadata() -> Dict[str, Any]:
+    """Return canonical semantic encoding schema metadata for checkpoint compatibility checks."""
+    return {
+        "schema_version": SEMANTIC_SCHEMA_VERSION,
+        "tactics": list(SEMANTIC_TACTICS),
+        "priorities": list(SEMANTIC_PRIORITIES),
+        "aggressions": list(SEMANTIC_AGGRESSIONS),
+        "slot_dim": SEMANTIC_OBS_DIM,
+        "pair_dim": SEMANTIC_PAIR_OBS_DIM,
+    }
+
+
+def validate_semantic_schema(meta: Mapping[str, Any]) -> None:
+    """Validate that checkpoint semantic schema matches current encoding order and width."""
+    expected = semantic_schema_metadata()
+    for key in ("schema_version", "tactics", "priorities", "aggressions", "slot_dim", "pair_dim"):
+        if meta.get(key) != expected[key]:
+            raise ValueError(
+                f"Semantic schema mismatch on {key!r}: expected {expected[key]!r}, got {meta.get(key)!r}"
+            )
 
 DEFAULT_FALLBACK_CONTEXT: Dict[str, str] = {
     "tactic": "hold",

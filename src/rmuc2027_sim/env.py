@@ -432,9 +432,46 @@ class MatchConfig:
     semantic_low_hp_override_ratio: float = 0.0
     semantic_offset_smooth_coef: float = 0.0
 
+    # V8 Realistic Arena Physics & Combat Rules
+    enforce_central_obstacle_los_height: bool = False
+    central_obstacle_min_los_height_m: float = 2.2
+    fix_non_sentry_navigation: bool = False
+    use_v8_dynamic_hit_model: bool = False
+    close_range_hit_prob: float = 0.75  # 1m-3m stationary hit probability for all roles
+    hit_target_moving_mult: float = 0.78
+    hit_shooter_moving_mult: float = 0.80
+    hit_both_moving_extra_mult: float = 0.88
+    hit_irregular_penalty_max: float = 0.30
+    enable_outpost_attack: bool = False
+    outpost_max_range_m: float = 5.5
+    outpost_armor_height_m: float = 1.62  # RMUC 2027 rotating outpost armor center elevation
+    outpost_max_pitch_deg: float = 36.0
+    outpost_hit_prob: float = 0.85  # All roles have 85% base hit rate vs rotating outpost
+    outpost_fire_rate_mult: float = 0.5  # Half fire rate (2x interval) when timing outpost armor
+
     # Domain randomization (sim-to-real robustness)
     domain_randomization: bool = False
     obs_noise_std: float = 0.0
+
+    @classmethod
+    def v8_realistic(cls, **overrides: Any) -> "MatchConfig":
+        """Factory for full RMUC 2027 V8 realistic rules (all physics & combat fixes enabled)."""
+        defaults: Dict[str, Any] = dict(
+            enable_second_infantry=True,
+            opening_rune_probability=0.90,
+            enable_semantic_queue=True,
+            semantic_alignment_bonus=0.06,
+            semantic_misalignment_penalty=0.03,
+            semantic_task_completion_bonus=0.60,
+            semantic_low_hp_override_ratio=0.30,
+            semantic_offset_smooth_coef=0.025,
+            enforce_central_obstacle_los_height=True,
+            fix_non_sentry_navigation=True,
+            use_v8_dynamic_hit_model=True,
+            enable_outpost_attack=True,
+        )
+        defaults.update(overrides)
+        return cls(**defaults)
 
 
 @dataclass
@@ -449,6 +486,9 @@ class RobotState:
     z: float = 0.0
     vx: float = 0.0
     vy: float = 0.0
+    prev_vx: float = 0.0
+    prev_vy: float = 0.0
+    irregular_motion_score: float = 0.0
     hp: float = 400.0
     max_hp: float = 400.0
     heat: float = 0.0
@@ -527,8 +567,17 @@ class RMUC2027SentryEnv:
         opponent_policy: Optional[Callable[[Dict[str, Any]], int]] = None,
         seed: int = 0,
     ) -> None:
-        self.arena: ArenaLike = arena if arena is not None else load_default_arena()
+        raw_arena: ArenaLike = arena if arena is not None else load_default_arena()
         self.config: MatchConfig = config if config is not None else MatchConfig()
+        if (
+            self.config.enforce_central_obstacle_los_height
+            and isinstance(raw_arena, ArenaMap25D)
+        ):
+            self.arena = raw_arena.with_central_obstacle_los_height(
+                self.config.central_obstacle_min_los_height_m
+            )
+        else:
+            self.arena = raw_arena
         self.opponent_policy = opponent_policy
         self._base_seed = int(seed)
 
@@ -1085,32 +1134,59 @@ class RMUC2027SentryEnv:
         return points
 
     def _recover_stalled_navigation(self, robot: RobotState, dt: float) -> None:
-        """Replan a stationary CAD sentry from its actual cell after one second."""
+        """Replan a stationary CAD robot from its actual cell after sustained stall."""
         limit = self._step_limit(robot)
-        if limit is None:
+        if limit is None and not self.config.fix_non_sentry_navigation:
             return
+        if (
+            robot.role == "hero_engineer"
+            and robot.phase == HeroEngineerPhase.MOUNTING_BARREL
+        ):
+            robot.navigation_stall_s = 0.0
+            return
+        tol = 0.005 if limit is not None else 0.35
         if math.hypot(robot.vx, robot.vy) > 1e-6 or math.hypot(
             robot.target_xy[0] - robot.x, robot.target_xy[1] - robot.y
-        ) <= 0.005:
+        ) <= tol:
             robot.navigation_stall_s = 0.0
             return
         robot.navigation_stall_s += dt
-        if robot.navigation_stall_s < 1.0:
+        stall_thresh = 1.0 if limit is not None else 0.8
+        if robot.navigation_stall_s < stall_thresh:
             return
         robot.navigation_stall_s = 0.0
         robot.navigation_replans += 1
         assert isinstance(self.arena, ArenaMap25D)
-        # Bypass the cached, compressed route. Keep cell centers at tight corners
-        # and retain the same height/collision checks for every movement step.
         goal = robot.target_xy
-        route = self.arena.astar_path(
-            (robot.x, robot.y), goal, max_step_m=limit, heuristic_weight=1.5
-        )
+        if limit is not None:
+            route = self.arena.astar_path(
+                (robot.x, robot.y), goal, max_step_m=limit, heuristic_weight=1.5
+            )
+        else:
+            p0 = _snap_to_navigable(self.arena, robot.x, robot.y)
+            p1 = _snap_to_navigable(self.arena, goal[0], goal[1])
+            raw = self.arena.astar_path(p0, p1, heuristic_weight=1.5)
+            route = self._compress_unrestricted_route(raw) if raw else None
         robot.waypoints = list(route or [])
         if route:
             robot.planned_goal_xy = goal
         if route and route[-1] != goal:
             robot.waypoints.append(goal)
+
+    def _compress_unrestricted_route(self, raw: List[Tuple[float, float]]) -> List[Tuple[float, float]]:
+        """Line-of-sight compress an A* path so heavy/infantry robots never clip corners."""
+        assert isinstance(self.arena, ArenaMap25D)
+        if len(raw) <= 1:
+            return list(raw)
+        points: List[Tuple[float, float]] = []
+        idx = 0
+        while idx < len(raw) - 1:
+            stride = min(48, len(raw) - 1 - idx)
+            while stride > 1 and not self.arena.can_move(raw[idx], raw[idx + stride], step_m=0.15):
+                stride //= 2
+            idx += stride
+            points.append(raw[idx])
+        return points
 
     def _movement_clear(
         self, robot: RobotState, x: float, y: float, limit: Optional[float]
@@ -1171,11 +1247,14 @@ class RMUC2027SentryEnv:
                 p1 = _snap_to_navigable(self.arena, float(key[2]), float(key[3]))
                 raw_path = self.arena.astar_path(p0, p1)
                 if raw_path and len(raw_path) > 1:
-                    # Subsample every ~16 cells (0.8 m) for fast waypoint following
-                    sub = raw_path[::16]
-                    if sub[-1] != raw_path[-1]:
-                        sub.append(raw_path[-1])
-                    cached = sub
+                    if self.config.fix_non_sentry_navigation:
+                        cached = self._compress_unrestricted_route(raw_path)
+                    else:
+                        # Subsample every ~16 cells (0.8 m) for fast waypoint following
+                        sub = raw_path[::16]
+                        if sub[-1] != raw_path[-1]:
+                            sub.append(raw_path[-1])
+                        cached = sub
                 else:
                     cached = [p1]
                 cache[key] = cached
@@ -1332,7 +1411,7 @@ class RMUC2027SentryEnv:
                     self._plan_waypoints(he, _semantic_anchor(self.arena, "central_highland", team))
             std = self.robots[f"{team}_standard"]
             if std.alive:
-                self._plan_waypoints(std, _semantic_anchor(self.arena, "central_highland", team))
+                self._plan_waypoints(std, self._infantry_tactical_target(team, slot=1))
             std2 = self.robots.get(f"{team}_standard_2")
             if std2 is not None and std2.alive:
                 if (
@@ -1342,7 +1421,7 @@ class RMUC2027SentryEnv:
                 ):
                     self._plan_waypoints(std2, self._opening_rune_point(team))
                 else:
-                    self._plan_waypoints(std2, _semantic_anchor(self.arena, "central_highland", team))
+                    self._plan_waypoints(std2, self._infantry_tactical_target(team, slot=2))
 
         # Exact average 2 Hz stepping with 25 Hz physics (12 / 13 substeps alternating)
         exact_substeps = self.config.decision_dt / self.config.physics_dt + self._substep_residual
@@ -1851,13 +1930,31 @@ class RMUC2027SentryEnv:
                 # does not make the next segment reachable. Finish an intermediate
                 # waypoint precisely when the shortcut check above refused it.
                 stop_distance = (
-                    1e-9 if step_limit is not None and len(r.waypoints) > 1
+                    1e-9 if (step_limit is not None or self.config.fix_non_sentry_navigation) and len(r.waypoints) > 1
                     else 0.005 if step_limit is not None else 0.15
                 )
                 if dist > stop_distance:
+                    ux, uy = dx / dist, dy / dist
+                    # Soft anti-overlap separation for non-sentry allies so infantry never pile onto one pixel
+                    if self.config.fix_non_sentry_navigation and r.role != "sentry":
+                        sep_x, sep_y = 0.0, 0.0
+                        for other_id, other_r in self.robots.items():
+                            if other_id == rid or not other_r.alive:
+                                continue
+                            ox_d, oy_d = r.x - other_r.x, r.y - other_r.y
+                            od = math.hypot(ox_d, oy_d)
+                            if 1e-4 < od < 0.75:
+                                w_sep = (0.75 - od) / 0.75
+                                sep_x += (ox_d / od) * w_sep * 0.65
+                                sep_y += (oy_d / od) * w_sep * 0.65
+                        if sep_x or sep_y:
+                            bx, by = ux + sep_x, uy + sep_y
+                            bn = math.hypot(bx, by)
+                            if bn > 1e-6:
+                                ux, uy = bx / bn, by / bn
                     step_dist = min(dist, r.speed_mps * speed_mult * dt)
-                    nx = r.x + (dx / dist) * step_dist
-                    ny = r.y + (dy / dist) * step_dist
+                    nx = r.x + ux * step_dist
+                    ny = r.y + uy * step_dist
                     if self._movement_clear(r, nx, ny, step_limit) and not self.is_in_restricted_zone(
                         r.team, nx, ny
                     ):
@@ -1883,6 +1980,19 @@ class RMUC2027SentryEnv:
                         r.vx, r.vy = 0.0, 0.0
                 else:
                     r.vx, r.vy = 0.0, 0.0
+
+            # Track irregular motion score (abrupt direction flips / acceleration jitter)
+            dv = math.hypot(r.vx - r.prev_vx, r.vy - r.prev_vy)
+            accel = dv / max(1e-6, dt)
+            prev_spd = math.hypot(r.prev_vx, r.prev_vy)
+            cur_spd = math.hypot(r.vx, r.vy)
+            dir_flip = 0.0
+            if prev_spd > 0.25 and cur_spd > 0.25:
+                cos_ang = max(-1.0, min(1.0, (r.vx * r.prev_vx + r.vy * r.prev_vy) / (prev_spd * cur_spd)))
+                dir_flip = 0.5 * (1.0 - cos_ang)  # 0 straight, 0.5 perpendicular, 1.0 reversal
+            inst_irregular = min(1.0, max(dir_flip * 1.6, max(0.0, accel - 4.0) / 12.0))
+            r.irregular_motion_score = 0.78 * r.irregular_motion_score + 0.22 * inst_irregular
+            r.prev_vx, r.prev_vy = r.vx, r.vy
 
             if cad_arena is not None:
                 self._recover_stalled_navigation(r, dt)
@@ -1961,12 +2071,36 @@ class RMUC2027SentryEnv:
                 continue
 
             target = self._select_combat_target(shooter)
-            if target is None:
+            prefer_outpost = (
+                self.config.enable_outpost_attack
+                and self.config.enable_semantic_queue
+                and shooter.role == "sentry"
+                and (self.current_semantic_context.get(shooter.team) or {}).get("priority") == "outpost"
+                and self.can_attack_enemy_outpost(shooter)
+            )
+            if target is None or prefer_outpost:
+                if self.config.enable_outpost_attack and self.can_attack_enemy_outpost(shooter):
+                    rng = self._robot_rngs[rid]
+                    enemy_team = "red" if shooter.team == "blue" else "blue"
+                    hit_prob = self._outpost_hit_probability(shooter)
+                    shooter.ammo -= 1
+                    shooter.heat += shot_heat
+                    shooter.fire_cooldown_s = shooter.fire_interval_s / max(0.1, self.config.outpost_fire_rate_mult)
+                    if rng.random() < hit_prob:
+                        dmg = shooter.damage_per_shot
+                        if self.rune_buff_remaining_s.get(enemy_team, 0.0) > 0.0:
+                            dmg *= max(0.0, 1.0 - self.config.small_rune_defense_buff)
+                        self.apply_outpost_damage(enemy_team, dmg)
                 continue
 
             rng = self._robot_rngs[rid]
             dist = math.hypot(target.x - shooter.x, target.y - shooter.y)
-            hit_prob = self._hit_probability(dist, elevated=shooter.z > target.z + 0.2)
+            hit_prob = self._hit_probability(
+                dist,
+                elevated=shooter.z > target.z + 0.2,
+                shooter=shooter,
+                target=target,
+            )
 
             shooter.ammo -= 1
             shooter.heat += shot_heat
@@ -2045,17 +2179,136 @@ class RMUC2027SentryEnv:
                     self.rune_activated[team] = True
                     self.rune_buff_remaining_s[team] = self.config.small_rune_duration_s
 
-    def _hit_probability(self, distance_m: float, *, elevated: bool = False) -> float:
-        nominal_peak = 0.27
-        nominal_floor = 0.14
-        distance_fraction = min(1.0, max(0.0, (distance_m - 3.0) / 3.0))
-        nominal_probability = nominal_peak + (nominal_floor - nominal_peak) * distance_fraction
+    def _infantry_tactical_target(self, team: str, *, slot: int) -> Tuple[float, float]:
+        """Deconflicted lane targets for Infantry 1 and 2 (prevents center-pixel pileup)."""
+        if not self.config.fix_non_sentry_navigation:
+            return _semantic_anchor(self.arena, "central_highland", team)
+        enemy_team = "red" if team == "blue" else "blue"
+        enemy_outpost_hp = self.red_outpost_hp if team == "blue" else self.blue_outpost_hp
+        # Slot 1 pushes into legal outpost attack ring (3.4m away, satisfying [d_min, 5.5m]) while enemy outpost stands
+        if slot == 1 and self.config.enable_outpost_attack and enemy_outpost_hp > 0.0:
+            ox, oy = _semantic_anchor(self.arena, "outpost", enemy_team)
+            sign = 1.0 if team == "blue" else -1.0
+            cand = _snap_to_navigable(self.arena, ox + sign * 3.2, oy + (0.4 if team == "blue" else -0.4))
+            if not self.is_in_restricted_zone(team, *cand):
+                return cand
+        # Distinct safe flanks around central highland (away from central rune obstacle & restricted zones)
+        if isinstance(self.arena, ArenaMap25D):
+            cy = 0.5 * (self.arena.y_min + self.arena.y_max)
+            if team == "blue":
+                raw = (2.8, cy + 2.6) if slot == 1 else (2.9, cy - 2.6)
+            else:
+                raw = (-2.8, cy - 2.6) if slot == 1 else (-2.9, cy + 2.6)
+            return self._apply_safety_shield(team, *_snap_to_navigable(self.arena, *raw))
+        ch = _semantic_anchor(self.arena, "central_highland", team)
+        dy = 2.0 if slot == 1 else -2.0
+        return self._apply_safety_shield(team, *_snap_to_navigable(self.arena, ch[0], ch[1] + dy))
 
-        # Scale the curve together when elevation or episode modifiers change the peak.
-        elevation_bonus = 0.05 if elevated else 0.0
-        peak = (nominal_peak + elevation_bonus) * self._episode_hit_prob_mult
-        peak = min(0.92, max(0.15, peak))
-        return nominal_probability * (peak / nominal_peak)
+    def outpost_min_range_m(self, shooter_z: float) -> float:
+        """Minimum horizontal range to hit enemy outpost armor within max pitch angle (default 36 deg)."""
+        dz = max(0.0, self.config.outpost_armor_height_m - (shooter_z + self.config.sensor_height_m))
+        tan_pitch = math.tan(math.radians(max(1.0, min(85.0, self.config.outpost_max_pitch_deg))))
+        return dz / tan_pitch
+
+    def can_attack_enemy_outpost(self, shooter: RobotState) -> bool:
+        """Check if `shooter` can legally hit enemy outpost (alive, d_min(36 deg) <= dist <= 5.5m, 3D LOS)."""
+        if not shooter.alive:
+            return False
+        enemy_team = "red" if shooter.team == "blue" else "blue"
+        enemy_hp = self.red_outpost_hp if shooter.team == "blue" else self.blue_outpost_hp
+        if enemy_hp <= 0.0:
+            return False
+        ox, oy = _semantic_anchor(self.arena, "outpost", enemy_team)
+        dist = math.hypot(ox - shooter.x, oy - shooter.y)
+        d_min = self.outpost_min_range_m(shooter.z)
+        if dist < d_min or dist > self.config.outpost_max_range_m:
+            return False
+        sh = self.config.sensor_height_m
+        return _arena_has_los(
+            self.arena,
+            shooter.x,
+            shooter.y,
+            shooter.z + sh,
+            ox,
+            oy,
+            self.config.outpost_armor_height_m,
+        )
+
+    def apply_outpost_damage(self, target_team: str, raw_damage: float) -> float:
+        """Apply damage to a team's outpost; destroying it clears Full Outpost Control."""
+        dmg = max(0.0, float(raw_damage))
+        if target_team == "blue":
+            applied = min(self.blue_outpost_hp, dmg)
+            self.blue_outpost_hp = max(0.0, self.blue_outpost_hp - applied)
+            if self.blue_outpost_hp <= 0.0:
+                self.position_full_control["blue_outpost_pos"] = False
+            return applied
+        applied = min(self.red_outpost_hp, dmg)
+        self.red_outpost_hp = max(0.0, self.red_outpost_hp - applied)
+        if self.red_outpost_hp <= 0.0:
+            self.position_full_control["red_outpost_pos"] = False
+        return applied
+
+    def _outpost_hit_probability(self, shooter: RobotState) -> float:
+        """All roles hit rotating outpost at 85% base rate (with shooter motion penalty if moving)."""
+        prob = float(self.config.outpost_hit_prob) * self._episode_hit_prob_mult
+        if self.config.use_v8_dynamic_hit_model:
+            if math.hypot(shooter.vx, shooter.vy) > 0.25:
+                prob *= self.config.hit_shooter_moving_mult
+            if shooter.irregular_motion_score > 0.0:
+                prob *= max(0.1, 1.0 - self.config.hit_irregular_penalty_max * 0.6 * min(1.0, shooter.irregular_motion_score))
+        return float(min(0.95, max(0.05, prob)))
+
+    def _hit_probability(
+        self,
+        distance_m: float,
+        *,
+        elevated: bool = False,
+        shooter: Optional[RobotState] = None,
+        target: Optional[RobotState] = None,
+    ) -> float:
+        if not self.config.use_v8_dynamic_hit_model:
+            nominal_peak = 0.27
+            nominal_floor = 0.14
+            distance_fraction = min(1.0, max(0.0, (distance_m - 3.0) / 3.0))
+            nominal_probability = nominal_peak + (nominal_floor - nominal_peak) * distance_fraction
+            elevation_bonus = 0.05 if elevated else 0.0
+            peak = (nominal_peak + elevation_bonus) * self._episode_hit_prob_mult
+            peak = min(0.92, max(0.15, peak))
+            return nominal_probability * (peak / nominal_peak)
+
+        # V8 dynamic hit model:
+        #   - d <= 3.0m: 75% stationary baseline (all roles)
+        #   - 3.0m < d <= 6.5m: original 27% -> 14% curve unchanged
+        if distance_m <= 3.0:
+            base_prob = float(self.config.close_range_hit_prob)
+        else:
+            distance_fraction = min(1.0, max(0.0, (distance_m - 3.0) / 3.0))
+            base_prob = 0.27 + (0.14 - 0.27) * distance_fraction
+
+        if elevated:
+            base_prob += 0.05
+        prob = base_prob * self._episode_hit_prob_mult
+
+        # Proportional penalties for shooter moving, target moving, both moving, and irregular motion
+        shooter_moving = shooter is not None and math.hypot(shooter.vx, shooter.vy) > 0.25
+        target_moving = target is not None and math.hypot(target.vx, target.vy) > 0.25
+        if shooter_moving:
+            prob *= self.config.hit_shooter_moving_mult
+        if target_moving:
+            prob *= self.config.hit_target_moving_mult
+        if shooter_moving and target_moving:
+            prob *= self.config.hit_both_moving_extra_mult
+
+        irregular = 0.0
+        if target is not None:
+            irregular = max(irregular, float(target.irregular_motion_score))
+        if shooter is not None:
+            irregular = max(irregular, 0.6 * float(shooter.irregular_motion_score))
+        if irregular > 0.0:
+            prob *= max(0.1, 1.0 - self.config.hit_irregular_penalty_max * min(1.0, irregular))
+
+        return float(min(0.95, max(0.02, prob)))
 
     def _has_robot_los(self, a: RobotState, b: RobotState) -> bool:
         sh = self.config.sensor_height_m

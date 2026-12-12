@@ -441,6 +441,36 @@ class ArenaMap25D:
         cache[limit_m] = index
         return index
 
+    def with_central_obstacle_los_height(self, min_height_m: float = 2.2) -> "ArenaMap25D":
+        """Return a shallow ArenaMap25D copy whose central rune/pillar blocked cells enforce LOS occlusion height.
+
+        Fixes the CAD heightfield gap where the diagonal central obstacle box is marked
+        ``nav_blocked=True`` but only 2 pillar pixels had height > 1.0 m while 3715 blocked
+        cells sat at 0.0-0.4 m (allowing shots at z+0.55 m to pass through the obstacle).
+        """
+        new_h = self.height_m.copy()
+        cy = 0.5 * (self.y_min + self.y_max)
+        r0, c0 = self.world_to_grid(-2.2, cy - 2.0)
+        r1, c1 = self.world_to_grid(2.2, cy + 2.0)
+        r0, r1 = max(0, min(r0, r1)), min(self.rows, max(r0, r1) + 1)
+        c0, c1 = max(0, min(c0, c1)), min(self.cols, max(c0, c1) + 1)
+        sub_mask = self.nav_blocked[r0:r1, c0:c1]
+        sub_h = new_h[r0:r1, c0:c1]
+        sub_h[sub_mask] = np.maximum(sub_h[sub_mask], float(min_height_m))
+        return ArenaMap25D(
+            x_min=self.x_min,
+            x_max=self.x_max,
+            y_min=self.y_min,
+            y_max=self.y_max,
+            resolution_m=self.resolution_m,
+            body_half_extent_m=self.body_half_extent_m,
+            floor_z_m=self.floor_z_m,
+            height_m=new_h,
+            occupancy_raw=self.occupancy_raw,
+            nav_blocked=self.nav_blocked,
+            metadata={**dict(self.metadata), "central_obstacle_min_los_height_m": float(min_height_m)},
+        )
+
     def line_of_sight_3d(
         self,
         p0: Sequence[float],

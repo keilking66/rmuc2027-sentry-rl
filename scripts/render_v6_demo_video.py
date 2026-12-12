@@ -128,15 +128,20 @@ def render_demo(
     preview_dir: Path,
     ffmpeg: str,
     fps: int = 25,
+    v8_physics: bool = False,
+    speed: int = 1,
 ) -> Dict[str, Any]:
     arena = load_default_arena()
     assert isinstance(arena, ArenaMap25D)
-    cfg = MatchConfig(
-        domain_randomization=False,
-        enable_second_infantry=True,
-        opening_rune_probability=0.90,
-        enable_semantic_queue=True,
-    )
+    if v8_physics:
+        cfg = MatchConfig.v8_realistic(domain_randomization=False)
+    else:
+        cfg = MatchConfig(
+            domain_randomization=False,
+            enable_second_infantry=True,
+            opening_rune_probability=0.90,
+            enable_semantic_queue=True,
+        )
     if opponent_spec == "v4_best":
         ck = torch.load(DEFAULT_V4_CKPT, map_location="cpu", weights_only=True)
         opp_fn = make_policy_opponent_99(ck["model"] if "model" in ck else ck, deterministic=True)
@@ -150,6 +155,8 @@ def render_demo(
         opp_label = f"脚本 ({opponent_spec})"
 
     env = RMUC2027SentryEnv(arena=arena, config=cfg, opponent_policy=opp_fn, seed=seed)
+    arena = env.arena  # Use env's arena (includes central obstacle LOS height fix when v8_physics=True)
+    assert isinstance(arena, ArenaMap25D)
     adapter = SentryPolicyAdapter(model_path, team="blue", arena=arena, config=cfg, obs_dim=SEMANTIC_POLICY_OBS_DIM)
 
     # Record every physics substep (25 Hz) by wrapping _physics_substep
@@ -214,10 +221,32 @@ def render_demo(
 
     def wrapped_substep(dt: float) -> None:
         pre_hp = {rid: r.hp for rid, r in env.robots.items()}
+        pre_outpost_b, pre_outpost_r = env.blue_outpost_hp, env.red_outpost_hp
         pre_rune_b = env.rune_activated["blue"]
         pre_rune_r = env.rune_activated["red"]
         orig_substep(dt)
         hits = []
+        # Track outpost hits (all roles within [d_min(36deg), 5.5m])
+        for target_team, pre_ohp, cur_ohp in (
+            ("blue", pre_outpost_b, env.blue_outpost_hp),
+            ("red", pre_outpost_r, env.red_outpost_hp),
+        ):
+            odmg = pre_ohp - cur_ohp
+            if odmg > 0.5:
+                ox, oy = env.landmarks[target_team]["outpost"]
+                atk_team = "red" if target_team == "blue" else "blue"
+                shooter = None
+                best_d = 5.6
+                for sid, sr in env.robots.items():
+                    if sr.team == atk_team and sr.alive:
+                        d = math.hypot(sr.x - ox, sr.y - oy)
+                        if d <= best_d:
+                            best_d = d
+                            shooter = sr
+                if shooter is not None:
+                    hits.append({"from": (shooter.x, shooter.y), "to": (ox, oy), "team": "outpost", "dmg": round(odmg, 1)})
+                if pre_ohp > 0.0 and cur_ohp <= 0.0:
+                    event_log.append((env.match_time_s, f"击毁：{'蓝方' if target_team == 'blue' else '红方'}前哨站被摧毁！"))
         for rid, r in env.robots.items():
             dmg = pre_hp[rid] - r.hp
             if dmg > 0.5:
@@ -353,6 +382,19 @@ def render_demo(
     red_trail: deque[Tuple[int, int]] = deque(maxlen=65)
     active_rays: List[Tuple[int, Dict[str, Any]]] = []  # (ttl_frames, hit)
 
+    if speed > 1:
+        # Subsample frames while preserving all hit rays into the kept frame
+        sampled: List[Dict[str, Any]] = []
+        acc_hits: List[Dict[str, Any]] = []
+        for idx_f, fr in enumerate(frames):
+            acc_hits.extend(fr["hits"])
+            if idx_f % speed == 0 or idx_f == len(frames) - 1:
+                fr_copy = dict(fr)
+                fr_copy["hits"] = acc_hits
+                sampled.append(fr_copy)
+                acc_hits = []
+        frames = sampled
+
     preview_indices = {
         int(len(frames) * frac): f"frame_{idx}.png"
         for idx, frac in enumerate((0.02, 0.25, 0.55, 0.85, 0.98))
@@ -367,8 +409,18 @@ def render_demo(
         # Header bar
         draw.rectangle([0, 0, W, 80], fill=(20, 29, 39))
         draw.line([0, 80, W, 80], fill=(44, 60, 76), width=2)
-        draw.text((24, 16), "RMUC 2027 哨兵 V6 分层决策演示 · 雷达语义队列 → RL 模型 → 点位控制", fill=(235, 244, 252), font=f_title)
-        draw.text((24, 52), f"蓝方: V6 语义分层模型 (131维+点位偏移)   vs   红方: {opp_label}   |   规则: 双步兵 · 开局打符 · 6.5m统一射程 · 90%锁定 · 种子 {seed}", fill=(148, 174, 198), font=f_small)
+        title_str = (
+            "RMUC 2027 V8 真实物理校验演示 · 大符遮挡 / 动态移动命中 / 全兵种打前哨 / 重装采矿"
+            if v8_physics
+            else "RMUC 2027 哨兵 V6 分层决策演示 · 雷达语义队列 → RL 模型 → 点位控制"
+        )
+        draw.text((24, 16), title_str, fill=(235, 244, 252), font=f_title)
+        sub_str = (
+            f"蓝方: {Path(model_path).stem}  vs  红方: {opp_label}  |  1-3m=75%+移速/不规则衰减 · 打前哨<=5.5m/36°/85%半频 · 种子 {seed}"
+            if v8_physics
+            else f"蓝方: V6 语义分层模型 (131维+点位偏移)   vs   红方: {opp_label}   |   规则: 双步兵 · 开局打符 · 6.5m统一射程 · 90%锁定 · 种子 {seed}"
+        )
+        draw.text((24, 52), sub_str, fill=(148, 174, 198), font=f_small)
         mm = int(fr["t"] // 60)
         ss = fr["t"] % 60.0
         draw.text((1560, 20), f"{mm:02d}:{ss:05.2f}", fill=(92, 225, 184), font=f_clock)
@@ -428,6 +480,16 @@ def render_demo(
             lbl_x = gx - 140 if gx > MAP_W - 170 else gx + 13
             mdraw.text((lbl_x, gy - 10), f"模型点位 ({fr['blue_goal'][0]:.1f},{fr['blue_goal'][1]:.1f})", fill=(92, 225, 184), font=f_small)
 
+        # Draw outposts on map
+        for t_op, op_lbl, op_hp, op_col in (
+            ("blue", "蓝前哨", fr["b_outpost"], (78, 168, 255)),
+            ("red", "红前哨", fr["r_outpost"], (255, 107, 107)),
+        ):
+            ox, oy = to_map_px(*env.landmarks[t_op]["outpost"])
+            pts = [(ox, oy - 13), (ox + 12, oy), (ox, oy + 13), (ox - 12, oy)]
+            mdraw.polygon(pts, fill=op_col if op_hp > 0 else (75, 85, 95), outline=(240, 248, 255))
+            mdraw.text((ox - 20, oy + 15), f"{op_lbl} {op_hp:.0f}", fill=op_col if op_hp > 0 else (120, 130, 140), font=f_small)
+
         # Hit rays (persist 5 frames for visibility)
         for h in fr["hits"]:
             active_rays.append((5, h))
@@ -435,7 +497,7 @@ def render_demo(
         for ttl, h in active_rays:
             p0 = to_map_px(*h["from"])
             p1 = to_map_px(*h["to"])
-            rcol = (120, 220, 255) if h["team"] == "blue" else (255, 145, 120)
+            rcol = (255, 200, 70) if h["team"] == "outpost" else ((120, 220, 255) if h["team"] == "blue" else (255, 145, 120))
             mdraw.line([p0, p1], fill=rcol, width=3)
             mx, my = (p0[0] + p1[0]) // 2, (p0[1] + p1[1]) // 2
             mdraw.text((mx + 4, my - 12), f"-{h['dmg']:.0f}", fill=(255, 230, 120), font=f_small)
@@ -605,12 +667,14 @@ def main() -> None:
     parser.add_argument("--out", type=str, default=str(ROOT / "outputs/v6_semantic_main/replay/RMUC2027_V6_semantic_demo_seed720007.mp4"))
     parser.add_argument("--desktop-copy", type=str, default="/home/zwz666/桌面/RMUC2027_V6_语义队列演示视频.mp4")
     parser.add_argument("--ffmpeg", type=str, default=None)
+    parser.add_argument("--v8-physics", action="store_true", help="Enable full V8 realistic physics rules")
+    parser.add_argument("--speed", type=int, default=1, help="Playback speed multiplier (1 or 2)")
     args = parser.parse_args()
 
     ffmpeg = find_ffmpeg(args.ffmpeg)
     out_mp4 = Path(args.out)
     preview_dir = out_mp4.parent / "preview_frames"
-    meta = render_demo(args.model, args.opponent, args.seed, out_mp4, preview_dir, ffmpeg)
+    meta = render_demo(args.model, args.opponent, args.seed, out_mp4, preview_dir, ffmpeg, v8_physics=args.v8_physics, speed=args.speed)
     if args.desktop_copy:
         dst = Path(args.desktop_copy)
         shutil.copy2(out_mp4, dst)
