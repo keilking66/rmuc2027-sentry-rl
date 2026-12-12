@@ -11,6 +11,12 @@ from typing import Any, Callable, Dict, List, Optional, Protocol, Tuple, Union, 
 import numpy as np
 
 from .map_25d import ArenaMap25D
+from .semantic_queue import (
+    SEMANTIC_OBS_DIM,
+    RadarQueueDirector,
+    SemanticQueue,
+    encode_semantic_context,
+)
 
 DEFAULT_ARENA_NPZ = Path("/home/zwz666/rmuc2027_sentry_rl/assets/rmuc2027/arena_25d_v1.npz")
 
@@ -415,6 +421,11 @@ class MatchConfig:
     small_rune_defense_buff: float = 0.25
     small_rune_duration_s: float = 45.0
 
+    # Radar Semantic Task Queue (hierarchical decision-making: queue -> model -> waypoint)
+    enable_semantic_queue: bool = False
+    semantic_alignment_bonus: float = 0.15
+    semantic_misalignment_penalty: float = 0.05
+
     # Domain randomization (sim-to-real robustness)
     domain_randomization: bool = False
     obs_noise_std: float = 0.0
@@ -534,6 +545,9 @@ class RMUC2027SentryEnv:
         self.rune_channel_progress_s: Dict[str, float] = {"blue": 0.0, "red": 0.0}
         self.rune_activated: Dict[str, bool] = {"blue": False, "red": False}
         self.rune_buff_remaining_s: Dict[str, float] = {"blue": 0.0, "red": 0.0}
+        self.semantic_directors: Dict[str, RadarQueueDirector] = {}
+        self.current_semantic_context: Dict[str, Optional[Dict[str, str]]] = {"blue": None, "red": None}
+        self._custom_semantic_queues: Dict[str, Optional[SemanticQueue]] = {"blue": None, "red": None}
 
         # Objective & Battlefield Control states
         self.central_buff_owner: int = 0  # +1 blue, -1 red, 0 neutral
@@ -797,6 +811,14 @@ class RMUC2027SentryEnv:
                 )
 
         self._last_spotted_enemies = self._currently_spotted_enemies("blue")
+        self.semantic_directors = {}
+        self.current_semantic_context = {"blue": None, "red": None}
+        if self.config.enable_semantic_queue:
+            for team in ("blue", "red"):
+                director = RadarQueueDirector(team=team, queue=self._custom_semantic_queues.get(team))
+                self.semantic_directors[team] = director
+                self.current_semantic_context[team] = director.step(self)
+
         obs = self._build_observation()
         info = {
             "match_time_s": self.match_time_s,
@@ -808,7 +830,123 @@ class RMUC2027SentryEnv:
             "red_control_score": self.red_control_score,
             "restricted_zone_violations": self.restricted_zone_violations,
         }
+        if self.config.enable_semantic_queue:
+            blue_q = self.semantic_directors["blue"].queue
+            info["semantic_context"] = self.current_semantic_context["blue"]
+            info["semantic_item_id"] = blue_q.current_item_id()
+            info["semantic_queue_status"] = blue_q.status
+            info["semantic_generation"] = blue_q.generation
+            info["sentry_goal_xy_m"] = list(self.robots["blue_sentry"].target_xy)
         return obs, info
+
+    @property
+    def obs_dim(self) -> int:
+        """Observation vector dimension: 99 base + 16 semantic queue features when enabled."""
+        return 99 + SEMANTIC_OBS_DIM if self.config.enable_semantic_queue else 99
+
+    def set_semantic_queue(self, team: str, queue: SemanticQueue) -> None:
+        """Inject an external SemanticQueue (e.g., from radar module) for `team`."""
+        if team not in ("blue", "red"):
+            raise ValueError(f"team must be 'blue' or 'red', got {team!r}")
+        self._custom_semantic_queues[team] = queue
+        if team in self.semantic_directors:
+            self.semantic_directors[team].queue = queue
+            self.current_semantic_context[team] = queue.current_context()
+
+    def radar_replace_queue(
+        self,
+        team: str,
+        queue_id: str,
+        items: List[Dict[str, Any]],
+        fallback: Dict[str, str],
+    ) -> None:
+        """Replace `team`'s live SemanticQueue atomically from an external radar source."""
+        if team not in self.semantic_directors:
+            raise RuntimeError("Semantic queue is not enabled; set MatchConfig(enable_semantic_queue=True).")
+        q = self.semantic_directors[team].queue
+        q.replace(queue_id, items, fallback, expected_revision=q.revision)
+        self.current_semantic_context[team] = q.current_context()
+
+    def radar_edit_queue(self, team: str, operations: List[Dict[str, Any]]) -> None:
+        """Atomically edit pending items in `team`'s live SemanticQueue."""
+        if team not in self.semantic_directors:
+            raise RuntimeError("Semantic queue is not enabled; set MatchConfig(enable_semantic_queue=True).")
+        q = self.semantic_directors[team].queue
+        q.edit(operations, expected_revision=q.revision)
+        self.current_semantic_context[team] = q.current_context()
+
+    def get_semantic_queue_snapshot(self, team: str = "blue") -> Optional[Dict[str, Any]]:
+        """Return full read-only snapshot of `team`'s SemanticQueue for replay or UI."""
+        director = self.semantic_directors.get(team)
+        return director.queue.snapshot() if director is not None else None
+
+    def _semantic_alignment_reward(self, action_id: int, context: Optional[Dict[str, str]]) -> float:
+        """Shaping reward encouraging the policy to execute the active radar semantic task."""
+        if context is None:
+            return 0.0
+        act = TacticalAction(int(action_id))
+        tactic = context["tactic"]
+        priority = context["priority"]
+        if tactic == "retreat":
+            aligned = {
+                TacticalAction.RETREAT_TO_SUPPLY,
+                TacticalAction.SWITCH_POSTURE_DEFENSE,
+                TacticalAction.SWITCH_POSTURE_MOVE,
+            }
+        elif tactic == "hold":
+            if priority == "base":
+                aligned = {TacticalAction.DEFEND_BASE, TacticalAction.SWITCH_POSTURE_DEFENSE}
+            elif priority == "outpost":
+                aligned = {
+                    TacticalAction.DEFEND_OUTPOST,
+                    TacticalAction.HOLD_TUNNEL_CHOKE,
+                    TacticalAction.SWITCH_POSTURE_DEFENSE,
+                }
+            else:
+                aligned = {
+                    TacticalAction.HOLD_TUNNEL_CHOKE,
+                    TacticalAction.CONTEST_CENTRAL_BUFF,
+                    TacticalAction.DEFEND_OUTPOST,
+                    TacticalAction.SWITCH_POSTURE_DEFENSE,
+                }
+        elif tactic == "support":
+            if priority == "central_buff":
+                aligned = {
+                    TacticalAction.CONTEST_CENTRAL_BUFF,
+                    TacticalAction.SUPPORT_ALLY,
+                    TacticalAction.HOLD_TUNNEL_CHOKE,
+                }
+            else:
+                aligned = {TacticalAction.SUPPORT_ALLY, TacticalAction.ESCORT_MINING_ROUTE}
+        elif tactic in ("push", "engage"):
+            if priority == "heavy_disrupt":
+                aligned = {
+                    TacticalAction.HARASS_ENEMY_MINER,
+                    TacticalAction.CONTEST_CENTRAL_BUFF,
+                    TacticalAction.SWITCH_POSTURE_ATTACK,
+                }
+            elif priority == "central_buff":
+                aligned = {
+                    TacticalAction.CONTEST_CENTRAL_BUFF,
+                    TacticalAction.HOLD_TUNNEL_CHOKE,
+                    TacticalAction.SWITCH_POSTURE_ATTACK,
+                }
+            else:
+                aligned = {
+                    TacticalAction.CONTEST_CENTRAL_BUFF,
+                    TacticalAction.HARASS_ENEMY_MINER,
+                    TacticalAction.SUPPORT_ALLY,
+                    TacticalAction.SWITCH_POSTURE_ATTACK,
+                }
+        else:  # patrol / regroup
+            aligned = {
+                TacticalAction.HOLD_TUNNEL_CHOKE,
+                TacticalAction.CONTEST_CENTRAL_BUFF,
+                TacticalAction.SUPPORT_ALLY,
+                TacticalAction.DEFEND_OUTPOST,
+                TacticalAction.SWITCH_POSTURE_MOVE,
+            }
+        return self.config.semantic_alignment_bonus if act in aligned else -self.config.semantic_misalignment_penalty
 
     def compute_heavy_unlock_time(self, team: str) -> float:
         """RMUC 2027 V1.0.0 42mm unlock time: max(0, 300 - M/50 - 2*N/3)."""
@@ -1253,6 +1391,14 @@ class RMUC2027SentryEnv:
             elif blue_total_score < red_total_score:
                 reward -= 5.0
 
+        if self.config.enable_semantic_queue:
+            pre_step_ctx = self.current_semantic_context.get("blue")
+            reward += self._semantic_alignment_reward(self._last_ego_action, pre_step_ctx)
+            for team in ("blue", "red"):
+                director = self.semantic_directors.get(team)
+                if director is not None:
+                    self.current_semantic_context[team] = director.step(self)
+
         obs = self._build_observation()
         info = {
             "match_time_s": self.match_time_s,
@@ -1271,6 +1417,13 @@ class RMUC2027SentryEnv:
             "supply_camp_penalty": self._step_supply_camp_penalty,
             "red_sentry_can_cross_steps": self.red_sentry_can_cross_steps,
         }
+        if self.config.enable_semantic_queue:
+            blue_q = self.semantic_directors["blue"].queue
+            info["semantic_context"] = self.current_semantic_context["blue"]
+            info["semantic_item_id"] = blue_q.current_item_id()
+            info["semantic_queue_status"] = blue_q.status
+            info["semantic_generation"] = blue_q.generation
+            info["sentry_goal_xy_m"] = list(ego.target_xy)
         return obs, float(reward), terminated, truncated, info
 
     def _check_terminated(self) -> bool:
@@ -2008,6 +2161,9 @@ class RMUC2027SentryEnv:
                 -2.0,
                 2.0,
             )
+        if self.config.enable_semantic_queue:
+            sem_vec = encode_semantic_context(self.current_semantic_context.get(team))
+            return np.concatenate([arr, sem_vec])
         return arr
 
     def _build_observation(self) -> np.ndarray:

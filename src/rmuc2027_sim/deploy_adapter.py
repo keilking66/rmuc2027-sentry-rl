@@ -26,8 +26,10 @@ from .env import (
     _tunnel_guard_target,
     load_default_arena,
 )
+from .semantic_queue import SEMANTIC_OBS_DIM, encode_semantic_context
 
 OBS_DIM = 99
+SEMANTIC_POLICY_OBS_DIM = OBS_DIM + SEMANTIC_OBS_DIM
 NUM_ACTIONS = len(TacticalAction)
 
 
@@ -259,3 +261,23 @@ class SentryPolicyAdapter:
         """End-to-end: validate obs -> deterministic inference -> shielded ROS2/Nav2 command."""
         action_id = self.predict_action(obs)
         return self.action_to_command(action_id, context=context)
+
+    def infer_with_semantic_context(
+        self,
+        base_obs_99: Any,
+        semantic_context: Optional[Dict[str, str]],
+        context: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Concatenate 99-dim base obs with 16-dim encoded radar SemanticQueue context and infer waypoint."""
+        base = np.asarray(base_obs_99, dtype=np.float32)
+        if base.ndim != 1 or base.shape[0] != OBS_DIM:
+            raise ValueError(f"Expected 1D base observation of shape ({OBS_DIM},), got {base.shape}")
+        if self.obs_dim == SEMANTIC_POLICY_OBS_DIM:
+            full_obs = np.concatenate([base, encode_semantic_context(semantic_context)])
+        elif self.obs_dim == OBS_DIM:
+            full_obs = base
+        else:
+            raise ValueError(f"Unsupported adapter obs_dim={self.obs_dim} for semantic context inference")
+        cmd = self.infer(full_obs, context=context)
+        cmd["semantic_context"] = semantic_context
+        return cmd

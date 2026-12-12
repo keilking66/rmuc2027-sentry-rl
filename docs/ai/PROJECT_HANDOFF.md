@@ -4,8 +4,10 @@
 
 ## 当前结论
 
-**已完成基线提交、跨局导航缓存确定性修复、吞吐性能优化（159/159 全绿）及最新 6.5 m + 哨兵 90% 锁定规则下的 840 局隔离复评。**
-- 本地提交：`b08ba2b`（锁定 2026-12-11 规则/导航/文档基线）与 `dd608f9`（消除 `_ASTAR_CACHE` 跨局顺序依赖 + DDA/memoryview 吞吐优化，未推送）。
+**已接手并完成雷达语义任务队列（`SemanticQueue`）接入正式仿真与分层决策观测/奖励/部署适配器闭环（164/164 测试全绿），此前也已完成 V5 200 万步双步兵+开局打符训练。**
+- 2026-12-12 新增：移植并适配 `spdectide` 语义任务队列至 `src/rmuc2027_sim/semantic_queue.py`，接入 `env.py`（`MatchConfig.enable_semantic_queue=True` 时 `obs_dim=115` = 99 基础 + 16 语义编码，内置比赛时间/打符/机器人血量与死亡/建筑血量触发的 `RadarQueueDirector` + 语义服从塑形奖励 + 外部 `radar_replace_queue`/`radar_edit_queue` 热更新接口）与 `deploy_adapter.py`（`infer_with_semantic_context`）。全套 `pytest -q` **164 passed**（4.43 s）。
+- 2026-12-11/12 V5 训练（`outputs/v5_league_main/best_model.pt`，200 万步，双步兵 + 90% 开局打符 + 6.5 m/90% 锁 + 域随机化，99 维观测）：训练评估最终 `scr_wr=77.8%`、`lg_wr=88.9%`、`score=66.88`、`viol=0`。
+- 本地提交：`b08ba2b`（基线）→ `dd608f9`（缓存与性能优化）→ `490dac9`（6.5 m+90% 锁 840 局复评文档）→ `aa7aea9`（双步兵+打符+V5 训练脚本）→ 本次语义队列接入提交（未推送）。
 - 回归与性能验证：全套 `pytest -q` **159 passed**（3.51 s），单独冷启动 `test_real_arena_step_throughput_benchmark` **passed**（门槛保持 `>500 steps/s` 未改）。
 - 最新规则 840 局隔离复评（`outputs/v4_all_roles_6p5m_lock90_eval_20261211/`，5 份冻结模型 SHA-256 与导航基线一致，全部 9 组 `total_violations=0`）：
   - 脚本对手（各 120 局）：V4 标称 **41.7%**（存活 49.2%，对手出局 40.0%，控图差 +31.73；导航基线 51.7%），V4 扰动 **40.0%**（存活 45.8%，对手出局 39.2%，控图差 +30.53；导航基线 56.7%）；V3 标称 40.0% / 扰动 54.2%；V2B 标称 37.5% / 扰动 41.7%。
