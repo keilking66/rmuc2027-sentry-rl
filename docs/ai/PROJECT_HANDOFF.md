@@ -4,10 +4,16 @@
 
 ## 当前结论
 
-**已接手并完成雷达语义任务队列（`SemanticQueue`）接入正式仿真与分层决策观测/奖励/部署适配器闭环（164/164 测试全绿），此前也已完成 V5 200 万步双步兵+开局打符训练。**
-- 2026-12-12 新增：移植并适配 `spdectide` 语义任务队列至 `src/rmuc2027_sim/semantic_queue.py`，接入 `env.py`（`MatchConfig.enable_semantic_queue=True` 时 `obs_dim=115` = 99 基础 + 16 语义编码，内置比赛时间/打符/机器人血量与死亡/建筑血量触发的 `RadarQueueDirector` + 语义服从塑形奖励 + 外部 `radar_replace_queue`/`radar_edit_queue` 热更新接口）与 `deploy_adapter.py`（`infer_with_semantic_context`）。全套 `pytest -q` **164 passed**（4.43 s）。
-- 2026-12-11/12 V5 训练（`outputs/v5_league_main/best_model.pt`，200 万步，双步兵 + 90% 开局打符 + 6.5 m/90% 锁 + 域随机化，99 维观测）：训练评估最终 `scr_wr=77.8%`、`lg_wr=88.9%`、`score=66.88`、`viol=0`。
-- 本地提交：`b08ba2b`（基线）→ `dd608f9`（缓存与性能优化）→ `490dac9`（6.5 m+90% 锁 840 局复评文档）→ `aa7aea9`（双步兵+打符+V5 训练脚本）→ 本次语义队列接入提交（未推送）。
+**已完成 V6 语义任务队列分层决策全链路开发、150 万步混合 PPO 训练、分场景验收、TorchScript 导出与真实仿真可交互回放交付（164/164 测试全绿，未推送）。**
+- **2026-12-12 V6 语义队列分层决策闭环（提交 `bf57ad1`、`1fc47fe`）**：
+  - 移植适配 `spdectide` 语义任务队列至 `src/rmuc2027_sim/semantic_queue.py`，接入 `env.py`（`enable_semantic_queue=True` 时 `obs_dim=131` = 99 基础 + 16 当前任务 + 16 下一预告任务；支持混合动作 `(action_id, dx_norm, dy_norm)` ±2.5 m 连续点位偏移 + 自动可达捕捉与 R56/R57/R64 安全护盾；内置时间/打符/血量阵亡/建筑掉血触发的 `RadarQueueDirector` + 外部 `radar_replace_queue`/`radar_edit_queue` 热更新接口）与 `deploy_adapter.py`（`HybridSemanticActorCritic` + V5 99 维权重半复用热启动 + `export_hybrid_policy_torchscript`）。全套 `pytest -q` **164 passed**。
+- **V6 150 万步训练与分场景独立验收**（`outputs/v6_semantic_main/`，双步兵 + 90% 开局打符 + 6.5 m/90% 锁 + 域随机化 + 0.015 噪声，从 V5 `best_model.pt` 半复用热启动）：
+  - 导出部署模型：`outputs/v6_semantic_main/sentry_policy_2027_v6_semantic.ts.pt`（CPU 推理延迟 **0.026 ms**，146 局总违规 **0**）。
+  - 标准 RMUC 2027 赛程队列（110 局）：`best_ts` 对 6 类脚本胜率 **66.7%**、对五代冠军（V2A/V2B/V3/V4/V5）胜率 **62.0%**（V2A 10/10、V4 8/10、V3 6/10、V2B 4/10、V5 3/10）、平均控图差 **+59.96**、听雷达指挥率 **87.8%**；随机队列压力测试（36 局）听指挥率 **62.4%**、胜率 **61.1%**。
+  - `latest_1.5M` 检查点标准队列听指挥率达 **97.6%**（对 V5 胜率 **6/10**、对 V2B **8/10**），但末期过度服从后期守家导致控图差降至 +8.34；选模保持 `best_ts` 作为默认交付权重。详细数据见 `outputs/v6_semantic_main/eval_v6_split_summary.json`。
+  - 真实仿真可交互回放页：`/home/zwz666/桌面/RMUC2027_V6_语义队列与点位回放.html`（由 `scripts/render_semantic_replay_html.py` 生成）。
+- **2026-12-11/12 V5 99 维训练**（`outputs/v5_league_main/best_model.pt`，200 万步，双步兵 + 90% 开局打符 + 6.5 m/90% 锁 + 域随机化）：训练评估最终 `scr_wr=77.8%`、`lg_wr=88.9%`、`score=66.88`、`viol=0`。
+- 本地提交链：`b08ba2b` → `dd608f9` → `490dac9` → `aa7aea9` → `bf57ad1` → `1fc47fe` → 本次交接更新（均未推送）。
 - 回归与性能验证：全套 `pytest -q` **159 passed**（3.51 s），单独冷启动 `test_real_arena_step_throughput_benchmark` **passed**（门槛保持 `>500 steps/s` 未改）。
 - 最新规则 840 局隔离复评（`outputs/v4_all_roles_6p5m_lock90_eval_20261211/`，5 份冻结模型 SHA-256 与导航基线一致，全部 9 组 `total_violations=0`）：
   - 脚本对手（各 120 局）：V4 标称 **41.7%**（存活 49.2%，对手出局 40.0%，控图差 +31.73；导航基线 51.7%），V4 扰动 **40.0%**（存活 45.8%，对手出局 39.2%，控图差 +30.53；导航基线 56.7%）；V3 标称 40.0% / 扰动 54.2%；V2B 标称 37.5% / 扰动 41.7%。
