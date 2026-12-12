@@ -13,9 +13,11 @@ import numpy as np
 from .map_25d import ArenaMap25D
 from .semantic_queue import (
     SEMANTIC_OBS_DIM,
+    SEMANTIC_PAIR_OBS_DIM,
     RadarQueueDirector,
     SemanticQueue,
     encode_semantic_context,
+    encode_semantic_pair,
 )
 
 DEFAULT_ARENA_NPZ = Path("/home/zwz666/rmuc2027_sentry_rl/assets/rmuc2027/arena_25d_v1.npz")
@@ -425,6 +427,7 @@ class MatchConfig:
     enable_semantic_queue: bool = False
     semantic_alignment_bonus: float = 0.15
     semantic_misalignment_penalty: float = 0.05
+    semantic_offset_max_m: float = 2.5
 
     # Domain randomization (sim-to-real robustness)
     domain_randomization: bool = False
@@ -833,7 +836,9 @@ class RMUC2027SentryEnv:
         if self.config.enable_semantic_queue:
             blue_q = self.semantic_directors["blue"].queue
             info["semantic_context"] = self.current_semantic_context["blue"]
+            info["next_semantic_context"] = blue_q.next_context()
             info["semantic_item_id"] = blue_q.current_item_id()
+            info["next_semantic_item_id"] = blue_q.next_item_id()
             info["semantic_queue_status"] = blue_q.status
             info["semantic_generation"] = blue_q.generation
             info["sentry_goal_xy_m"] = list(self.robots["blue_sentry"].target_xy)
@@ -841,8 +846,8 @@ class RMUC2027SentryEnv:
 
     @property
     def obs_dim(self) -> int:
-        """Observation vector dimension: 99 base + 16 semantic queue features when enabled."""
-        return 99 + SEMANTIC_OBS_DIM if self.config.enable_semantic_queue else 99
+        """Observation vector dimension: 99 base + 32 semantic queue (current + next) when enabled."""
+        return 99 + SEMANTIC_PAIR_OBS_DIM if self.config.enable_semantic_queue else 99
 
     def set_semantic_queue(self, team: str, queue: SemanticQueue) -> None:
         """Inject an external SemanticQueue (e.g., from radar module) for `team`."""
@@ -1219,8 +1224,32 @@ class RMUC2027SentryEnv:
 
         return self._apply_safety_shield(team, raw[0], raw[1])
 
-    def _apply_sentry_action(self, team: str, action: int) -> None:
-        act = TacticalAction(action)
+    def _parse_action(self, action: Any) -> Tuple[int, float, float]:
+        """Parse discrete int or hybrid (action_id, dx_norm, dy_norm) into action + clipped offset."""
+        if isinstance(action, dict):
+            act_id = int(action["action_id"])
+            dx_n = float(action.get("dx_norm", 0.0))
+            dy_n = float(action.get("dy_norm", 0.0))
+        elif isinstance(action, (tuple, list, np.ndarray)) and len(action) >= 3:
+            act_id = int(action[0])
+            dx_n = float(action[1])
+            dy_n = float(action[2])
+        else:
+            return int(action), 0.0, 0.0
+        dx_n = max(-1.0, min(1.0, dx_n)) if math.isfinite(dx_n) else 0.0
+        dy_n = max(-1.0, min(1.0, dy_n)) if math.isfinite(dy_n) else 0.0
+        return act_id, dx_n, dy_n
+
+    def _apply_sentry_action(
+        self,
+        team: str,
+        action: Any,
+        offset_norm: Tuple[float, float] = (0.0, 0.0),
+    ) -> None:
+        act_id, dx_n, dy_n = self._parse_action(action)
+        if offset_norm != (0.0, 0.0):
+            dx_n, dy_n = offset_norm
+        act = TacticalAction(act_id)
         if act == TacticalAction.SWITCH_POSTURE_ATTACK:
             self.set_sentry_posture(team, SentryPosture.ATTACK)
         elif act == TacticalAction.SWITCH_POSTURE_DEFENSE:
@@ -1228,7 +1257,14 @@ class RMUC2027SentryEnv:
         elif act == TacticalAction.SWITCH_POSTURE_MOVE:
             self.set_sentry_posture(team, SentryPosture.MOVE)
 
-        target = self._resolve_tactical_target(team, action)
+        target = self._resolve_tactical_target(team, act_id)
+        if abs(dx_n) > 1e-6 or abs(dy_n) > 1e-6:
+            sign = 1.0 if team == "blue" else -1.0
+            max_m = max(0.0, float(self.config.semantic_offset_max_m))
+            cand_x = target[0] + sign * dx_n * max_m
+            cand_y = target[1] + sign * dy_n * max_m
+            snapped = _snap_to_navigable(self.arena, cand_x, cand_y)
+            target = self._apply_safety_shield(team, snapped[0], snapped[1])
         self._plan_waypoints(self.robots[f"{team}_sentry"], target)
 
     def _get_opponent_state_view(self) -> Dict[str, Any]:
@@ -1248,7 +1284,7 @@ class RMUC2027SentryEnv:
             "enemy_obs": self.get_enemy_observation(),
         }
 
-    def step(self, action: int) -> Tuple[np.ndarray, float, bool, bool, Dict[str, Any]]:
+    def step(self, action: Any) -> Tuple[np.ndarray, float, bool, bool, Dict[str, Any]]:
         """Execute one 2 Hz high-level RL step (up to 12-13 physics substeps at 25 Hz)."""
         if self.done:
             return self._build_observation(), 0.0, True, False, {
@@ -1258,15 +1294,21 @@ class RMUC2027SentryEnv:
                 "restricted_zone_violations": self.restricted_zone_violations,
             }
 
-        self._last_ego_action = int(action)
+        ego_act_id, ego_dx, ego_dy = self._parse_action(action)
+        self._last_ego_action = ego_act_id
+        self._last_ego_offset = (ego_dx, ego_dy)
         if self.opponent_policy is not None:
-            self._last_opp_action = int(self.opponent_policy(self._get_opponent_state_view()))
+            opp_raw = self.opponent_policy(self._get_opponent_state_view())
+            opp_act_id, opp_dx, opp_dy = self._parse_action(opp_raw)
+            self._last_opp_action = opp_act_id
+            self._last_opp_offset = (opp_dx, opp_dy)
         else:
             self._last_opp_action = int(TacticalAction.CONTEST_CENTRAL_BUFF)
+            self._last_opp_offset = (0.0, 0.0)
 
         # Apply high-level actions & plan waypoints at 2 Hz decision boundary
-        self._apply_sentry_action("blue", self._last_ego_action)
-        self._apply_sentry_action("red", self._last_opp_action)
+        self._apply_sentry_action("blue", self._last_ego_action, self._last_ego_offset)
+        self._apply_sentry_action("red", self._last_opp_action, self._last_opp_offset)
 
         # Plan non-sentry robot waypoints at 2 Hz
         for team in ("blue", "red"):
@@ -1391,9 +1433,12 @@ class RMUC2027SentryEnv:
             elif blue_total_score < red_total_score:
                 reward -= 5.0
 
+        semantic_aligned: Optional[bool] = None
         if self.config.enable_semantic_queue:
             pre_step_ctx = self.current_semantic_context.get("blue")
-            reward += self._semantic_alignment_reward(self._last_ego_action, pre_step_ctx)
+            align_rew = self._semantic_alignment_reward(self._last_ego_action, pre_step_ctx)
+            semantic_aligned = bool(align_rew > 0.0)
+            reward += align_rew
             for team in ("blue", "red"):
                 director = self.semantic_directors.get(team)
                 if director is not None:
@@ -1420,9 +1465,12 @@ class RMUC2027SentryEnv:
         if self.config.enable_semantic_queue:
             blue_q = self.semantic_directors["blue"].queue
             info["semantic_context"] = self.current_semantic_context["blue"]
+            info["next_semantic_context"] = blue_q.next_context()
             info["semantic_item_id"] = blue_q.current_item_id()
+            info["next_semantic_item_id"] = blue_q.next_item_id()
             info["semantic_queue_status"] = blue_q.status
             info["semantic_generation"] = blue_q.generation
+            info["semantic_aligned"] = semantic_aligned
             info["sentry_goal_xy_m"] = list(ego.target_xy)
         return obs, float(reward), terminated, truncated, info
 
@@ -2162,7 +2210,9 @@ class RMUC2027SentryEnv:
                 2.0,
             )
         if self.config.enable_semantic_queue:
-            sem_vec = encode_semantic_context(self.current_semantic_context.get(team))
+            director = self.semantic_directors.get(team)
+            next_ctx = director.queue.next_context() if director is not None else None
+            sem_vec = encode_semantic_pair(self.current_semantic_context.get(team), next_ctx)
             return np.concatenate([arr, sem_vec])
         return arr
 

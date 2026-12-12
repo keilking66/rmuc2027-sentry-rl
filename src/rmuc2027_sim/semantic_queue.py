@@ -49,6 +49,8 @@ _AGGRESSION_INDEX = {name: i for i, name in enumerate(SEMANTIC_AGGRESSIONS)}
 
 # 7 (tactic) + 5 (priority) + 3 (aggression) + 1 (active flag) = 16 维
 SEMANTIC_OBS_DIM: int = len(SEMANTIC_TACTICS) + len(SEMANTIC_PRIORITIES) + len(SEMANTIC_AGGRESSIONS) + 1
+# 当前任务 (16 维) + 下一个排队预告任务 (16 维) = 32 维
+SEMANTIC_PAIR_OBS_DIM: int = SEMANTIC_OBS_DIM * 2
 
 DEFAULT_FALLBACK_CONTEXT: Dict[str, str] = {
     "tactic": "hold",
@@ -106,6 +108,17 @@ def encode_semantic_context(context: Optional[Mapping[str, str]]) -> np.ndarray:
     off += len(SEMANTIC_AGGRESSIONS)
     vec[off] = 1.0
     return vec
+
+
+def encode_semantic_pair(
+    current_context: Optional[Mapping[str, str]],
+    next_context: Optional[Mapping[str, str]] = None,
+) -> np.ndarray:
+    """将当前任务 + 下一个预告任务编码为固定 32 维 float32 向量。"""
+    return np.concatenate([
+        encode_semantic_context(current_context),
+        encode_semantic_context(next_context),
+    ])
 
 
 def _milliseconds(value: Any) -> int:
@@ -536,6 +549,23 @@ class SemanticQueue:
     def current_item_id(self) -> Optional[str]:
         if self.status == "running" and self.index < len(self.items):
             return self.items[self.index]["item_id"]
+        return None
+
+    @_serialized
+    def next_context(self) -> Optional[Dict[str, str]]:
+        """返回队列中下一个待执行任务的语义上下文（用于提前走位衔接）。"""
+        if self._safety_blocked:
+            return None
+        if self.status == "running" and self.index + 1 < len(self.items):
+            return copy.deepcopy(self.items[self.index + 1]["tactical_context"])
+        if self.status == "running" and self.fallback is not None:
+            return copy.deepcopy(self.fallback)
+        return None
+
+    @_serialized
+    def next_item_id(self) -> Optional[str]:
+        if self.status == "running" and self.index + 1 < len(self.items):
+            return self.items[self.index + 1]["item_id"]
         return None
 
     @_serialized

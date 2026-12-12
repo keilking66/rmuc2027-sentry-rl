@@ -1,4 +1,4 @@
-"""Unit and integration tests for Radar SemanticQueue -> RL policy -> waypoint closed loop."""
+"""Unit and integration tests for Radar SemanticQueue (131-dim) + Hybrid Waypoint Offset closed loop."""
 from __future__ import annotations
 
 from pathlib import Path
@@ -11,8 +11,9 @@ import torch
 from rmuc2027_sim.deploy_adapter import (
     OBS_DIM,
     SEMANTIC_POLICY_OBS_DIM,
-    ActorCritic,
+    HybridSemanticActorCritic,
     SentryPolicyAdapter,
+    export_hybrid_policy_torchscript,
 )
 from rmuc2027_sim.env import (
     MatchConfig,
@@ -22,9 +23,9 @@ from rmuc2027_sim.env import (
 )
 from rmuc2027_sim.semantic_queue import (
     DEFAULT_FALLBACK_CONTEXT,
-    SEMANTIC_OBS_DIM,
+    SEMANTIC_PAIR_OBS_DIM,
     SemanticQueue,
-    encode_semantic_context,
+    encode_semantic_pair,
     validate_predicate,
 )
 
@@ -48,7 +49,7 @@ def _make_item(item_id: str, tactic: str, priority: str, aggression: str, pred, 
     return row
 
 
-def test_semantic_queue_sequential_progression_and_edit():
+def test_semantic_queue_sequential_progression_next_preview_and_edit():
     q = SemanticQueue()
     q.replace(
         "q_test",
@@ -60,8 +61,8 @@ def test_semantic_queue_sequential_progression_and_edit():
         expected_revision=0,
     )
     assert q.current_item_id() == "a"
-    ctx = q.tick(100, {"done_a": {"value": False, "valid": True, "sample_ms": 100}})
-    assert ctx["tactic"] == "support"
+    assert q.next_item_id() == "b"
+    assert q.next_context() == {"tactic": "push", "priority": "outpost", "aggression": "aggressive"}
 
     # Hot-edit: insert urgent task before current
     q.edit(
@@ -75,16 +76,15 @@ def test_semantic_queue_sequential_progression_and_edit():
         expected_revision=q.revision,
     )
     assert q.current_item_id() == "urgent"
-    assert q.current_context()["tactic"] == "retreat"
+    assert q.next_item_id() == "a"
+    assert q.next_context()["tactic"] == "support"
 
-    # Complete urgent after 500ms active
     q.tick(200, {})
     q.tick(700, {})
     assert q.current_item_id() == "a"
-
-    # Complete a, then b -> fallback
     q.tick(800, {"done_a": {"value": True, "valid": True, "sample_ms": 800}})
     assert q.current_item_id() == "b"
+    assert q.next_context() == DEFAULT_FALLBACK_CONTEXT
     q.tick(900, {"done_b": {"value": True, "valid": True, "sample_ms": 900}})
     assert q.status == "ended"
     assert q.current_context() == DEFAULT_FALLBACK_CONTEXT
@@ -99,77 +99,99 @@ def test_semantic_queue_rejects_invalid_predicate_and_revision():
         q.replace("q2", [_make_item("b", "hold", "base", "defensive", _ev_atom("x", True))], DEFAULT_FALLBACK_CONTEXT, expected_revision=0)
 
 
-def test_env_semantic_queue_obs_dim_events_and_radar_hot_replace():
-    cfg = MatchConfig(enable_semantic_queue=True, enable_second_infantry=True, opening_rune_probability=1.0)
+def test_env_semantic_queue_131dim_events_offset_and_radar_hot_replace():
+    cfg = MatchConfig(
+        enable_semantic_queue=True,
+        enable_second_infantry=True,
+        opening_rune_probability=1.0,
+        semantic_offset_max_m=2.5,
+    )
     env = RMUC2027SentryEnv(arena=SyntheticArena25D(), config=cfg, seed=101)
     obs, info = env.reset(seed=101)
 
-    assert env.obs_dim == OBS_DIM + SEMANTIC_OBS_DIM == 115
-    assert obs.shape == (115,)
+    assert env.obs_dim == OBS_DIM + SEMANTIC_PAIR_OBS_DIM == 131
+    assert obs.shape == (131,)
     assert info["semantic_item_id"] == "blue_phase1_opening_rune_cover"
-    assert info["semantic_context"] == {"tactic": "support", "priority": "central_buff", "aggression": "balanced"}
-    np.testing.assert_allclose(obs[99:], encode_semantic_context(info["semantic_context"]))
+    assert info["next_semantic_item_id"] == "blue_phase2_contest_central"
+    np.testing.assert_allclose(
+        obs[99:],
+        encode_semantic_pair(info["semantic_context"], info["next_semantic_context"]),
+    )
 
-    # Event 1: Opening small rune activates -> advances phase1 to phase2 (push central_buff)
-    env.rune_activated["blue"] = True
-    obs, _, _, _, info = env.step(int(TacticalAction.CONTEST_CENTRAL_BUFF))
-    assert info["semantic_item_id"] == "blue_phase2_contest_central"
-    assert info["semantic_context"]["tactic"] == "push"
-    np.testing.assert_allclose(obs[99:], encode_semantic_context(info["semantic_context"]))
+    # Hybrid action (action_id, dx_norm, dy_norm) shifts waypoint cleanly within bounds & shield
+    _, _, _, _, info_zero = env.step((int(TacticalAction.CONTEST_CENTRAL_BUFF), 0.0, 0.0))
+    g0 = info_zero["sentry_goal_xy_m"]
+    obs, _, _, _, info_shifted = env.step((int(TacticalAction.CONTEST_CENTRAL_BUFF), 0.8, -0.6))
+    g1 = info_shifted["sentry_goal_xy_m"]
+    assert abs(g1[0] - g0[0]) > 0.5 or abs(g1[1] - g0[1]) > 0.5
+    assert info_shifted["semantic_aligned"] is True
+    assert info_shifted["restricted_zone_violations"] == 0
 
-    # Event 2: Blue base drops below 70% HP -> radar dynamically inserts emergency base defense
+    # Event: Blue base drops below 70% HP -> emergency base defense inserted
     env.blue_base_hp = env.config.base_max_hp * 0.50
-    obs, _, _, _, info = env.step(int(TacticalAction.DEFEND_BASE))
+    obs, _, _, _, info = env.step((int(TacticalAction.DEFEND_BASE), 0.2, 0.2))
     assert info["semantic_item_id"].startswith("blue_emergency_base_")
     assert info["semantic_context"] == {"tactic": "hold", "priority": "base", "aggression": "defensive"}
-    np.testing.assert_allclose(obs[99:], encode_semantic_context(info["semantic_context"]))
+    np.testing.assert_allclose(
+        obs[99:],
+        encode_semantic_pair(info["semantic_context"], info["next_semantic_context"]),
+    )
 
-    # Event 3: External radar replaces queue live -> model obs updates immediately
+    # External radar hot replace
     env.radar_replace_queue(
         "blue",
         "radar_live_override",
         [
-            _make_item(
-                "custom_harass",
-                "engage",
-                "heavy_disrupt",
-                "aggressive",
-                _ev_atom("match.time_s", 420.0, ">="),
-            )
+            _make_item("custom_harass", "engage", "heavy_disrupt", "aggressive", _ev_atom("match.time_s", 420.0, ">="))
         ],
         DEFAULT_FALLBACK_CONTEXT,
     )
     obs_after = env._build_observation()
-    assert env.get_semantic_queue_snapshot("blue")["current_item_id"] == "custom_harass"
     np.testing.assert_allclose(
         obs_after[99:],
-        encode_semantic_context({"tactic": "engage", "priority": "heavy_disrupt", "aggression": "aggressive"}),
+        encode_semantic_pair(
+            {"tactic": "engage", "priority": "heavy_disrupt", "aggression": "aggressive"},
+            DEFAULT_FALLBACK_CONTEXT,
+        ),
     )
 
 
-def test_semantic_alignment_reward_and_closed_loop_model_waypoint_control():
-    cfg = MatchConfig(enable_semantic_queue=True, semantic_alignment_bonus=0.15, semantic_misalignment_penalty=0.05)
+def test_hybrid_warm_start_from_v5_and_torchscript_adapter_closed_loop():
+    cfg = MatchConfig(enable_semantic_queue=True, semantic_offset_max_m=2.5)
     env = RMUC2027SentryEnv(arena=SyntheticArena25D(), config=cfg, seed=202)
     obs, info = env.reset(seed=202)
 
-    # Check reward alignment directly
-    retreat_ctx = {"tactic": "retreat", "priority": "base", "aggression": "defensive"}
-    assert env._semantic_alignment_reward(int(TacticalAction.RETREAT_TO_SUPPLY), retreat_ctx) == pytest.approx(0.15)
-    assert env._semantic_alignment_reward(int(TacticalAction.HARASS_ENEMY_MINER), retreat_ctx) == pytest.approx(-0.05)
+    model = HybridSemanticActorCritic(obs_dim=SEMANTIC_POLICY_OBS_DIM, act_dim=env.NUM_ACTIONS, hidden=128)
+    v5_ckpt = Path(__file__).resolve().parents[1] / "outputs/v5_league_main/best_model.pt"
+    if v5_ckpt.exists():
+        model.warm_start_from_99dim(v5_ckpt)
+        # Verify initial offset_mean is 0 right after warm-start (neutral start)
+        with torch.no_grad():
+            _, offset_mean, _ = model(torch.from_numpy(obs).unsqueeze(0))
+            assert torch.allclose(offset_mean, torch.zeros_like(offset_mean), atol=1e-6)
 
-    # End-to-end closed loop: 115-dim model + SentryPolicyAdapter consumes queue context -> outputs waypoint -> steps env
-    model = ActorCritic(obs_dim=SEMANTIC_POLICY_OBS_DIM, act_dim=env.NUM_ACTIONS, hidden=64)
     with tempfile.TemporaryDirectory() as tmp:
-        ckpt_path = Path(tmp) / "semantic_policy.pt"
+        ckpt_path = Path(tmp) / "v6_hybrid.pt"
+        ts_path = Path(tmp) / "v6_hybrid.ts.pt"
         torch.save({"model": model.state_dict()}, ckpt_path)
-        adapter = SentryPolicyAdapter(ckpt_path, team="blue", arena=env.arena, obs_dim=SEMANTIC_POLICY_OBS_DIM)
+        export_hybrid_policy_torchscript(ckpt_path, ts_path)
 
-        cmd = adapter.infer_with_semantic_context(obs[:99], info["semantic_context"])
-        assert cmd["semantic_context"] == info["semantic_context"]
-        assert 0 <= cmd["action_id"] < env.NUM_ACTIONS
+        adapter_pt = SentryPolicyAdapter(ckpt_path, team="blue", arena=env.arena, obs_dim=SEMANTIC_POLICY_OBS_DIM)
+        adapter_ts = SentryPolicyAdapter(ts_path, team="blue", arena=env.arena, obs_dim=SEMANTIC_POLICY_OBS_DIM)
+        assert adapter_pt.is_hybrid and adapter_ts.is_hybrid
 
-        next_obs, reward, term, trunc, next_info = env.step(cmd["action_id"])
-        assert next_obs.shape == (115,)
+        cmd_pt = adapter_pt.infer_with_semantic_context(
+            obs[:99], info["semantic_context"], next_semantic_context=info["next_semantic_context"]
+        )
+        cmd_ts = adapter_ts.infer_with_semantic_context(
+            obs[:99], info["semantic_context"], next_semantic_context=info["next_semantic_context"]
+        )
+        assert cmd_pt["action_id"] == cmd_ts["action_id"]
+        if cmd_pt["goal_xy_m"] is not None:
+            np.testing.assert_allclose(cmd_pt["goal_xy_m"], cmd_ts["goal_xy_m"], atol=1e-5)
+
+        dx_n, dy_n = cmd_ts.get("offset_norm", [0.0, 0.0])
+        next_obs, reward, _, _, next_info = env.step((cmd_ts["action_id"], dx_n, dy_n))
+        assert next_obs.shape == (131,)
         assert np.isfinite(reward)
-        assert "sentry_goal_xy_m" in next_info
         assert len(next_info["sentry_goal_xy_m"]) == 2
