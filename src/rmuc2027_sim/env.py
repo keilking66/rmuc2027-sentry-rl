@@ -428,6 +428,9 @@ class MatchConfig:
     semantic_alignment_bonus: float = 0.15
     semantic_misalignment_penalty: float = 0.05
     semantic_offset_max_m: float = 2.5
+    semantic_task_completion_bonus: float = 0.0
+    semantic_low_hp_override_ratio: float = 0.0
+    semantic_offset_smooth_coef: float = 0.0
 
     # Domain randomization (sim-to-real robustness)
     domain_randomization: bool = False
@@ -814,6 +817,8 @@ class RMUC2027SentryEnv:
                 )
 
         self._last_spotted_enemies = self._currently_spotted_enemies("blue")
+        self._prev_ego_offset: Tuple[float, float] = (0.0, 0.0)
+        self._prev_blue_completed_count: int = 0
         self.semantic_directors = {}
         self.current_semantic_context = {"blue": None, "red": None}
         if self.config.enable_semantic_queue:
@@ -821,6 +826,8 @@ class RMUC2027SentryEnv:
                 director = RadarQueueDirector(team=team, queue=self._custom_semantic_queues.get(team))
                 self.semantic_directors[team] = director
                 self.current_semantic_context[team] = director.step(self)
+            blue_events = self.semantic_directors["blue"].queue.events
+            self._prev_blue_completed_count = sum(1 for e in blue_events if e.get("state") == "completed")
 
         obs = self._build_observation()
         info = {
@@ -1434,15 +1441,43 @@ class RMUC2027SentryEnv:
                 reward -= 5.0
 
         semantic_aligned: Optional[bool] = None
+        offset_jitter: float = 0.0
+        tasks_completed_delta: int = 0
         if self.config.enable_semantic_queue:
             pre_step_ctx = self.current_semantic_context.get("blue")
             align_rew = self._semantic_alignment_reward(self._last_ego_action, pre_step_ctx)
             semantic_aligned = bool(align_rew > 0.0)
+            # Low-HP self-preservation override: do not penalize survival retreat/defense
+            if (
+                not semantic_aligned
+                and self.config.semantic_low_hp_override_ratio > 0.0
+                and ego.alive
+                and (ego.hp / max(1.0, ego.max_hp)) < self.config.semantic_low_hp_override_ratio
+                and TacticalAction(self._last_ego_action)
+                in (TacticalAction.RETREAT_TO_SUPPLY, TacticalAction.SWITCH_POSTURE_DEFENSE)
+            ):
+                align_rew = 0.0
             reward += align_rew
+
+            # Waypoint offset smoothness shaping (suppresses 2 Hz left-right jitter)
+            cur_off = getattr(self, "_last_ego_offset", (0.0, 0.0))
+            prev_off = getattr(self, "_prev_ego_offset", (0.0, 0.0))
+            offset_jitter = math.hypot(cur_off[0] - prev_off[0], cur_off[1] - prev_off[1])
+            self._prev_ego_offset = cur_off
+            if self.config.semantic_offset_smooth_coef > 0.0:
+                reward -= self.config.semantic_offset_smooth_coef * (offset_jitter ** 2)
+
             for team in ("blue", "red"):
                 director = self.semantic_directors.get(team)
                 if director is not None:
                     self.current_semantic_context[team] = director.step(self)
+
+            blue_events = self.semantic_directors["blue"].queue.events
+            cur_completed = sum(1 for e in blue_events if e.get("state") == "completed")
+            tasks_completed_delta = max(0, cur_completed - getattr(self, "_prev_blue_completed_count", 0))
+            self._prev_blue_completed_count = cur_completed
+            if tasks_completed_delta > 0 and self.config.semantic_task_completion_bonus > 0.0:
+                reward += self.config.semantic_task_completion_bonus * tasks_completed_delta
 
         obs = self._build_observation()
         info = {
@@ -1471,6 +1506,8 @@ class RMUC2027SentryEnv:
             info["semantic_queue_status"] = blue_q.status
             info["semantic_generation"] = blue_q.generation
             info["semantic_aligned"] = semantic_aligned
+            info["offset_jitter"] = offset_jitter
+            info["semantic_tasks_completed"] = tasks_completed_delta
             info["sentry_goal_xy_m"] = list(ego.target_xy)
         return obs, float(reward), terminated, truncated, info
 

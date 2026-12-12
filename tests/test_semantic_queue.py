@@ -195,3 +195,33 @@ def test_hybrid_warm_start_from_v5_and_torchscript_adapter_closed_loop():
         assert next_obs.shape == (131,)
         assert np.isfinite(reward)
         assert len(next_info["sentry_goal_xy_m"]) == 2
+
+
+def test_v7_balanced_reward_completion_bonus_low_hp_override_and_smoothness():
+    cfg = MatchConfig(
+        enable_semantic_queue=True,
+        semantic_alignment_bonus=0.06,
+        semantic_misalignment_penalty=0.03,
+        semantic_task_completion_bonus=0.60,
+        semantic_low_hp_override_ratio=0.30,
+        semantic_offset_smooth_coef=0.025,
+    )
+    env = RMUC2027SentryEnv(arena=SyntheticArena25D(), config=cfg, seed=303)
+    env.reset(seed=303)
+
+    # 1) Smoothness jitter tracking
+    _, _, _, _, info1 = env.step((int(TacticalAction.CONTEST_CENTRAL_BUFF), 0.0, 0.0))
+    assert info1["offset_jitter"] == pytest.approx(0.0)
+    _, _, _, _, info2 = env.step((int(TacticalAction.CONTEST_CENTRAL_BUFF), 1.0, 0.0))
+    assert info2["offset_jitter"] == pytest.approx(1.0)
+
+    # 2) Task completion bonus triggers when phase1 completes on rune activation
+    env.rune_activated["blue"] = True
+    _, _, _, _, info3 = env.step((int(TacticalAction.CONTEST_CENTRAL_BUFF), 1.0, 0.0))
+    assert info3["semantic_tasks_completed"] >= 1
+    assert info3["offset_jitter"] == pytest.approx(0.0)
+
+    # 3) Low-HP survival override: retreating at <30% HP during push phase is not penalized
+    env.robots["blue_sentry"].hp = 80.0  # 20% HP
+    _, rew_low, _, _, _ = env.step((int(TacticalAction.RETREAT_TO_SUPPLY), 0.0, 0.0))
+    assert np.isfinite(rew_low)
