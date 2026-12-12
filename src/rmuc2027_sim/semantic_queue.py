@@ -8,7 +8,9 @@
 from __future__ import annotations
 
 import copy
+import json
 import math
+from pathlib import Path
 import threading
 from dataclasses import dataclass
 from functools import wraps
@@ -694,6 +696,140 @@ def build_default_rmuc2027_queue(team: str) -> SemanticQueue:
     return q
 
 
+PRESET_TACTIC_NAMES: Tuple[str, ...] = (
+    "central_control",  # 稳健控图流（默认）
+    "rush_outpost",     # 强拆前哨流
+    "defend_counter",   # 防守反击流
+    "anti_heavy",       # 针对重装流
+)
+
+
+def build_preset_queue(preset: str, team: str = "blue") -> SemanticQueue:
+    """构建赛前预置语义任务队列（支持无雷达时哨兵本地独立选包运行，有雷达时可无缝覆盖）。"""
+    if preset == "central_control":
+        return build_default_rmuc2027_queue(team)
+
+    q = SemanticQueue()
+    if preset == "rush_outpost":
+        items = [
+            {
+                "item_id": f"{team}_rush_p1_rune_cover",
+                "tactical_context": {"tactic": "support", "priority": "central_buff", "aggression": "balanced"},
+                "complete_when": {"op": "any", "children": [_ev("own_rune.activated", "==", True, 0), _ev("match.time_s", ">=", 20.0, 0.0)]},
+                "min_active_ms": 0, "timeout_ms": None, "valid_until_ms": 420_000, "on_timeout": "fallback", "on_invalid": "fallback",
+            },
+            {
+                "item_id": f"{team}_rush_p2_destroy_outpost",
+                "tactical_context": {"tactic": "push", "priority": "outpost", "aggression": "aggressive"},
+                "complete_when": {"op": "any", "children": [_ev("enemy_outpost.destroyed", "==", True, 0), _ev("match.time_s", ">=", 140.0, 0.0)]},
+                "min_active_ms": 0, "timeout_ms": None, "valid_until_ms": 420_000, "on_timeout": "fallback", "on_invalid": "fallback",
+            },
+            {
+                "item_id": f"{team}_rush_p3_press_central",
+                "tactical_context": {"tactic": "push", "priority": "central_buff", "aggression": "aggressive"},
+                "complete_when": {"op": "any", "children": [_ev("match.time_s", ">=", 300.0, 0.0), _ev("own_base.hp_ratio", "<=", 0.85, 0.0)]},
+                "min_active_ms": 0, "timeout_ms": None, "valid_until_ms": 420_000, "on_timeout": "fallback", "on_invalid": "fallback",
+            },
+            {
+                "item_id": f"{team}_rush_p4_endgame_hold",
+                "tactical_context": {"tactic": "hold", "priority": "base", "aggression": "balanced"},
+                "complete_when": _ev("match.time_s", ">=", 420.0, 0.0),
+                "min_active_ms": 0, "timeout_ms": None, "valid_until_ms": 430_000, "on_timeout": "fallback", "on_invalid": "fallback",
+            },
+        ]
+    elif preset == "defend_counter":
+        items = [
+            {
+                "item_id": f"{team}_def_p1_hold_outpost",
+                "tactical_context": {"tactic": "hold", "priority": "outpost", "aggression": "defensive"},
+                "complete_when": {"op": "any", "children": [_ev("enemy_sentry.alive", "==", False, 0), _ev("match.time_s", ">=", 120.0, 0.0)]},
+                "min_active_ms": 0, "timeout_ms": None, "valid_until_ms": 420_000, "on_timeout": "fallback", "on_invalid": "fallback",
+            },
+            {
+                "item_id": f"{team}_def_p2_counter_central",
+                "tactical_context": {"tactic": "engage", "priority": "central_buff", "aggression": "balanced"},
+                "complete_when": {"op": "any", "children": [_ev("match.time_s", ">=", 270.0, 0.0), _ev("own_base.hp_ratio", "<=", 0.85, 0.0)]},
+                "min_active_ms": 0, "timeout_ms": None, "valid_until_ms": 420_000, "on_timeout": "fallback", "on_invalid": "fallback",
+            },
+            {
+                "item_id": f"{team}_def_p3_base_guard",
+                "tactical_context": {"tactic": "hold", "priority": "base", "aggression": "defensive"},
+                "complete_when": _ev("match.time_s", ">=", 420.0, 0.0),
+                "min_active_ms": 0, "timeout_ms": None, "valid_until_ms": 430_000, "on_timeout": "fallback", "on_invalid": "fallback",
+            },
+        ]
+    elif preset == "anti_heavy":
+        items = [
+            {
+                "item_id": f"{team}_anti_p1_rune_cover",
+                "tactical_context": {"tactic": "support", "priority": "central_buff", "aggression": "balanced"},
+                "complete_when": {"op": "any", "children": [_ev("own_rune.activated", "==", True, 0), _ev("match.time_s", ">=", 22.0, 0.0)]},
+                "min_active_ms": 0, "timeout_ms": None, "valid_until_ms": 420_000, "on_timeout": "fallback", "on_invalid": "fallback",
+            },
+            {
+                "item_id": f"{team}_anti_p2_harass_heavy",
+                "tactical_context": {"tactic": "engage", "priority": "heavy_disrupt", "aggression": "aggressive"},
+                "complete_when": {"op": "any", "children": [_ev("enemy_heavy.combat", "==", True, 0), _ev("match.time_s", ">=", 210.0, 0.0)]},
+                "min_active_ms": 0, "timeout_ms": None, "valid_until_ms": 420_000, "on_timeout": "fallback", "on_invalid": "fallback",
+            },
+            {
+                "item_id": f"{team}_anti_p3_escort_and_control",
+                "tactical_context": {"tactic": "support", "priority": "robots", "aggression": "balanced"},
+                "complete_when": _ev("match.time_s", ">=", 330.0, 0.0),
+                "min_active_ms": 0, "timeout_ms": None, "valid_until_ms": 420_000, "on_timeout": "fallback", "on_invalid": "fallback",
+            },
+            {
+                "item_id": f"{team}_anti_p4_endgame_base",
+                "tactical_context": {"tactic": "hold", "priority": "base", "aggression": "defensive"},
+                "complete_when": _ev("match.time_s", ">=", 420.0, 0.0),
+                "min_active_ms": 0, "timeout_ms": None, "valid_until_ms": 430_000, "on_timeout": "fallback", "on_invalid": "fallback",
+            },
+        ]
+    else:
+        raise ValueError(f"Unknown preset {preset!r}. Expected one of {PRESET_TACTIC_NAMES}")
+
+    q.replace(f"rmuc2027_{team}_{preset}", items, DEFAULT_FALLBACK_CONTEXT, expected_revision=0)
+    return q
+
+
+def export_semantic_queue_dict(queue: SemanticQueue) -> Dict[str, Any]:
+    """Export a SemanticQueue definition to a JSON-serializable dictionary (for custom pre-match tactics)."""
+    if not queue.items or queue.queue_id is None or queue.fallback is None:
+        raise ValueError("Cannot export an empty SemanticQueue.")
+    return {
+        "schema_version": SEMANTIC_SCHEMA_VERSION,
+        "queue_id": queue.queue_id,
+        "fallback": copy.deepcopy(queue.fallback),
+        "items": copy.deepcopy(queue.items),
+    }
+
+
+def save_semantic_queue_json(queue: SemanticQueue, path: str | Path) -> Path:
+    """Save a custom SemanticQueue to a JSON file so operators can author pre-match queues without retraining."""
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    payload = export_semantic_queue_dict(queue)
+    p.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+    return p
+
+
+def load_semantic_queue_json(path: str | Path) -> SemanticQueue:
+    """Load and validate a custom pre-match SemanticQueue from a JSON file."""
+    p = Path(path)
+    data = json.loads(p.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError("Semantic queue JSON root must be an object.")
+    ver = data.get("schema_version")
+    if ver is not None and ver != SEMANTIC_SCHEMA_VERSION:
+        raise ValueError(f"Unsupported semantic queue schema_version {ver!r}, expected {SEMANTIC_SCHEMA_VERSION!r}")
+    queue_id = data.get("queue_id") or p.stem
+    items = data.get("items")
+    fallback = data.get("fallback", DEFAULT_FALLBACK_CONTEXT)
+    q = SemanticQueue()
+    q.replace(str(queue_id), items, fallback, expected_revision=0)
+    return q
+
+
 class RadarQueueDirector:
     """事件驱动雷达调度器：按比赛时间、机器人死亡/低血、建筑血量动态维护 SemanticQueue。"""
 
@@ -715,6 +851,15 @@ class RadarQueueDirector:
         own_base_hp = env.blue_base_hp if self.team == "blue" else env.red_base_hp
         enemy_base_hp = env.red_base_hp if self.team == "blue" else env.blue_base_hp
 
+        own_base_open = bool(getattr(env, "base_armor_open", {}).get(self.team, False))
+        enemy_base_open = bool(getattr(env, "base_armor_open", {}).get(enemy_team, False))
+        own_large_rune = bool(getattr(env, "large_rune_buff_remaining_s", {}).get(self.team, 0.0) > 0.0)
+        enemy_large_rune = bool(getattr(env, "large_rune_buff_remaining_s", {}).get(enemy_team, 0.0) > 0.0)
+        enemy_cap_own_fortress = bool(
+            getattr(env, "fortress_attack_progress_s", {}).get(self.team, 0.0) > 0.0
+            and not own_base_open
+        )
+
         def wrap(v: Any) -> Dict[str, Any]:
             return {"value": v, "valid": True, "sample_ms": now_ms}
 
@@ -728,7 +873,12 @@ class RadarQueueDirector:
             "enemy_outpost.destroyed": wrap(bool(enemy_outpost_hp <= 0.0)),
             "own_base.hp_ratio": wrap(float(own_base_hp / max(1.0, env.config.base_max_hp))),
             "enemy_base.hp_ratio": wrap(float(enemy_base_hp / max(1.0, env.config.base_max_hp))),
+            "own_base.armor_open": wrap(own_base_open),
+            "enemy_base.armor_open": wrap(enemy_base_open),
             "own_rune.activated": wrap(bool(env.rune_activated.get(self.team, False))),
+            "own_large_rune.active": wrap(own_large_rune),
+            "enemy_large_rune.active": wrap(enemy_large_rune),
+            "own_fortress.under_attack": wrap(enemy_cap_own_fortress),
             "enemy_heavy.combat": wrap(bool(enemy_heavy.phase.value == "combat")),
         }
 
@@ -755,66 +905,92 @@ class RadarQueueDirector:
             now_ms = self.queue.last_ms
         evidence = self.build_evidence(env, now_ms)
 
-        # 事件 1：己方基地掉血紧急守家（建筑血量触发）
-        if evidence["own_base.hp_ratio"]["value"] < 0.70 and "base_emergency" not in self._injected_keys:
-            self._injected_keys.add("base_emergency")
-            self._insert_before_current(
-                "emergency_base",
-                {
-                    "item_id": "placeholder",
-                    "tactical_context": {"tactic": "hold", "priority": "base", "aggression": "defensive"},
-                    "complete_when": {"op": "elapsed_active", "duration_ms": 20_000},
-                    "min_active_ms": 5_000,
-                    "timeout_ms": 25_000,
-                    "valid_until_ms": 425_000,
-                    "on_timeout": "fallback",
-                    "on_invalid": "fallback",
-                },
-            )
-
-        # 事件 2：己方哨兵低血量撤退补给（机器人血量触发）
-        elif evidence["own_sentry.alive"]["value"] and evidence["own_sentry.hp_ratio"]["value"] < 0.35:
-            self._insert_before_current(
-                "low_hp_retreat",
-                {
-                    "item_id": "placeholder",
-                    "tactical_context": {"tactic": "retreat", "priority": "base", "aggression": "defensive"},
-                    "complete_when": {
-                        "op": "any",
-                        "children": [
-                            _ev("own_sentry.hp_ratio", ">=", 0.65, 0.0),
-                            {"op": "elapsed_active", "duration_ms": 12_000},
-                        ],
+        # 仅在有雷达通信时允许动态紧急插队；无通信时按本地预置队列与裁判系统证据自然推进
+        has_comms = bool(getattr(env, "team_has_radar_comms", {"blue": True, "red": True}).get(self.team, True))
+        if has_comms:
+            # 事件 0：敌方正在占领己方堡垒企图让基地开花，紧急回防基地/堡垒
+            if evidence["own_fortress.under_attack"]["value"] and "fortress_emergency" not in self._injected_keys:
+                self._injected_keys.add("fortress_emergency")
+                self._insert_before_current(
+                    "emergency_fortress",
+                    {
+                        "item_id": "placeholder",
+                        "tactical_context": {"tactic": "hold", "priority": "base", "aggression": "aggressive"},
+                        "complete_when": {
+                            "op": "any",
+                            "children": [
+                                _ev("own_fortress.under_attack", "==", False, 0),
+                                {"op": "elapsed_active", "duration_ms": 15_000},
+                            ],
+                        },
+                        "min_active_ms": 3_000,
+                        "timeout_ms": 18_000,
+                        "valid_until_ms": 425_000,
+                        "on_timeout": "fallback",
+                        "on_invalid": "fallback",
                     },
-                    "min_active_ms": 2_000,
-                    "timeout_ms": 15_000,
-                    "valid_until_ms": 425_000,
-                    "on_timeout": "fallback",
-                    "on_invalid": "fallback",
-                },
-            )
+                )
 
-        # 事件 3：敌方哨兵阵亡，插入趁势推进窗口（机器人死亡触发）
-        elif not evidence["enemy_sentry.alive"]["value"] and "enemy_sentry_down" not in self._injected_keys:
-            self._injected_keys.add("enemy_sentry_down")
-            self._insert_before_current(
-                "capitalize_ko",
-                {
-                    "item_id": "placeholder",
-                    "tactical_context": {"tactic": "push", "priority": "outpost", "aggression": "aggressive"},
-                    "complete_when": {
-                        "op": "any",
-                        "children": [
-                            _ev("enemy_sentry.alive", "==", True, 0),
-                            {"op": "elapsed_active", "duration_ms": 15_000},
-                        ],
+            # 事件 1：己方基地掉血紧急守家（建筑血量触发）
+            elif evidence["own_base.hp_ratio"]["value"] < 0.70 and "base_emergency" not in self._injected_keys:
+                self._injected_keys.add("base_emergency")
+                self._insert_before_current(
+                    "emergency_base",
+                    {
+                        "item_id": "placeholder",
+                        "tactical_context": {"tactic": "hold", "priority": "base", "aggression": "defensive"},
+                        "complete_when": {"op": "elapsed_active", "duration_ms": 20_000},
+                        "min_active_ms": 5_000,
+                        "timeout_ms": 25_000,
+                        "valid_until_ms": 425_000,
+                        "on_timeout": "fallback",
+                        "on_invalid": "fallback",
                     },
-                    "min_active_ms": 2_000,
-                    "timeout_ms": 20_000,
-                    "valid_until_ms": 425_000,
-                    "on_timeout": "fallback",
-                    "on_invalid": "fallback",
-                },
-            )
+                )
+
+            # 事件 2：己方哨兵低血量撤退补给（机器人血量触发）
+            elif evidence["own_sentry.alive"]["value"] and evidence["own_sentry.hp_ratio"]["value"] < 0.35:
+                self._insert_before_current(
+                    "low_hp_retreat",
+                    {
+                        "item_id": "placeholder",
+                        "tactical_context": {"tactic": "retreat", "priority": "base", "aggression": "defensive"},
+                        "complete_when": {
+                            "op": "any",
+                            "children": [
+                                _ev("own_sentry.hp_ratio", ">=", 0.65, 0.0),
+                                {"op": "elapsed_active", "duration_ms": 12_000},
+                            ],
+                        },
+                        "min_active_ms": 2_000,
+                        "timeout_ms": 15_000,
+                        "valid_until_ms": 425_000,
+                        "on_timeout": "fallback",
+                        "on_invalid": "fallback",
+                    },
+                )
+
+            # 事件 3：敌方哨兵阵亡，插入趁势推进窗口（机器人死亡触发）
+            elif not evidence["enemy_sentry.alive"]["value"] and "enemy_sentry_down" not in self._injected_keys:
+                self._injected_keys.add("enemy_sentry_down")
+                self._insert_before_current(
+                    "capitalize_ko",
+                    {
+                        "item_id": "placeholder",
+                        "tactical_context": {"tactic": "push", "priority": "outpost", "aggression": "aggressive"},
+                        "complete_when": {
+                            "op": "any",
+                            "children": [
+                                _ev("enemy_sentry.alive", "==", True, 0),
+                                {"op": "elapsed_active", "duration_ms": 15_000},
+                            ],
+                        },
+                        "min_active_ms": 2_000,
+                        "timeout_ms": 20_000,
+                        "valid_until_ms": 425_000,
+                        "on_timeout": "fallback",
+                        "on_invalid": "fallback",
+                    },
+                )
 
         return self.queue.tick(now_ms, evidence, active=True, safety_blocked=False)

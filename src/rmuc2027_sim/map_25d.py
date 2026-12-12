@@ -47,6 +47,13 @@ TUNNEL_BOUNDS = (
     (-4.95, -4.15, -4.30, -3.00),
 )
 
+# 3-step stair bridges connecting Trapezoid Highland (0.20m) to Highground 制高点 (0.40m).
+# Symmetric around (0.0, 1.6243434); passable by climbing-capable Heavy Robot in V8.
+HEAVY_STAIRS_BOUNDS = (
+    (-11.95, -10.35, 5.55, 7.15),  # Red 3-step stairs
+    (10.35, 11.95, -3.90, -2.30),  # Blue 3-step stairs
+)
+
 # Official RMUC 2027 competition rectangle (28.0 m x 15.0 m)
 DEFAULT_X_MIN = -14.0
 DEFAULT_X_MAX = 14.0
@@ -317,6 +324,43 @@ class ArenaMap25D:
                 return True
         return False
 
+    def is_on_heavy_stairs(self, x: float, y: float) -> bool:
+        """Whether a robot center is on one of the two 3-step stair bridges to 制高点."""
+        for xmin, xmax, ymin, ymax in HEAVY_STAIRS_BOUNDS:
+            if ymin <= y <= ymax and xmin <= x <= xmax:
+                return True
+        return False
+
+    def with_heavy_stairs_nav(self) -> "ArenaMap25D":
+        """Return a cached ArenaMap25D view with the 3-step stair bridges passable for Heavy Robot."""
+        cached = self.__dict__.get("_heavy_stairs_nav_view")
+        if cached is not None:
+            return cached
+        new_nav = self.nav_blocked.copy()
+        for xmin, xmax, ymin, ymax in HEAVY_STAIRS_BOUNDS:
+            r0, c0 = self.world_to_grid(xmin, ymin)
+            r1, c1 = self.world_to_grid(xmax, ymax)
+            r0, r1 = max(0, min(r0, r1)), min(self.rows, max(r0, r1) + 1)
+            c0, c1 = max(0, min(c0, c1)), min(self.cols, max(c0, c1) + 1)
+            sub_h = self.height_m[r0:r1, c0:c1]
+            sub_nav = new_nav[r0:r1, c0:c1]
+            sub_nav[sub_h <= 1.0] = False
+        view = ArenaMap25D(
+            x_min=self.x_min,
+            x_max=self.x_max,
+            y_min=self.y_min,
+            y_max=self.y_max,
+            resolution_m=self.resolution_m,
+            body_half_extent_m=self.body_half_extent_m,
+            floor_z_m=self.floor_z_m,
+            height_m=self.height_m,
+            occupancy_raw=self.occupancy_raw,
+            nav_blocked=new_nav,
+            metadata={**dict(self.metadata), "heavy_stairs_passable": True},
+        )
+        self.__dict__["_heavy_stairs_nav_view"] = view
+        return view
+
     def can_move(
         self,
         p0: Sequence[float],
@@ -354,34 +398,46 @@ class ArenaMap25D:
         if max_step_m is not None:
             step = min(step, self.resolution_m / 3)
             n = max(1, math.ceil(dist / step))
-            if n > 12:
-                ts = np.linspace(0.0, 1.0, n + 1)
-                rr = np.floor((y0 + ts * (y1 - y0) - self.y_min) / self.resolution_m).astype(np.intp)
-                cc = np.floor((x0 + ts * (x1 - x0) - self.x_min) / self.resolution_m).astype(np.intp)
-                return bool(np.all(edges[np.diff(rr) + 1, np.diff(cc) + 1, rr[:-1], cc[:-1]]))
+            edge_mv_cache = self.__dict__.setdefault("_step_edges_mv_by_limit", {})
+            edges_mv = edge_mv_cache.get(max_step_m)
+            if edges_mv is None:
+                edges_mv = memoryview(np.ascontiguousarray(edges, dtype=np.uint8).ravel())
+                edge_mv_cache[max_step_m] = edges_mv
             inv_res = 1.0 / self.resolution_m
             x_min = self.x_min
             y_min = self.y_min
+            rows = self.rows
+            cols = self.cols
+            rc_size = rows * cols
             dx = (x1 - x0) / n
             dy = (y1 - y0) / n
             for i in range(1, n + 1):
                 r = int(math.floor((y0 + dy * i - y_min) * inv_res))
                 c = int(math.floor((x0 + dx * i - x_min) * inv_res))
                 dr, dc = r - prev_r, c - prev_c
-                if (dr or dc) and not edges[dr + 1, dc + 1, prev_r, prev_c]:
-                    return False
+                if dr or dc:
+                    if not edges_mv[((dr + 1) * 3 + (dc + 1)) * rc_size + prev_r * cols + prev_c]:
+                        return False
                 prev_r, prev_c = r, c
             return True
         n_steps = max(1, int(math.ceil(dist / step)))
-        ts = np.linspace(0.0, 1.0, n_steps + 1)
-        xs = x0 + ts * (x1 - x0)
-        ys = y0 + ts * (y1 - y0)
-
-        cc = np.floor((xs - self.x_min) / self.resolution_m).astype(np.int32)
-        rr = np.floor((ys - self.y_min) / self.resolution_m).astype(np.int32)
-        if np.any((rr < 0) | (rr >= self.rows) | (cc < 0) | (cc >= self.cols)):
-            return False
-        return not bool(np.any(self.nav_blocked[rr, cc]))
+        inv_res = 1.0 / self.resolution_m
+        x_min = self.x_min
+        y_min = self.y_min
+        rows = self.rows
+        cols = self.cols
+        nav_flat = self.__dict__.get("_nav_blocked_mv")
+        if nav_flat is None:
+            nav_flat = memoryview(np.ascontiguousarray(self.nav_blocked, dtype=np.uint8).ravel())
+            self.__dict__["_nav_blocked_mv"] = nav_flat
+        dx = (x1 - x0) / n_steps
+        dy = (y1 - y0) / n_steps
+        for i in range(n_steps + 1):
+            c = int(math.floor((x0 + dx * i - x_min) * inv_res))
+            r = int(math.floor((y0 + dy * i - y_min) * inv_res))
+            if r < 0 or r >= rows or c < 0 or c >= cols or nav_flat[r * cols + c]:
+                return False
+        return True
 
     def _step_edges(self, limit_m: float) -> np.ndarray:
         cache = self.__dict__.setdefault("_step_edges_by_limit", {})
@@ -442,12 +498,17 @@ class ArenaMap25D:
         return index
 
     def with_central_obstacle_los_height(self, min_height_m: float = 2.2) -> "ArenaMap25D":
-        """Return a shallow ArenaMap25D copy whose central rune/pillar blocked cells enforce LOS occlusion height.
+        """Return a cached ArenaMap25D view whose central rune/pillar blocked cells enforce LOS occlusion height.
 
         Fixes the CAD heightfield gap where the diagonal central obstacle box is marked
         ``nav_blocked=True`` but only 2 pillar pixels had height > 1.0 m while 3715 blocked
         cells sat at 0.0-0.4 m (allowing shots at z+0.55 m to pass through the obstacle).
         """
+        key = float(min_height_m)
+        cache = self.__dict__.setdefault("_central_los_views", {})
+        cached = cache.get(key)
+        if cached is not None:
+            return cached
         new_h = self.height_m.copy()
         cy = 0.5 * (self.y_min + self.y_max)
         r0, c0 = self.world_to_grid(-2.2, cy - 2.0)
@@ -456,8 +517,8 @@ class ArenaMap25D:
         c0, c1 = max(0, min(c0, c1)), min(self.cols, max(c0, c1) + 1)
         sub_mask = self.nav_blocked[r0:r1, c0:c1]
         sub_h = new_h[r0:r1, c0:c1]
-        sub_h[sub_mask] = np.maximum(sub_h[sub_mask], float(min_height_m))
-        return ArenaMap25D(
+        sub_h[sub_mask] = np.maximum(sub_h[sub_mask], key)
+        view = ArenaMap25D(
             x_min=self.x_min,
             x_max=self.x_max,
             y_min=self.y_min,
@@ -468,8 +529,10 @@ class ArenaMap25D:
             height_m=new_h,
             occupancy_raw=self.occupancy_raw,
             nav_blocked=self.nav_blocked,
-            metadata={**dict(self.metadata), "central_obstacle_min_los_height_m": float(min_height_m)},
+            metadata={**dict(self.metadata), "central_obstacle_min_los_height_m": key},
         )
+        cache[key] = view
+        return view
 
     def line_of_sight_3d(
         self,

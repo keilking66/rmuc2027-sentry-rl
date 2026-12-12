@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import copy
 from enum import Enum, IntEnum
 import math
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Protocol, Tuple, Union, runtime_checkable
+import weakref
 
 import numpy as np
 
@@ -22,7 +24,7 @@ from .semantic_queue import (
 
 DEFAULT_ARENA_NPZ = Path("/home/zwz666/rmuc2027_sentry_rl/assets/rmuc2027/arena_25d_v1.npz")
 
-# Module-level cache for loaded ArenaMap25D and A* path caches
+# Module-level cache for loaded ArenaMap25D (landmark & A* caches live on arena.__dict__ to avoid id() leak/aliasing)
 _DEFAULT_ARENA_CACHE: Optional[ArenaMap25D] = None
 _LANDMARK_CACHE: Dict[int, Dict[str, Dict[str, Tuple[float, float]]]] = {}
 _ASTAR_CACHE: Dict[int, Dict[Tuple[int, int, int, int], List[Tuple[float, float]]]] = {}
@@ -215,9 +217,14 @@ def _snap_to_navigable(arena: ArenaLike, x: float, y: float) -> Tuple[float, flo
 
 def _build_arena_landmarks(arena: ArenaLike) -> Dict[str, Dict[str, Tuple[float, float]]]:
     """Build and cache snapped semantic landmarks for both teams."""
-    aid = id(arena)
-    if aid in _LANDMARK_CACHE:
-        return _LANDMARK_CACHE[aid]
+    if hasattr(arena, "__dict__"):
+        cached = arena.__dict__.get("_rmuc_landmarks_cache")
+        if cached is not None:
+            return cached
+    else:
+        cached = _LANDMARK_CACHE.get(id(arena))
+        if cached is not None:
+            return cached
 
     if isinstance(arena, ArenaMap25D):
         # Official RMUC 2027 CAD frame: x in [-14, 14], y in [-5.876, 9.124], center = (0.0, 1.6243)
@@ -225,15 +232,16 @@ def _build_arena_landmarks(arena: ArenaLike) -> Dict[str, Dict[str, Tuple[float,
         # Blue side (x > 0), Red side (x < 0), point-symmetric around (0.0, cy)
         blue_raw: Dict[str, Tuple[float, float]] = {
             "base": (11.2, cy),
-            "fortress": (8.5, cy),
-            "outpost": (5.2, -1.95),
+            "fortress": (7.43, cy),
+            "outpost": (4.00, 5.50),
+            "highground": (12.00, -2.75),
             "central_highland": (0.0, cy),
             "central_buff": (0.0, cy),
             "supply": (11.8, 6.75),
             "mining_zone": (11.8, 6.75),
             "resource_pickup": (5.5, 5.5),
             "workbench": (11.2, 5.20),
-            "dart_launch": (12.5, -3.55),
+            "dart_launch": (13.225, -4.00),
             "tunnel_choke": (4.55, 6.85),
             "tunnel_top_left": (-0.95, 7.60),
             "tunnel_top_mid": (0.0, 8.55),
@@ -242,12 +250,13 @@ def _build_arena_landmarks(arena: ArenaLike) -> Dict[str, Dict[str, Tuple[float,
             "tunnel_upper_right": (4.55, 6.85),
             "tunnel_lower_left": (-4.55, -3.65),
             "enemy_base": (-11.2, cy),
-            "enemy_fortress": (-8.5, cy),
-            "enemy_outpost": (-5.2, 2.0 * cy - (-1.95)),
+            "enemy_fortress": (-7.43, cy),
+            "enemy_outpost": (-4.00, 2.0 * cy - 5.50),
+            "enemy_highground": (-12.00, 2.0 * cy - (-2.75)),
             "enemy_supply": (-11.8, 2.0 * cy - 6.75),
             "enemy_mining_zone": (-11.8, 2.0 * cy - 6.75),
             "enemy_workbench": (-11.2, 2.0 * cy - 5.20),
-            "enemy_dart_launch": (-12.5, 2.0 * cy - (-3.55)),
+            "enemy_dart_launch": (-13.225, 2.0 * cy - (-4.00)),
         }
         red_raw: Dict[str, Tuple[float, float]] = {
             k: (-px, 2.0 * cy - py) for k, (px, py) in blue_raw.items()
@@ -273,6 +282,7 @@ def _build_arena_landmarks(arena: ArenaLike) -> Dict[str, Dict[str, Tuple[float,
             "resource_pickup": (0.38, 0.22),
             "workbench": (0.15, 0.28),
             "outpost": (0.28, 0.72),
+            "highground": (0.08, 0.80),
             "tunnel_choke": (0.42, 0.78),
             "central_highland": (0.50, 0.50),
             "central_buff": (0.50, 0.50),
@@ -289,6 +299,7 @@ def _build_arena_landmarks(arena: ArenaLike) -> Dict[str, Dict[str, Tuple[float,
             "enemy_mining_zone": (0.88, 0.80),
             "enemy_workbench": (0.85, 0.72),
             "enemy_outpost": (0.72, 0.28),
+            "enemy_highground": (0.92, 0.20),
             "enemy_dart_launch": (0.92, 0.15),
         }
         blue_raw = {k: (nx * w, ny * h) for k, (nx, ny) in anchors_norm.items()}
@@ -298,13 +309,39 @@ def _build_arena_landmarks(arena: ArenaLike) -> Dict[str, Dict[str, Tuple[float,
         "blue": {k: _snap_to_navigable(arena, px, py) for k, (px, py) in blue_raw.items()},
         "red": {k: _snap_to_navigable(arena, px, py) for k, (px, py) in red_raw.items()},
     }
-    _LANDMARK_CACHE[aid] = snapped
+    if hasattr(arena, "__dict__"):
+        arena.__dict__["_rmuc_landmarks_cache"] = snapped
+    else:
+        _LANDMARK_CACHE[id(arena)] = snapped
     return snapped
 
 
 def _semantic_anchor(arena: ArenaLike, name: str, team: str) -> Tuple[float, float]:
     """Return snapped team-symmetric semantic landmark coordinate."""
     return _build_arena_landmarks(arena)[team][name]
+
+
+def _objective_physical_center(arena: ArenaLike, kind: str, team: str) -> Tuple[float, float]:
+    """Return exact physical CAD structure center for outpost/base targeting & distance checks."""
+    if isinstance(arena, ArenaMap25D):
+        cy = 0.5 * (arena.y_min + arena.y_max)
+        if kind == "outpost":
+            return (3.09, 5.50) if team == "blue" else (-3.09, -2.25)
+        if kind == "base":
+            return (11.65, cy) if team == "blue" else (-11.65, cy)
+    return _semantic_anchor(arena, kind, team)
+
+
+def _heavy_lob_spots(arena: ArenaLike, team: str) -> Tuple[Tuple[float, float], Tuple[float, float], Tuple[float, float]]:
+    """Return confirmed 3 heavy base-lobbing spots (R1-R3 / B1-B3, center-symmetric)."""
+    if isinstance(arena, ArenaMap25D):
+        if team == "red":
+            return ((-4.20, -1.55), (-3.65, 5.05), (-12.00, 6.00))
+        return ((4.20, 4.80), (3.65, -1.80), (12.00, -2.75))
+    w, h = _arena_dims(arena)
+    if team == "blue":
+        return ((0.35 * w, 0.25 * h), (0.37 * w, 0.75 * h), (0.08 * w, 0.80 * h))
+    return ((0.65 * w, 0.75 * h), (0.63 * w, 0.25 * h), (0.92 * w, 0.20 * h))
 
 
 def _tunnel_guard_target(arena: ArenaLike, team: str) -> Tuple[float, float]:
@@ -445,9 +482,65 @@ class MatchConfig:
     enable_outpost_attack: bool = False
     outpost_max_range_m: float = 5.5
     outpost_armor_height_m: float = 1.62  # RMUC 2027 rotating outpost armor center elevation
-    outpost_max_pitch_deg: float = 36.0
+    outpost_max_pitch_deg: float = 36.0   # Sentry & infantry max elevation pitch
+    heavy_outpost_max_pitch_deg: float = 39.0  # Heavy robot max elevation pitch (39 deg)
     outpost_hit_prob: float = 0.85  # All roles have 85% base hit rate vs rotating outpost
     outpost_fire_rate_mult: float = 0.5  # Half fire rate (2x interval) when timing outpost armor
+
+    # V8 Asymmetric 3D Gun->Armor LOS & Elevation Pitch Limits (CAD fence heights)
+    use_asymmetric_3d_los: bool = False
+    sentry_gun_height_m: float = 0.45
+    sentry_armor_height_m: float = 0.22
+    sentry_pitch_down_deg: float = -20.0
+    infantry_gun_height_m: float = 0.42
+    infantry_armor_height_m: float = 0.20
+    infantry_pitch_down_deg: float = -22.0
+    heavy_gun_height_m: float = 0.55
+    heavy_armor_height_m: float = 0.28
+    heavy_pitch_down_deg: float = -20.0
+
+    # V8 Heavy Robot Base-Lobbing (50% teams, 3 spots R1-R3/B1-B3, +10% upgraded hit curve)
+    enable_heavy_base_lob: bool = False
+    heavy_lob_probability: float = 0.50
+    heavy_lob_hit_bonus: float = 0.10
+    heavy_stairs_speed_mult: float = 0.55
+    base_closed_flat_hit_mult: float = 0.35
+
+    # V8 Bidirectional Fortress Capture & Base Armor Opening (§5.6.4.9)
+    enable_fortress_mechanics: bool = False
+    fortress_attack_unlock_s: float = 180.0
+    fortress_attack_capture_s: float = 10.0
+    fortress_attack_grace_s: float = 3.0
+    fortress_attack_vuln_buff: float = 1.00
+    fortress_defend_defense_buff: float = 0.50
+    fortress_radius_m: float = 1.5
+
+    # V8 Large Power Rune (§5.6.3: 3:00 / 4:15 / 5:30)
+    enable_large_rune: bool = False
+    large_rune_trigger_times_s: Tuple[float, ...] = (180.0, 255.0, 330.0)
+    large_rune_channel_s: float = 6.5
+    large_rune_window_s: float = 20.0
+
+    # V8 Radar Comms Dropout (Option A: 80% full radar comms, 20% local <=6.5m LOS enemy vision)
+    enable_comms_dropout: bool = False
+    radar_comms_probability: float = 0.80
+
+    # V8 Official RMUC 2027 §5.4 Gold Economy & Ammo Purchasing (Tables 5-6, 5-7, 5-12)
+    enable_gold_economy: bool = False
+    initial_team_gold: float = 800.0
+    natural_gold_schedule: Tuple[Tuple[float, float], ...] = (
+        (60.0, 100.0),
+        (120.0, 100.0),
+        (180.0, 100.0),
+        (240.0, 100.0),
+        (300.0, 100.0),
+        (360.0, 300.0),
+    )
+    ammo_17mm_team_buy_cap: int = 1000
+    ammo_42mm_team_buy_cap: int = 100
+    sentry_free_supply_ammo_interval_s: float = 60.0
+    sentry_free_supply_ammo_amount: int = 100
+    remote_ammo_delay_s: float = 6.0
 
     # Domain randomization (sim-to-real robustness)
     domain_randomization: bool = False
@@ -455,7 +548,7 @@ class MatchConfig:
 
     @classmethod
     def v8_realistic(cls, **overrides: Any) -> "MatchConfig":
-        """Factory for full RMUC 2027 V8 realistic rules (all physics & combat fixes enabled)."""
+        """Factory for full RMUC 2027 V8 realistic rules (all physics, economy & combat fixes enabled)."""
         defaults: Dict[str, Any] = dict(
             enable_second_infantry=True,
             opening_rune_probability=0.90,
@@ -469,6 +562,13 @@ class MatchConfig:
             fix_non_sentry_navigation=True,
             use_v8_dynamic_hit_model=True,
             enable_outpost_attack=True,
+            hero_combat_fire_rate_hz=1.0 / 0.7,  # Heavy robot 42mm: 700ms per shot (~1.43 Hz)
+            use_asymmetric_3d_los=True,
+            enable_heavy_base_lob=True,
+            enable_fortress_mechanics=True,
+            enable_large_rune=True,
+            enable_comms_dropout=True,
+            enable_gold_economy=True,
         )
         defaults.update(overrides)
         return cls(**defaults)
@@ -542,6 +642,9 @@ class RobotState:
     supply_heal_remaining: float = 120.0
     supply_cooldown_until_s: float = 0.0
     fire_block_reason: Optional[str] = None
+    # Pending remote ammo delivery (RMUC 2027 §5.4.2: 6s delay)
+    pending_remote_ammo: int = 0
+    pending_remote_ammo_eta_s: float = -1.0
 
 
 class RMUC2027SentryEnv:
@@ -578,6 +681,11 @@ class RMUC2027SentryEnv:
             )
         else:
             self.arena = raw_arena
+        self._heavy_nav_arena: ArenaLike = (
+            self.arena.with_heavy_stairs_nav()
+            if (self.config.enable_heavy_base_lob and isinstance(self.arena, ArenaMap25D))
+            else self.arena
+        )
         self.opponent_policy = opponent_policy
         self._base_seed = int(seed)
 
@@ -600,6 +708,38 @@ class RMUC2027SentryEnv:
         self.rune_channel_progress_s: Dict[str, float] = {"blue": 0.0, "red": 0.0}
         self.rune_activated: Dict[str, bool] = {"blue": False, "red": False}
         self.rune_buff_remaining_s: Dict[str, float] = {"blue": 0.0, "red": 0.0}
+        self.team_heavy_lob_enabled: Dict[str, bool] = {"blue": False, "red": False}
+        self.team_heavy_lob_spot_idx: Dict[str, int] = {"blue": 0, "red": 0}
+        self.team_has_radar_comms: Dict[str, bool] = {"blue": True, "red": True}
+        self.base_armor_open: Dict[str, bool] = {"blue": False, "red": False}
+        self.fortress_attack_progress_s: Dict[str, float] = {"blue": 0.0, "red": 0.0}
+        self.fortress_attack_grace_s: Dict[str, float] = {"blue": 0.0, "red": 0.0}
+        self.fortress_defender_id: Dict[str, Optional[str]] = {"blue": None, "red": None}
+        self.fortress_reserve_ammo: Dict[str, int] = {"blue": 0, "red": 0}
+        self.fortress_reserve_granted: Dict[str, int] = {"blue": 0, "red": 0}
+        self._fortress_attackers: set[str] = set()
+        self.base_min_hp: Dict[str, float] = {
+            "blue": self.config.base_max_hp,
+            "red": self.config.base_max_hp,
+        }
+        self.large_rune_tokens: Dict[str, int] = {"blue": 0, "red": 0}
+        self.large_rune_granted_idx: int = 0
+        self.large_rune_window_remaining_s: Dict[str, float] = {"blue": 0.0, "red": 0.0}
+        self.large_rune_channel_progress_s: Dict[str, float] = {"blue": 0.0, "red": 0.0}
+        self.large_rune_buff_remaining_s: Dict[str, float] = {"blue": 0.0, "red": 0.0}
+        self.large_rune_atk_mult: Dict[str, float] = {"blue": 1.0, "red": 1.0}
+        self.large_rune_def_buff: Dict[str, float] = {"blue": 0.0, "red": 0.0}
+        self.large_rune_cool_mult: Dict[str, float] = {"blue": 1.0, "red": 1.0}
+        self._large_rune_rng: np.random.Generator = np.random.default_rng(self._base_seed)
+        self.team_gold: Dict[str, float] = {"blue": self.config.initial_team_gold, "red": self.config.initial_team_gold}
+        self.team_gold_earned: Dict[str, float] = {"blue": self.config.initial_team_gold, "red": self.config.initial_team_gold}
+        self.team_assembly_gold_per_10s: Dict[str, float] = {"blue": 0.0, "red": 0.0}
+        self.team_assembly_def_buff: Dict[str, float] = {"blue": 0.0, "red": 0.0}
+        self._assembly_gold_timer_s: Dict[str, float] = {"blue": 0.0, "red": 0.0}
+        self._natural_gold_idx: int = 0
+        self.team_17mm_bought: Dict[str, int] = {"blue": 0, "red": 0}
+        self.team_42mm_bought: Dict[str, int] = {"blue": 0, "red": 0}
+        self.sentry_free_ammo_claimed: Dict[str, int] = {"blue": 0, "red": 0}
         self.semantic_directors: Dict[str, RadarQueueDirector] = {}
         self.current_semantic_context: Dict[str, Optional[Dict[str, str]]] = {"blue": None, "red": None}
         self._custom_semantic_queues: Dict[str, Optional[SemanticQueue]] = {"blue": None, "red": None}
@@ -681,6 +821,46 @@ class RMUC2027SentryEnv:
         self.rune_channel_progress_s = {"blue": 0.0, "red": 0.0}
         self.rune_activated = {"blue": False, "red": False}
         self.rune_buff_remaining_s = {"blue": 0.0, "red": 0.0}
+        lob_rng = np.random.default_rng(np.random.SeedSequence([self._base_seed, 9217]))
+        self.team_heavy_lob_enabled = {
+            "blue": bool(self.config.enable_heavy_base_lob and lob_rng.random() < self.config.heavy_lob_probability),
+            "red": bool(self.config.enable_heavy_base_lob and lob_rng.random() < self.config.heavy_lob_probability),
+        }
+        self.team_heavy_lob_spot_idx = {
+            "blue": int(lob_rng.integers(0, 3)),
+            "red": int(lob_rng.integers(0, 3)),
+        }
+        comms_rng = np.random.default_rng(np.random.SeedSequence([self._base_seed, 9227]))
+        self.team_has_radar_comms = {
+            "blue": bool((not self.config.enable_comms_dropout) or (comms_rng.random() < self.config.radar_comms_probability)),
+            "red": bool((not self.config.enable_comms_dropout) or (comms_rng.random() < self.config.radar_comms_probability)),
+        }
+        self.base_armor_open = {"blue": False, "red": False}
+        self.fortress_attack_progress_s = {"blue": 0.0, "red": 0.0}
+        self.fortress_attack_grace_s = {"blue": 0.0, "red": 0.0}
+        self.fortress_defender_id = {"blue": None, "red": None}
+        self.fortress_reserve_ammo = {"blue": 0, "red": 0}
+        self.fortress_reserve_granted = {"blue": 0, "red": 0}
+        self._fortress_attackers = set()
+        self.base_min_hp = {"blue": self.config.base_max_hp, "red": self.config.base_max_hp}
+        self.large_rune_tokens = {"blue": 0, "red": 0}
+        self.large_rune_granted_idx = 0
+        self.large_rune_window_remaining_s = {"blue": 0.0, "red": 0.0}
+        self.large_rune_channel_progress_s = {"blue": 0.0, "red": 0.0}
+        self.large_rune_buff_remaining_s = {"blue": 0.0, "red": 0.0}
+        self.large_rune_atk_mult = {"blue": 1.0, "red": 1.0}
+        self.large_rune_def_buff = {"blue": 0.0, "red": 0.0}
+        self.large_rune_cool_mult = {"blue": 1.0, "red": 1.0}
+        self._large_rune_rng = np.random.default_rng(np.random.SeedSequence([self._base_seed, 9221]))
+        self.team_gold = {"blue": float(self.config.initial_team_gold), "red": float(self.config.initial_team_gold)}
+        self.team_gold_earned = {"blue": float(self.config.initial_team_gold), "red": float(self.config.initial_team_gold)}
+        self.team_assembly_gold_per_10s = {"blue": 0.0, "red": 0.0}
+        self.team_assembly_def_buff = {"blue": 0.0, "red": 0.0}
+        self._assembly_gold_timer_s = {"blue": 0.0, "red": 0.0}
+        self._natural_gold_idx = 0
+        self.team_17mm_bought = {"blue": 0, "red": 0}
+        self.team_42mm_bought = {"blue": 0, "red": 0}
+        self.sentry_free_ammo_claimed = {"blue": 0, "red": 0}
         self.match_time_s = 0.0
         self._substep_residual = 0.0
         self.done = False
@@ -865,6 +1045,23 @@ class RMUC2027SentryEnv:
                     planned_goal_xy=(ox2, oy2),
                 )
 
+            # Under RMUC 2027 §5.4 Gold Economy: sentry starts with 300 17mm (+free 100/min at supply),
+            # infantry start with 0 and buy opening 100 rounds each from initial 800 Gold, heavy starts with 0 42mm.
+            if self.config.enable_gold_economy:
+                self.robots[f"{team}_sentry"].max_ammo = 750
+                self.robots[f"{team}_hero_engineer"].ammo = 0
+                self.robots[f"{team}_hero_engineer"].max_ammo = 100
+                for std_key in (f"{team}_standard", f"{team}_standard_2"):
+                    sr = self.robots.get(std_key)
+                    if sr is not None:
+                        sr.max_ammo = 350
+                        sr.ammo = 0
+                        # Opening buff-zone purchase of 100 x 17mm (100 Gold) per infantry
+                        if self.team_gold[team] >= 100.0 and self.team_17mm_bought[team] + 100 <= self.config.ammo_17mm_team_buy_cap:
+                            self.team_gold[team] -= 100.0
+                            self.team_17mm_bought[team] += 100
+                            sr.ammo = 100
+
         self._last_spotted_enemies = self._currently_spotted_enemies("blue")
         self._prev_ego_offset: Tuple[float, float] = (0.0, 0.0)
         self._prev_blue_completed_count: int = 0
@@ -872,7 +1069,9 @@ class RMUC2027SentryEnv:
         self.current_semantic_context = {"blue": None, "red": None}
         if self.config.enable_semantic_queue:
             for team in ("blue", "red"):
-                director = RadarQueueDirector(team=team, queue=self._custom_semantic_queues.get(team))
+                custom_tpl = self._custom_semantic_queues.get(team)
+                cloned_q = self._clone_semantic_queue(custom_tpl) if custom_tpl is not None else None
+                director = RadarQueueDirector(team=team, queue=cloned_q)
                 self.semantic_directors[team] = director
                 self.current_semantic_context[team] = director.step(self)
             blue_events = self.semantic_directors["blue"].queue.events
@@ -888,6 +1087,13 @@ class RMUC2027SentryEnv:
             "blue_control_score": self.blue_control_score,
             "red_control_score": self.red_control_score,
             "restricted_zone_violations": self.restricted_zone_violations,
+            "blue_has_radar_comms": self.team_has_radar_comms["blue"],
+            "blue_heavy_lob_enabled": self.team_heavy_lob_enabled["blue"],
+            "red_heavy_lob_enabled": self.team_heavy_lob_enabled["red"],
+            "blue_base_armor_open": self.base_armor_open["blue"],
+            "red_base_armor_open": self.base_armor_open["red"],
+            "blue_gold": self.team_gold["blue"],
+            "red_gold": self.team_gold["red"],
         }
         if self.config.enable_semantic_queue:
             blue_q = self.semantic_directors["blue"].queue
@@ -905,14 +1111,32 @@ class RMUC2027SentryEnv:
         """Observation vector dimension: 99 base + 32 semantic queue (current + next) when enabled."""
         return 99 + SEMANTIC_PAIR_OBS_DIM if self.config.enable_semantic_queue else 99
 
+    @staticmethod
+    def _clone_semantic_queue(queue: SemanticQueue) -> SemanticQueue:
+        """Clone a SemanticQueue definition cleanly so repeated env.reset() never leaks state."""
+        cloned = SemanticQueue(
+            context_validator=queue.validate_context,
+            profile=queue.profile,
+            generation_callback=queue.generation_callback,
+        )
+        if queue.items and queue.queue_id is not None and queue.fallback is not None:
+            cloned.replace(
+                queue.queue_id,
+                copy.deepcopy(queue.items),
+                copy.deepcopy(queue.fallback),
+                expected_revision=0,
+            )
+        return cloned
+
     def set_semantic_queue(self, team: str, queue: SemanticQueue) -> None:
         """Inject an external SemanticQueue (e.g., from radar module) for `team`."""
         if team not in ("blue", "red"):
             raise ValueError(f"team must be 'blue' or 'red', got {team!r}")
-        self._custom_semantic_queues[team] = queue
+        self._custom_semantic_queues[team] = self._clone_semantic_queue(queue)
         if team in self.semantic_directors:
-            self.semantic_directors[team].queue = queue
-            self.current_semantic_context[team] = queue.current_context()
+            live_q = self._clone_semantic_queue(queue)
+            self.semantic_directors[team].queue = live_q
+            self.current_semantic_context[team] = live_q.current_context()
 
     def radar_replace_queue(
         self,
@@ -1090,6 +1314,10 @@ class RMUC2027SentryEnv:
         # Reuse routes between nearby positions with clear access to the same grid anchors.
         def anchor(point: Tuple[float, float]) -> Tuple[int, int]:
             row, col = arena.world_to_grid(*point)
+            candidate = (min(row // 20 * 20 + 10, arena.rows - 1),
+                         min(col // 20 * 20 + 10, arena.cols - 1))
+            if arena.can_move(point, arena.grid_to_world(*candidate), max_step_m=limit):
+                return candidate
             candidate = (min(row // 10 * 10 + 5, arena.rows - 1),
                          min(col // 10 * 10 + 5, arena.cols - 1))
             if arena.can_move(point, arena.grid_to_world(*candidate), max_step_m=limit):
@@ -1133,6 +1361,12 @@ class RMUC2027SentryEnv:
             points.append(goal)
         return points
 
+    def _nav_arena_for_robot(self, robot: RobotState) -> ArenaLike:
+        """Return heavy stair-climbing nav arena for Heavy Robot in V8, else standard arena."""
+        if robot.role == "hero_engineer" and self.config.enable_heavy_base_lob:
+            return self._heavy_nav_arena
+        return self.arena
+
     def _recover_stalled_navigation(self, robot: RobotState, dt: float) -> None:
         """Replan a stationary CAD robot from its actual cell after sustained stall."""
         limit = self._step_limit(robot)
@@ -1141,6 +1375,14 @@ class RMUC2027SentryEnv:
         if (
             robot.role == "hero_engineer"
             and robot.phase == HeroEngineerPhase.MOUNTING_BARREL
+            and (
+                self.config.mounting_barrel_end_s is not None
+                or math.hypot(
+                    robot.x - _semantic_anchor(self.arena, "workbench", robot.team)[0],
+                    robot.y - _semantic_anchor(self.arena, "workbench", robot.team)[1],
+                )
+                < 2.0
+            )
         ):
             robot.navigation_stall_s = 0.0
             return
@@ -1156,33 +1398,40 @@ class RMUC2027SentryEnv:
             return
         robot.navigation_stall_s = 0.0
         robot.navigation_replans += 1
-        assert isinstance(self.arena, ArenaMap25D)
+        nav_arena = self._nav_arena_for_robot(robot)
+        assert isinstance(nav_arena, ArenaMap25D)
         goal = robot.target_xy
         if limit is not None:
-            route = self.arena.astar_path(
+            route = nav_arena.astar_path(
                 (robot.x, robot.y), goal, max_step_m=limit, heuristic_weight=1.5
             )
         else:
-            p0 = _snap_to_navigable(self.arena, robot.x, robot.y)
-            p1 = _snap_to_navigable(self.arena, goal[0], goal[1])
-            raw = self.arena.astar_path(p0, p1, heuristic_weight=1.5)
-            route = self._compress_unrestricted_route(raw) if raw else None
+            p0 = _snap_to_navigable(nav_arena, robot.x, robot.y)
+            p1 = _snap_to_navigable(nav_arena, goal[0], goal[1])
+            raw = nav_arena.astar_path(p0, p1, heuristic_weight=1.5)
+            route = self._compress_unrestricted_route(raw, nav_arena=nav_arena) if raw else None
         robot.waypoints = list(route or [])
         if route:
             robot.planned_goal_xy = goal
         if route and route[-1] != goal:
             robot.waypoints.append(goal)
 
-    def _compress_unrestricted_route(self, raw: List[Tuple[float, float]]) -> List[Tuple[float, float]]:
+    def _compress_unrestricted_route(
+        self,
+        raw: List[Tuple[float, float]],
+        *,
+        nav_arena: Optional[ArenaMap25D] = None,
+    ) -> List[Tuple[float, float]]:
         """Line-of-sight compress an A* path so heavy/infantry robots never clip corners."""
-        assert isinstance(self.arena, ArenaMap25D)
+        arena = nav_arena if nav_arena is not None else self.arena
+        assert isinstance(arena, ArenaMap25D)
         if len(raw) <= 1:
             return list(raw)
         points: List[Tuple[float, float]] = []
         idx = 0
         while idx < len(raw) - 1:
             stride = min(48, len(raw) - 1 - idx)
-            while stride > 1 and not self.arena.can_move(raw[idx], raw[idx + stride], step_m=0.15):
+            while stride > 1 and not arena.can_move(raw[idx], raw[idx + stride]):
                 stride //= 2
             idx += stride
             points.append(raw[idx])
@@ -1191,10 +1440,15 @@ class RMUC2027SentryEnv:
     def _movement_clear(
         self, robot: RobotState, x: float, y: float, limit: Optional[float]
     ) -> bool:
+        nav_arena = (
+            self._heavy_nav_arena
+            if (robot.role == "hero_engineer" and self.config.enable_heavy_base_lob)
+            else self.arena
+        )
         if limit is None:
-            return _arena_is_passable(self.arena, x, y)
-        assert isinstance(self.arena, ArenaMap25D)
-        return self.arena.can_move((robot.x, robot.y), (x, y), max_step_m=limit)
+            return _arena_is_passable(nav_arena, x, y)
+        assert isinstance(nav_arena, ArenaMap25D)
+        return nav_arena.can_move((robot.x, robot.y), (x, y), max_step_m=limit)
 
     def _plan_waypoints(
         self,
@@ -1225,16 +1479,21 @@ class RMUC2027SentryEnv:
             r.waypoints = [(gx, gy)]
             return
 
+        nav_arena = self._nav_arena_for_robot(r)
         # Fast path: straight-line collision check
-        if isinstance(self.arena, ArenaMap25D):
-            if self.arena.can_move((r.x, r.y), (gx, gy), step_m=0.25):
+        if isinstance(nav_arena, ArenaMap25D):
+            can_direct = (
+                nav_arena.can_move((r.x, r.y), (gx, gy))
+                if self.config.fix_non_sentry_navigation
+                else nav_arena.can_move((r.x, r.y), (gx, gy), step_m=0.25)
+            )
+            if can_direct:
                 r.waypoints = [(gx, gy)]
                 return
 
             # Bucketed A* cache (1.0 m grid buckets); endpoints derived purely from key
             # so cached routes are deterministic and free of cross-episode order dependence.
-            aid = id(self.arena)
-            cache = _ASTAR_CACHE.setdefault(aid, {})
+            cache = nav_arena.__dict__.setdefault("_rmuc_astar_bucket_cache", {})
             key = (
                 int(round(r.x)),
                 int(round(r.y)),
@@ -1243,12 +1502,12 @@ class RMUC2027SentryEnv:
             )
             cached = cache.get(key)
             if cached is None:
-                p0 = _snap_to_navigable(self.arena, float(key[0]), float(key[1]))
-                p1 = _snap_to_navigable(self.arena, float(key[2]), float(key[3]))
-                raw_path = self.arena.astar_path(p0, p1)
+                p0 = _snap_to_navigable(nav_arena, float(key[0]), float(key[1]))
+                p1 = _snap_to_navigable(nav_arena, float(key[2]), float(key[3]))
+                raw_path = nav_arena.astar_path(p0, p1)
                 if raw_path and len(raw_path) > 1:
                     if self.config.fix_non_sentry_navigation:
-                        cached = self._compress_unrestricted_route(raw_path)
+                        cached = self._compress_unrestricted_route(raw_path, nav_arena=nav_arena)
                     else:
                         # Subsample every ~16 cells (0.8 m) for fast waypoint following
                         sub = raw_path[::16]
@@ -1260,7 +1519,15 @@ class RMUC2027SentryEnv:
                 cache[key] = cached
             waypoints = list(cached)
             if waypoints:
-                waypoints[-1] = (gx, gy)
+                # Ensure first waypoint is actually reachable from the robot's exact cell
+                if self.config.fix_non_sentry_navigation and not nav_arena.can_move((r.x, r.y), waypoints[0]):
+                    p0_exact = _snap_to_navigable(nav_arena, r.x, r.y)
+                    p1_exact = _snap_to_navigable(nav_arena, gx, gy)
+                    raw_exact = nav_arena.astar_path(p0_exact, p1_exact, heuristic_weight=1.5)
+                    if raw_exact and len(raw_exact) > 1:
+                        waypoints = self._compress_unrestricted_route(raw_exact, nav_arena=nav_arena)
+                if waypoints:
+                    waypoints[-1] = (gx, gy)
             r.waypoints = waypoints
         else:
             r.waypoints = [(gx, gy)]
@@ -1285,13 +1552,26 @@ class RMUC2027SentryEnv:
             raw = (ally_he.x, ally_he.y) if ally_he.alive else _semantic_anchor(self.arena, "supply", team)
         elif act == TacticalAction.HARASS_ENEMY_MINER:
             enemy_he = self.robots[f"{other}_hero_engineer"]
-            if enemy_he.alive:
+            own_sentry = self.robots[f"{team}_sentry"]
+            can_locate_enemy_he = (
+                enemy_he.alive
+                and (
+                    (not self.config.enable_comms_dropout)
+                    or self.team_has_radar_comms.get(team, True)
+                    or (
+                        math.hypot(enemy_he.x - own_sentry.x, enemy_he.y - own_sentry.y)
+                        <= self.config.sentry_target_range_m
+                        and self._has_robot_los(own_sentry, enemy_he)
+                    )
+                )
+            )
+            if can_locate_enemy_he:
                 if self.is_in_restricted_zone(team, enemy_he.x, enemy_he.y):
                     raw = _semantic_anchor(self.arena, "resource_pickup", other)
                 else:
                     raw = (enemy_he.x, enemy_he.y)
             else:
-                raw = _semantic_anchor(self.arena, "enemy_outpost", team)
+                raw = _semantic_anchor(self.arena, "resource_pickup", other)
         elif act == TacticalAction.HOLD_TUNNEL_CHOKE:
             raw = _tunnel_guard_target(self.arena, team)
         elif act == TacticalAction.SUPPORT_ALLY:
@@ -1354,21 +1634,38 @@ class RMUC2027SentryEnv:
         self._plan_waypoints(self.robots[f"{team}_sentry"], target)
 
     def _get_opponent_state_view(self) -> Dict[str, Any]:
-        """Structured state dictionary passed to opponent policies."""
-        return {
-            "match_time_s": self.match_time_s,
-            "arena": self.arena,
-            "robots": self.robots,
-            "central_buff_owner": self.central_buff_owner,
-            "red_outpost_hp": self.red_outpost_hp,
-            "blue_outpost_hp": self.blue_outpost_hp,
-            "red_base_hp": self.red_base_hp,
-            "blue_base_hp": self.blue_base_hp,
-            "blue_control_score": self.blue_control_score,
-            "red_control_score": self.red_control_score,
-            "position_owner": self.position_owner,
-            "enemy_obs": self.get_enemy_observation(),
-        }
+        """Structured state dictionary passed to opponent policies (lazy `enemy_obs`)."""
+        env_ref = self
+
+        class _LazyOpponentStateView(dict):
+            def __getitem__(self, key: str) -> Any:
+                if key == "enemy_obs" and super().__getitem__(key) is None:
+                    val = env_ref.get_enemy_observation()
+                    super().__setitem__(key, val)
+                    return val
+                return super().__getitem__(key)
+
+            def get(self, key: str, default: Any = None) -> Any:
+                if key == "enemy_obs":
+                    return self["enemy_obs"]
+                return super().get(key, default)
+
+        return _LazyOpponentStateView(
+            {
+                "match_time_s": self.match_time_s,
+                "arena": self.arena,
+                "robots": self.robots,
+                "central_buff_owner": self.central_buff_owner,
+                "red_outpost_hp": self.red_outpost_hp,
+                "blue_outpost_hp": self.blue_outpost_hp,
+                "red_base_hp": self.red_base_hp,
+                "blue_base_hp": self.blue_base_hp,
+                "blue_control_score": self.blue_control_score,
+                "red_control_score": self.red_control_score,
+                "position_owner": self.position_owner,
+                "enemy_obs": None,
+            }
+        )
 
     def step(self, action: Any) -> Tuple[np.ndarray, float, bool, bool, Dict[str, Any]]:
         """Execute one 2 Hz high-level RL step (up to 12-13 physics substeps at 25 Hz)."""
@@ -1408,7 +1705,7 @@ class RMUC2027SentryEnv:
                 elif he.phase == HeroEngineerPhase.MOUNTING_BARREL:
                     self._plan_waypoints(he, _semantic_anchor(self.arena, "workbench", team))
                 else:
-                    self._plan_waypoints(he, _semantic_anchor(self.arena, "central_highland", team))
+                    self._plan_waypoints(he, self._heavy_combat_target(team))
             std = self.robots[f"{team}_standard"]
             if std.alive:
                 self._plan_waypoints(std, self._infantry_tactical_target(team, slot=1))
@@ -1441,6 +1738,14 @@ class RMUC2027SentryEnv:
         start_red_ctrl = self.red_control_score
         start_blue_mining = self.blue_mining_score
         start_red_mining = self.red_mining_score
+        start_blue_outpost = self.blue_outpost_hp
+        start_red_outpost = self.red_outpost_hp
+        start_blue_base = self.blue_base_hp
+        start_red_base = self.red_base_hp
+        start_blue_open = self.base_armor_open["blue"]
+        start_red_open = self.base_armor_open["red"]
+        start_blue_gold_earned = self.team_gold_earned["blue"]
+        start_red_gold_earned = self.team_gold_earned["red"]
 
         interrupt = EventInterrupt.NONE
         substeps_executed = 0
@@ -1505,13 +1810,33 @@ class RMUC2027SentryEnv:
         elif self.central_buff_owner == -1:
             reward -= 0.02
 
+        # V8 objective dense shaping (outpost damage, base damage, fortress base bloom)
+        if (
+            self.config.enable_outpost_attack
+            or self.config.enable_fortress_mechanics
+            or self.config.enable_heavy_base_lob
+        ):
+            outpost_dmg_diff = (start_red_outpost - self.red_outpost_hp) - (start_blue_outpost - self.blue_outpost_hp)
+            base_dmg_diff = (start_red_base - self.red_base_hp) - (start_blue_base - self.blue_base_hp)
+            reward += 0.002 * outpost_dmg_diff + 0.001 * base_dmg_diff
+            if self.base_armor_open["red"] and not start_red_open:
+                reward += 1.5
+            if self.base_armor_open["blue"] and not start_blue_open:
+                reward -= 1.5
+        if self.config.enable_gold_economy:
+            gold_earned_diff = (self.team_gold_earned["blue"] - start_blue_gold_earned) - (
+                self.team_gold_earned["red"] - start_red_gold_earned
+            )
+            reward += 0.0005 * gold_earned_diff
+
+        base_kill_terminal = (self.red_base_hp <= 0.0) != (self.blue_base_hp <= 0.0)
         if terminated:
             if not self.robots["red_sentry"].alive or self.red_base_hp <= 0.0:
                 reward += 5.0
             elif not ego.alive or self.blue_base_hp <= 0.0:
                 reward -= 5.0
 
-        if terminated or truncated:
+        if (terminated or truncated) and not base_kill_terminal:
             blue_total_score = self.blue_control_score + self.blue_mining_score
             red_total_score = self.red_control_score + self.red_mining_score
             if blue_total_score > red_total_score:
@@ -1575,6 +1900,21 @@ class RMUC2027SentryEnv:
             "restricted_zone_violations": self.restricted_zone_violations,
             "supply_camp_penalty": self._step_supply_camp_penalty,
             "red_sentry_can_cross_steps": self.red_sentry_can_cross_steps,
+            "blue_has_radar_comms": self.team_has_radar_comms["blue"],
+            "blue_base_armor_open": self.base_armor_open["blue"],
+            "red_base_armor_open": self.base_armor_open["red"],
+            "blue_fortress_attack_progress_s": self.fortress_attack_progress_s["blue"],
+            "red_fortress_attack_progress_s": self.fortress_attack_progress_s["red"],
+            "blue_large_rune_remaining_s": self.large_rune_buff_remaining_s["blue"],
+            "red_large_rune_remaining_s": self.large_rune_buff_remaining_s["red"],
+            "blue_heavy_lob_enabled": self.team_heavy_lob_enabled["blue"],
+            "red_heavy_lob_enabled": self.team_heavy_lob_enabled["red"],
+            "blue_heavy_lob_spot": self.team_heavy_lob_spot_idx["blue"],
+            "red_heavy_lob_spot": self.team_heavy_lob_spot_idx["red"],
+            "blue_gold": self.team_gold["blue"],
+            "red_gold": self.team_gold["red"],
+            "blue_assembly_gold_per_10s": self.team_assembly_gold_per_10s["blue"],
+            "red_assembly_gold_per_10s": self.team_assembly_gold_per_10s["red"],
         }
         if self.config.enable_semantic_queue:
             blue_q = self.semantic_directors["blue"].queue
@@ -1688,6 +2028,14 @@ class RMUC2027SentryEnv:
                         if new_max > he.max_hp:
                             he.hp += new_max - he.max_hp
                             he.max_hp = new_max
+                        # RMUC 2027 Table 5-12: Heavy Assembly Gold Income & Team Defense Buffs
+                        if self.config.enable_gold_economy:
+                            gold_inc_table = {1: 40.0, 2: 20.0, 3: 20.0, 4: 40.0}
+                            self.team_assembly_gold_per_10s[team] += gold_inc_table.get(he.assembly_level, 0.0)
+                            if he.assembly_level == 3:
+                                self.team_assembly_def_buff[team] = max(self.team_assembly_def_buff[team], 0.25)
+                            elif he.assembly_level >= 4:
+                                self.team_assembly_def_buff[team] = max(self.team_assembly_def_buff[team], 0.50)
 
                     he.mining_shuttle_timer_s += dt
                     if he.mining_shuttle_timer_s >= 3.5 and he.hp >= 0.80 * he.max_hp:
@@ -1837,20 +2185,511 @@ class RMUC2027SentryEnv:
             self.central_buff_owner = -1
 
     def apply_base_damage(self, target_team: str, raw_damage: float) -> float:
-        """Apply damage to a team's base, respecting Full Outpost Control 100% defense."""
+        """Apply damage to a team's base, respecting Full Outpost Control 100% defense and rune/assembly defense."""
         if self.position_full_control[f"{target_team}_outpost_pos"]:
             return 0.0
         dmg = max(0.0, float(raw_damage))
+        def_buff = 0.0
+        if self.rune_buff_remaining_s.get(target_team, 0.0) > 0.0:
+            def_buff = max(def_buff, float(self.config.small_rune_defense_buff))
+        if self.large_rune_buff_remaining_s.get(target_team, 0.0) > 0.0:
+            def_buff = max(def_buff, float(self.large_rune_def_buff.get(target_team, 0.0)))
+        if self.config.enable_gold_economy:
+            def_buff = max(def_buff, float(self.team_assembly_def_buff.get(target_team, 0.0)))
+        dmg *= max(0.0, 1.0 - def_buff)
         if target_team == "blue":
             self.blue_base_hp = max(0.0, self.blue_base_hp - dmg)
+            self.base_min_hp["blue"] = min(self.base_min_hp["blue"], self.blue_base_hp)
         else:
             self.red_base_hp = max(0.0, self.red_base_hp - dmg)
+            self.base_min_hp["red"] = min(self.base_min_hp["red"], self.red_base_hp)
         return dmg
+
+    def _is_on_own_highground(self, robot: RobotState) -> bool:
+        """Check whether `robot` is standing on its own 制高点 (0.40m elevated platform, §5.6.4.3)."""
+        if not self.config.enable_heavy_base_lob:
+            return False
+        if isinstance(self.arena, ArenaMap25D):
+            if robot.z < 0.34:
+                return False
+            if robot.team == "red":
+                return robot.x <= -11.15 and 4.25 <= robot.y <= 7.80
+            return robot.x >= 11.15 and -4.45 <= robot.y <= -1.00
+        hx, hy = _semantic_anchor(self.arena, "highground", robot.team)
+        return math.hypot(robot.x - hx, robot.y - hy) <= 1.8
+
+    def _robot_combat_modifiers(self, robot: RobotState) -> Tuple[float, float, float]:
+        """Compute (atk_mult, dmg_taken_mult, cooling_rate_per_s) via RMUC 2027 §5.6.4.1 max-buff rule."""
+        team = robot.team
+        atk_mult = 1.0
+        if self.large_rune_buff_remaining_s.get(team, 0.0) > 0.0:
+            atk_mult = max(atk_mult, float(self.large_rune_atk_mult.get(team, 1.0)))
+
+        def_buff = 0.0
+        vuln_buff = 0.0
+        mult_cool = 1.0
+        posture_cool_penalty = 1.0
+
+        if robot.role == "sentry":
+            p = robot.posture
+            reinforced = robot.reinforced_remaining_s[p] > 0.0
+            degraded = robot.posture_time_s[p] > self.config.posture_degrade_threshold_s
+            if p == SentryPosture.ATTACK:
+                vuln_buff = max(vuln_buff, 0.25)
+                mult_cool = max(mult_cool, 3.0 if (reinforced or not degraded) else 2.0)
+            elif p == SentryPosture.DEFENSE:
+                posture_cool_penalty = 1.0 / 3.0
+                if reinforced:
+                    def_buff = max(def_buff, 0.90)
+                else:
+                    def_buff = max(def_buff, 0.25 if degraded else 0.50)
+            else:
+                posture_cool_penalty = 1.0 / 3.0
+                vuln_buff = max(vuln_buff, 0.25)
+        elif (
+            robot.role == "hero_engineer"
+            and robot.phase != HeroEngineerPhase.COMBAT
+            and self.match_time_s < self.config.heavy_early_defense_duration_s
+        ):
+            def_buff = max(def_buff, 0.50)
+
+        if self.rune_buff_remaining_s.get(team, 0.0) > 0.0:
+            def_buff = max(def_buff, float(self.config.small_rune_defense_buff))
+        if self.large_rune_buff_remaining_s.get(team, 0.0) > 0.0:
+            def_buff = max(def_buff, float(self.large_rune_def_buff.get(team, 0.0)))
+            mult_cool = max(mult_cool, float(self.large_rune_cool_mult.get(team, 1.0)))
+        if self.config.enable_gold_economy:
+            def_buff = max(def_buff, float(self.team_assembly_def_buff.get(team, 0.0)))
+
+        add_cool = 0.0
+        if self.config.enable_fortress_mechanics:
+            if self.fortress_defender_id.get(team) == robot.robot_id:
+                def_buff = max(def_buff, float(self.config.fortress_defend_defense_buff))
+                delta_hp = max(0.0, self.config.base_max_hp - self.base_min_hp.get(team, self.config.base_max_hp))
+                add_cool = float(min(75, int(delta_hp // 80.0)))
+            if robot.robot_id in self._fortress_attackers:
+                vuln_buff = max(vuln_buff, float(self.config.fortress_attack_vuln_buff))
+
+        if self._is_on_own_highground(robot):
+            def_buff = max(def_buff, 0.50)
+
+        # Central Highland 25% defense buff (§5.6.4.4)
+        if self.config.enable_fortress_mechanics:
+            owner_sign = 1 if team == "blue" else -1
+            if self.central_buff_owner == owner_sign:
+                chx, chy = _semantic_anchor(self.arena, "central_highland", team)
+                if math.hypot(robot.x - chx, robot.y - chy) < 2.2:
+                    def_buff = max(def_buff, 0.25)
+
+        dmg_taken_mult = max(0.01, 1.0 - def_buff + vuln_buff)
+        cooling_rate = max(robot.cooling_per_s * mult_cool, robot.cooling_per_s + add_cool) * posture_cool_penalty
+        return atk_mult, dmg_taken_mult, cooling_rate
+
+    def _consume_ammo(self, shooter: RobotState) -> bool:
+        """Consume fortress reserve ammo first (17mm=1, 42mm=10) then own ammo. Returns True if fired."""
+        if (
+            self.config.enable_fortress_mechanics
+            and self.fortress_defender_id.get(shooter.team) == shooter.robot_id
+        ):
+            cost = 10 if shooter.role == "hero_engineer" else 1
+            if self.fortress_reserve_ammo.get(shooter.team, 0) >= cost:
+                self.fortress_reserve_ammo[shooter.team] -= cost
+                return True
+        if shooter.ammo <= 0:
+            return False
+        shooter.ammo -= 1
+        return True
+
+    def _can_fire_ammo(self, shooter: RobotState) -> bool:
+        if shooter.ammo > 0:
+            return True
+        if (
+            self.config.enable_fortress_mechanics
+            and self.fortress_defender_id.get(shooter.team) == shooter.robot_id
+        ):
+            cost = 10 if shooter.role == "hero_engineer" else 1
+            return self.fortress_reserve_ammo.get(shooter.team, 0) >= cost
+        return False
+
+    def _update_fortress_mechanics(self, dt: float) -> None:
+        """RMUC 2027 §5.6.4.9 Bidirectional Fortress Capture (Base Bloom) & Defender Buff."""
+        if not self.config.enable_fortress_mechanics:
+            return
+        self._fortress_attackers.clear()
+        rad_sq = self.config.fortress_radius_m ** 2
+
+        for def_team in ("blue", "red"):
+            atk_team = "red" if def_team == "blue" else "blue"
+            fx, fy = _semantic_anchor(self.arena, "fortress", def_team)
+
+            # 1) Own Fortress Defense Buff: active when own outpost position is NOT controlled by own team
+            own_outpost_lost = self.position_owner.get(f"{def_team}_outpost_pos") != def_team
+            if not own_outpost_lost:
+                self.fortress_defender_id[def_team] = None
+                self.fortress_reserve_ammo[def_team] = 0
+                self.fortress_reserve_granted[def_team] = 0
+            else:
+                # Check if current earliest defender is still alive & inside own fortress
+                cur_def = self.fortress_defender_id.get(def_team)
+                valid_cur = False
+                if cur_def is not None:
+                    r = self.robots.get(cur_def)
+                    if r is not None and r.alive and ((r.x - fx) ** 2 + (r.y - fy) ** 2 <= rad_sq):
+                        valid_cur = True
+                if not valid_cur:
+                    new_def = None
+                    for rid in self._robot_order:
+                        r = self.robots[rid]
+                        if r.team == def_team and r.alive and ((r.x - fx) ** 2 + (r.y - fy) ** 2 <= rad_sq):
+                            new_def = rid
+                            break
+                    self.fortress_defender_id[def_team] = new_def
+                # Cumulative reserve-ammo grant: prevents 1-tick re-entry infinite refill AND updates live as Δ grows
+                if self.fortress_defender_id[def_team] is not None:
+                    delta_hp = max(0.0, self.config.base_max_hp - self.base_min_hp.get(def_team, self.config.base_max_hp))
+                    target_grant = min(500, 100 + int(delta_hp // 15.0))
+                    if target_grant > self.fortress_reserve_granted[def_team]:
+                        self.fortress_reserve_ammo[def_team] += target_grant - self.fortress_reserve_granted[def_team]
+                        self.fortress_reserve_granted[def_team] = target_grant
+
+            # 2) Attack Enemy Fortress -> Open Base Armor ("基地开花"):
+            # Requires match_time >= 180s AND defender's outpost position controlled by attacker
+            can_attack_fortress = (
+                self.match_time_s >= self.config.fortress_attack_unlock_s
+                and self.position_owner.get(f"{def_team}_outpost_pos") == atk_team
+            )
+            if not can_attack_fortress:
+                self.fortress_attack_progress_s[def_team] = 0.0
+                self.fortress_attack_grace_s[def_team] = 0.0
+                continue
+
+            attackers_inside = [
+                r
+                for rid in self._robot_order
+                for r in (self.robots[rid],)
+                if r.team == atk_team and r.alive and ((r.x - fx) ** 2 + (r.y - fy) ** 2 <= rad_sq)
+            ]
+            if attackers_inside:
+                if not self.base_armor_open[def_team]:
+                    for ar in attackers_inside:
+                        self._fortress_attackers.add(ar.robot_id)
+                    self.fortress_attack_grace_s[def_team] = self.config.fortress_attack_grace_s
+                    self.fortress_attack_progress_s[def_team] += dt
+                    if self.fortress_attack_progress_s[def_team] >= self.config.fortress_attack_capture_s:
+                        self.base_armor_open[def_team] = True
+                        self.fortress_attack_progress_s[def_team] = self.config.fortress_attack_capture_s
+                        self._fortress_attackers.difference_update(ar.robot_id for ar in attackers_inside)
+            elif not self.base_armor_open[def_team] and self.fortress_attack_progress_s[def_team] > 0.0:
+                # 3s grace retention paused while attacker dead/outside
+                self.fortress_attack_grace_s[def_team] = max(0.0, self.fortress_attack_grace_s[def_team] - dt)
+                if self.fortress_attack_grace_s[def_team] <= 0.0:
+                    self.fortress_attack_progress_s[def_team] = 0.0
+
+    def _update_gold_economy(self, dt: float) -> None:
+        """RMUC 2027 §5.4 Official Gold Economy & Buff-Zone / Remote Ammo Purchasing."""
+        if not self.config.enable_gold_economy:
+            return
+        # 1) Periodic natural Gold grants (Table 5-6)
+        sched = self.config.natural_gold_schedule
+        while self._natural_gold_idx < len(sched) and self.match_time_s >= sched[self._natural_gold_idx][0]:
+            amt = float(sched[self._natural_gold_idx][1])
+            self.team_gold["blue"] += amt
+            self.team_gold["red"] += amt
+            self.team_gold_earned["blue"] += amt
+            self.team_gold_earned["red"] += amt
+            self._natural_gold_idx += 1
+
+        # 2) Passive Gold payouts from Heavy Robot Assembly (Table 5-12, every 10s)
+        for team in ("blue", "red"):
+            rate10 = self.team_assembly_gold_per_10s[team]
+            if rate10 > 0.0:
+                self._assembly_gold_timer_s[team] += dt
+                while self._assembly_gold_timer_s[team] >= 10.0:
+                    self._assembly_gold_timer_s[team] -= 10.0
+                    self.team_gold[team] += rate10
+                    self.team_gold_earned[team] += rate10
+
+        lm = _build_arena_landmarks(self.arena)
+        for rid in self._robot_order:
+            r = self.robots[rid]
+            if not r.alive:
+                # §5.4.2: Dying before remote ammo arrives cancels order without refund
+                r.pending_remote_ammo = 0
+                r.pending_remote_ammo_eta_s = -1.0
+                continue
+
+            # 3) Complete pending remote ammo delivery after 6s delay
+            if r.pending_remote_ammo > 0 and self.match_time_s >= r.pending_remote_ammo_eta_s:
+                r.ammo = min(r.max_ammo, r.ammo + r.pending_remote_ammo)
+                r.pending_remote_ammo = 0
+                r.pending_remote_ammo_eta_s = -1.0
+
+            team = r.team
+            sx, sy = lm[team]["supply"]
+            bx, by = lm[team]["base"]
+            ox, oy = lm[team]["outpost"]
+            wx, wy = lm[team]["workbench"]
+            in_supply = (r.x - sx) ** 2 + (r.y - sy) ** 2 <= 4.84
+            in_base = (r.x - bx) ** 2 + (r.y - by) ** 2 <= 4.84
+            in_own_outpost = (
+                self.position_full_control.get(f"{team}_outpost_pos", False)
+                and (r.x - ox) ** 2 + (r.y - oy) ** 2 <= 4.84
+            )
+            in_highground = self._is_on_own_highground(r)
+            in_workbench = (r.role == "hero_engineer") and ((r.x - wx) ** 2 + (r.y - wy) ** 2 <= 6.25)
+            at_exchange_zone = in_supply or in_base or in_own_outpost or in_highground or in_workbench
+
+            # 4) Sentry free Supply ammo (+100 per elapsed minute, cumulative, §5.4.2)
+            if r.role == "sentry" and in_supply:
+                eligible_grants = int(self.match_time_s // max(1.0, self.config.sentry_free_supply_ammo_interval_s))
+                unclaimed = eligible_grants - self.sentry_free_ammo_claimed[team]
+                if unclaimed > 0:
+                    add_free = unclaimed * self.config.sentry_free_supply_ammo_amount
+                    r.ammo = min(r.max_ammo, r.ammo + add_free)
+                    self.sentry_free_ammo_claimed[team] = eligible_grants
+
+            # 5) Non-remote buff-zone Gold -> Ammo exchange (17mm: 10G/10, 42mm: 10G/1)
+            if at_exchange_zone:
+                if r.role == "hero_engineer":
+                    if (r.launcher_unlocked or r.phase != HeroEngineerPhase.MINING) and r.ammo < 35:
+                        need = min(45 - r.ammo, r.max_ammo - r.ammo, self.config.ammo_42mm_team_buy_cap - self.team_42mm_bought[team])
+                        afford = int(self.team_gold[team] // 10.0)
+                        buy = min(need, afford)
+                        if buy > 0:
+                            self.team_gold[team] -= 10.0 * buy
+                            self.team_42mm_bought[team] += buy
+                            r.ammo += buy
+                else:
+                    target_ammo = 180 if r.role == "standard" else 200
+                    trigger_ammo = 100 if r.role == "standard" else 120
+                    if r.ammo < trigger_ammo:
+                        cap_left = self.config.ammo_17mm_team_buy_cap - self.team_17mm_bought[team]
+                        need_batches = min((target_ammo - r.ammo) // 10, (r.max_ammo - r.ammo) // 10, cap_left // 10)
+                        afford_batches = int(self.team_gold[team] // 10.0)
+                        batches = min(need_batches, afford_batches)
+                        if batches > 0:
+                            rounds = batches * 10
+                            self.team_gold[team] -= 10.0 * batches
+                            self.team_17mm_bought[team] += rounds
+                            r.ammo += rounds
+            # 6) Remote Gold -> Ammo exchange when out of combat >= 6s (17mm: 150G/100, 42mm: 150G/10, 6s delay)
+            elif r.pending_remote_ammo == 0 and (self.match_time_s - r.last_damaged_time_s) >= 6.0:
+                if r.role == "hero_engineer" and r.phase == HeroEngineerPhase.COMBAT and r.ammo <= 5:
+                    if (
+                        self.team_gold[team] >= 150.0
+                        and self.team_42mm_bought[team] + 10 <= self.config.ammo_42mm_team_buy_cap
+                    ):
+                        self.team_gold[team] -= 150.0
+                        self.team_42mm_bought[team] += 10
+                        r.pending_remote_ammo = 10
+                        r.pending_remote_ammo_eta_s = self.match_time_s + self.config.remote_ammo_delay_s
+                elif r.role == "standard" and r.ammo <= 25:
+                    if (
+                        self.team_gold[team] >= 150.0
+                        and self.team_17mm_bought[team] + 100 <= self.config.ammo_17mm_team_buy_cap
+                    ):
+                        self.team_gold[team] -= 150.0
+                        self.team_17mm_bought[team] += 100
+                        r.pending_remote_ammo = 100
+                        r.pending_remote_ammo_eta_s = self.match_time_s + self.config.remote_ammo_delay_s
+                elif r.role == "sentry" and r.ammo <= 40:
+                    if (
+                        self.team_gold[team] >= 150.0
+                        and self.team_17mm_bought[team] + 100 <= self.config.ammo_17mm_team_buy_cap
+                    ):
+                        self.team_gold[team] -= 150.0
+                        self.team_17mm_bought[team] += 100
+                        r.pending_remote_ammo = 100
+                        r.pending_remote_ammo_eta_s = self.match_time_s + self.config.remote_ammo_delay_s
+
+    def _update_large_rune(self, dt: float) -> None:
+        """RMUC 2027 §5.6.3 Large Power Rune (unlocks at 3:00, 4:15, 5:30; Table 5-22/5-23 buffs)."""
+        if not self.config.enable_large_rune:
+            return
+        triggers = self.config.large_rune_trigger_times_s
+        while self.large_rune_granted_idx < len(triggers) and self.match_time_s >= triggers[self.large_rune_granted_idx]:
+            self.large_rune_tokens["blue"] += 1
+            self.large_rune_tokens["red"] += 1
+            self.large_rune_granted_idx += 1
+
+        for team in ("blue", "red"):
+            if self.large_rune_buff_remaining_s[team] > 0.0:
+                self.large_rune_buff_remaining_s[team] = max(0.0, self.large_rune_buff_remaining_s[team] - dt)
+                if self.large_rune_buff_remaining_s[team] <= 0.0:
+                    self.large_rune_atk_mult[team] = 1.0
+                    self.large_rune_def_buff[team] = 0.0
+                    self.large_rune_cool_mult[team] = 1.0
+                continue
+
+            if self.large_rune_tokens[team] <= 0:
+                continue
+
+            # Pick channeling infantry (prefer standard_2, fallback to standard)
+            cand = self.robots.get(f"{team}_standard_2")
+            if cand is None or not cand.alive:
+                cand = self.robots.get(f"{team}_standard")
+            if cand is None or not cand.alive:
+                if self.large_rune_window_remaining_s[team] > 0.0:
+                    self.large_rune_window_remaining_s[team] = max(0.0, self.large_rune_window_remaining_s[team] - dt)
+                    if self.large_rune_window_remaining_s[team] <= 0.0:
+                        self.large_rune_channel_progress_s[team] = 0.0
+                        self.large_rune_tokens[team] = max(0, self.large_rune_tokens[team] - 1)
+                continue
+
+            rx, ry = self._opening_rune_point(team)
+            in_zone = (cand.x - rx) ** 2 + (cand.y - ry) ** 2 <= 2.25
+            if in_zone and self.large_rune_window_remaining_s[team] <= 0.0:
+                self.large_rune_window_remaining_s[team] = self.config.large_rune_window_s
+
+            if self.large_rune_window_remaining_s[team] > 0.0:
+                self.large_rune_window_remaining_s[team] = max(0.0, self.large_rune_window_remaining_s[team] - dt)
+                if in_zone:
+                    self.large_rune_channel_progress_s[team] += dt
+                    if self.large_rune_channel_progress_s[team] >= self.config.large_rune_channel_s:
+                        # Activated! Sample ring score tier per official Table 5-22 & 5-23
+                        u = float(self._large_rune_rng.random())
+                        if u < 0.20:
+                            atk, df, cl, dur = 1.5, 0.25, 2.0, 35.0
+                        elif u < 0.65:
+                            atk, df, cl, dur = 2.0, 0.25, 2.0, 40.0
+                        elif u < 0.90:
+                            atk, df, cl, dur = 2.0, 0.25, 3.0, 45.0
+                        else:
+                            atk, df, cl, dur = 3.0, 0.50, 5.0, 50.0
+                        self.large_rune_atk_mult[team] = atk
+                        self.large_rune_def_buff[team] = df
+                        self.large_rune_cool_mult[team] = cl
+                        self.large_rune_buff_remaining_s[team] = dur
+                        self.large_rune_channel_progress_s[team] = 0.0
+                        self.large_rune_window_remaining_s[team] = 0.0
+                        self.large_rune_tokens[team] = max(0, self.large_rune_tokens[team] - 1)
+                if self.large_rune_window_remaining_s[team] <= 0.0 and self.large_rune_buff_remaining_s[team] <= 0.0:
+                    # Window expired without completing activation -> consume token
+                    self.large_rune_channel_progress_s[team] = 0.0
+                    self.large_rune_tokens[team] = max(0, self.large_rune_tokens[team] - 1)
+
+    def _heavy_combat_target(self, team: str) -> Tuple[float, float]:
+        """Combat-phase destination for Heavy Robot (50% base-lobbing from R1-R3/B1-B3 vs 50% frontline)."""
+        if not self.config.enable_heavy_base_lob:
+            return _semantic_anchor(self.arena, "central_highland", team)
+        he = self.robots[f"{team}_hero_engineer"]
+        enemy_team = "red" if team == "blue" else "blue"
+        enemy_outpost_hp = self.red_outpost_hp if team == "blue" else self.blue_outpost_hp
+
+        if self.team_heavy_lob_enabled.get(team, False):
+            # If enemy base is still 100% protected by Full Outpost Control, first help break enemy outpost
+            if self.position_full_control.get(f"{enemy_team}_outpost_pos", True):
+                if self.config.enable_outpost_attack and enemy_outpost_hp > 0.0:
+                    ox, oy = _objective_physical_center(self.arena, "outpost", enemy_team)
+                    sign = 1.0 if team == "blue" else -1.0
+                    cand = _snap_to_navigable(self.arena, ox + sign * 3.0, oy)
+                    if not self.is_in_restricted_zone(team, *cand):
+                        return cand
+                return _semantic_anchor(self.arena, "central_highland", team)
+            # Enemy base is vulnerable -> relocate to R3/B3 (制高点) if pressured at R1/R2
+            spot_idx = self.team_heavy_lob_spot_idx.get(team, 0)
+            if spot_idx in (0, 1) and he.hp < 0.65 * he.max_hp:
+                spot_idx = 2
+                self.team_heavy_lob_spot_idx[team] = 2
+            spots = _heavy_lob_spots(self.arena, team)
+            return spots[spot_idx % len(spots)]
+
+        # Frontline heavy: break enemy outpost -> capture enemy fortress (bloom base!) -> attack open base -> central
+        if self.config.enable_outpost_attack and enemy_outpost_hp > 0.0:
+            ox, oy = _objective_physical_center(self.arena, "outpost", enemy_team)
+            sign = 1.0 if team == "blue" else -1.0
+            cand = _snap_to_navigable(self.arena, ox + sign * 3.1, oy)
+            if not self.is_in_restricted_zone(team, *cand):
+                return cand
+        if (
+            self.config.enable_fortress_mechanics
+            and self.match_time_s >= self.config.fortress_attack_unlock_s
+            and self.position_owner.get(f"{enemy_team}_outpost_pos") == team
+            and not self.base_armor_open.get(enemy_team, False)
+            and he.hp >= 0.35 * he.max_hp
+        ):
+            return self._apply_safety_shield(team, *_semantic_anchor(self.arena, "enemy_fortress", team))
+        if self.config.enable_fortress_mechanics and self.base_armor_open.get(enemy_team, False):
+            return _semantic_anchor(self.arena, "enemy_fortress", team)
+        return _semantic_anchor(self.arena, "central_highland", team)
+
+    def _heavy_base_lob_hit_probability(self, shooter: RobotState) -> float:
+        """Heavy 42mm base-lobbing accuracy: exp(16m=70%, 21m=20%) * cos(angle)^1.5 + 10% boost."""
+        enemy_team = "red" if shooter.team == "blue" else "blue"
+        bx, by = _objective_physical_center(self.arena, "base", enemy_team)
+        dx = bx - shooter.x
+        dy = by - shooter.y
+        dist = math.hypot(dx, dy)
+        ang = math.atan2(abs(dy), max(1e-6, abs(dx)))
+        k_exp = math.log(0.70 / 0.20) / 5.0
+        if dist >= 16.0:
+            base_p = 0.70 * math.exp(-k_exp * (dist - 16.0))
+        else:
+            base_p = min(0.82, 0.70 + 0.04 * (16.0 - dist))
+        prob = base_p * (math.cos(ang) ** 1.5) + float(self.config.heavy_lob_hit_bonus)
+        prob *= self._episode_hit_prob_mult
+        if math.hypot(shooter.vx, shooter.vy) > 0.25:
+            prob *= 0.50
+        return float(min(0.92, max(0.05, prob)))
+
+    def can_heavy_lob_enemy_base(self, shooter: RobotState) -> bool:
+        """Check if a combat heavy robot in lobbing mode is stationed at its lob spot with vulnerable base."""
+        if (
+            not self.config.enable_heavy_base_lob
+            or shooter.role != "hero_engineer"
+            or shooter.phase != HeroEngineerPhase.COMBAT
+            or not shooter.alive
+            or not self.team_heavy_lob_enabled.get(shooter.team, False)
+        ):
+            return False
+        enemy_team = "red" if shooter.team == "blue" else "blue"
+        enemy_base_hp = self.red_base_hp if shooter.team == "blue" else self.blue_base_hp
+        if enemy_base_hp <= 0.0 or self.position_full_control.get(f"{enemy_team}_outpost_pos", True):
+            return False
+        spots = _heavy_lob_spots(self.arena, shooter.team)
+        sx, sy = spots[self.team_heavy_lob_spot_idx.get(shooter.team, 0) % len(spots)]
+        return math.hypot(shooter.x - sx, shooter.y - sy) <= 1.25
+
+    def can_flat_attack_enemy_base(self, shooter: RobotState) -> bool:
+        """Check if a ground robot can flat-fire at enemy base within combat range & 3D LOS."""
+        if not self.config.enable_fortress_mechanics or not shooter.alive:
+            return False
+        enemy_team = "red" if shooter.team == "blue" else "blue"
+        enemy_base_hp = self.red_base_hp if shooter.team == "blue" else self.blue_base_hp
+        if enemy_base_hp <= 0.0 or self.position_full_control.get(f"{enemy_team}_outpost_pos", True):
+            return False
+        bx, by = _objective_physical_center(self.arena, "base", enemy_team)
+        dist = math.hypot(bx - shooter.x, by - shooter.y)
+        if dist > self._combat_range(shooter):
+            return False
+        # Aim at exterior base armor face (~1.15m from center) so CAD base roof doesn't self-occlude LOS
+        if isinstance(self.arena, ArenaMap25D) and dist > 1.25:
+            ux, uy = (bx - shooter.x) / dist, (by - shooter.y) / dist
+            tx, ty = bx - ux * 1.15, by - uy * 1.15
+        else:
+            tx, ty = bx, by
+        return _arena_has_los(
+            self.arena,
+            shooter.x,
+            shooter.y,
+            shooter.z + self._role_gun_height_m(shooter.role),
+            tx,
+            ty,
+            0.85,
+        )
 
     def _physics_substep(self, dt: float) -> None:
         self.match_time_s += dt
         cad_arena = self.arena if isinstance(self.arena, ArenaMap25D) else None
         ordinary_step_limit = self.config.sentry_step_limit_m
+        enable_lob = self.config.enable_heavy_base_lob
+        enable_fortress = self.config.enable_fortress_mechanics
+        enable_large_rune = self.config.enable_large_rune
+        enable_gold = self.config.enable_gold_economy
+        use_v8_buffs = enable_fortress or enable_large_rune or enable_lob or enable_gold
+        lm = _build_arena_landmarks(self.arena)
+        supply_by_team = {"blue": lm["blue"]["supply"], "red": lm["red"]["supply"]}
+        workbench_by_team = {"blue": lm["blue"]["workbench"], "red": lm["red"]["workbench"]}
 
         # 0) Update Heavy Robot lifecycle for both teams
         self._update_heavy_robot_lifecycle("blue", dt)
@@ -1883,8 +2722,20 @@ class RMUC2027SentryEnv:
                 # Under enemy fire during mining shuttle: suppressed speed
                 speed_mult = 0.70
 
+            if (
+                enable_lob
+                and r.role == "hero_engineer"
+                and cad_arena is not None
+                and cad_arena.is_on_heavy_stairs(r.x, r.y)
+            ):
+                speed_mult *= self.config.heavy_stairs_speed_mult
+
             # Cooling & fire cooldown
-            r.heat = max(0.0, r.heat - r.cooling_per_s * cool_mult * dt)
+            if enable_fortress or enable_large_rune:
+                _, _, eff_cool_rate = self._robot_combat_modifiers(r)
+                r.heat = max(0.0, r.heat - eff_cool_rate * dt)
+            else:
+                r.heat = max(0.0, r.heat - r.cooling_per_s * cool_mult * dt)
             r.fire_cooldown_s = max(0.0, r.fire_cooldown_s - dt)
 
             # Overheat damage
@@ -1903,8 +2754,8 @@ class RMUC2027SentryEnv:
                 and (
                     self.config.mounting_barrel_end_s is not None
                     or math.hypot(
-                        r.x - _semantic_anchor(self.arena, "workbench", r.team)[0],
-                        r.y - _semantic_anchor(self.arena, "workbench", r.team)[1],
+                        r.x - workbench_by_team[r.team][0],
+                        r.y - workbench_by_team[r.team][1],
                     )
                     < 2.0
                 )
@@ -1914,13 +2765,23 @@ class RMUC2027SentryEnv:
             else:
                 if r.waypoints:
                     tx, ty = r.waypoints[0]
-                    close_to_waypoint = math.hypot(tx - r.x, ty - r.y) < 0.45
-                    if close_to_waypoint and len(r.waypoints) > 1 and (
-                        step_limit is None
-                        or self._movement_clear(r, *r.waypoints[1], step_limit)
-                    ):
-                        r.waypoints.pop(0)
-                        tx, ty = r.waypoints[0]
+                    wp_dist = math.hypot(tx - r.x, ty - r.y)
+                    close_to_waypoint = wp_dist < 0.45
+                    if close_to_waypoint and len(r.waypoints) > 1:
+                        if step_limit is not None:
+                            can_shortcut = self._movement_clear(r, *r.waypoints[1], step_limit)
+                        elif self.config.fix_non_sentry_navigation:
+                            nav_a = self._nav_arena_for_robot(r)
+                            can_shortcut = (
+                                wp_dist <= 0.08
+                                or not isinstance(nav_a, ArenaMap25D)
+                                or nav_a.can_move((r.x, r.y), r.waypoints[1])
+                            )
+                        else:
+                            can_shortcut = True
+                        if can_shortcut:
+                            r.waypoints.pop(0)
+                            tx, ty = r.waypoints[0]
                 else:
                     tx, ty = r.target_xy
 
@@ -1978,7 +2839,12 @@ class RMUC2027SentryEnv:
                         r.z = _arena_elevation(self.arena, r.x, r.y)
                     else:
                         r.vx, r.vy = 0.0, 0.0
+                    # Smooth 3-step stair elevation cap (0.20..0.40m) so Heavy doesn't spike onto CAD riser mesh
+                    if enable_lob and r.role == "hero_engineer" and cad_arena is not None and cad_arena.is_on_heavy_stairs(r.x, r.y):
+                        r.z = min(0.40, r.z)
                 else:
+                    if len(r.waypoints) > 1:
+                        r.waypoints.pop(0)
                     r.vx, r.vy = 0.0, 0.0
 
             # Track irregular motion score (abrupt direction flips / acceleration jitter)
@@ -2015,7 +2881,7 @@ class RMUC2027SentryEnv:
                 self.restricted_zone_violations += 1
 
             # Supply zone heal + ammo replenishment (V4: sentry cap + cooldown + anti-camping penalty)
-            sx, sy = _semantic_anchor(self.arena, "supply", r.team)
+            sx, sy = supply_by_team[r.team]
             supply_dist = math.hypot(r.x - sx, r.y - sy)
             if r.role == "sentry":
                 if supply_dist < 2.2:
@@ -2033,7 +2899,7 @@ class RMUC2027SentryEnv:
                                 self.match_time_s + self.config.supply_heal_cooldown_s
                             )
                             r.supply_heal_remaining = self.config.supply_heal_cap_per_visit
-                    if r.ammo < r.max_ammo:
+                    if (not enable_gold) and r.ammo < r.max_ammo:
                         r.ammo = min(r.max_ammo, r.ammo + max(1, int(40 * dt)))
 
                     if rid == "blue_sentry":
@@ -2046,8 +2912,12 @@ class RMUC2027SentryEnv:
             elif supply_dist < 2.0:
                 heal_rate = 0.10 * r.max_hp  # RMUC 2027: 10% Max HP/s
                 r.hp = min(r.max_hp, r.hp + heal_rate * dt)
-                if r.ammo < r.max_ammo:
+                if (not enable_gold) and r.ammo < r.max_ammo:
                     r.ammo = min(r.max_ammo, r.ammo + max(1, int(40 * dt)))
+
+            # RMUC 2027 §5.6.4.3: Non-remote ammo replenishment while on own 制高点 (free only when gold economy off)
+            if (not enable_gold) and enable_lob and r.ammo < r.max_ammo and self._is_on_own_highground(r):
+                r.ammo = min(r.max_ammo, r.ammo + max(1, int(10 * dt)))
 
         # 2) Combat / firing using per-robot independent RNG streams
         for rid in self._robot_order:
@@ -2060,7 +2930,9 @@ class RMUC2027SentryEnv:
                 continue
             if shooter.role == "hero_engineer" and shooter.phase != HeroEngineerPhase.COMBAT:
                 continue
-            if shooter.fire_cooldown_s > 0.0 or shooter.ammo <= 0:
+            if shooter.fire_cooldown_s > 0.0:
+                continue
+            if shooter.ammo <= 0 and not (enable_fortress and self._can_fire_ammo(shooter)):
                 continue
 
             shot_heat_mult = 1.0
@@ -2069,6 +2941,8 @@ class RMUC2027SentryEnv:
             shot_heat = shooter.heat_per_shot * shot_heat_mult
             if shooter.heat + shot_heat > shooter.max_heat * 1.1:
                 continue
+
+            shooter_atk_mult = self._robot_combat_modifiers(shooter)[0] if enable_large_rune else 1.0
 
             target = self._select_combat_target(shooter)
             prefer_outpost = (
@@ -2083,14 +2957,39 @@ class RMUC2027SentryEnv:
                     rng = self._robot_rngs[rid]
                     enemy_team = "red" if shooter.team == "blue" else "blue"
                     hit_prob = self._outpost_hit_probability(shooter)
-                    shooter.ammo -= 1
-                    shooter.heat += shot_heat
-                    shooter.fire_cooldown_s = shooter.fire_interval_s / max(0.1, self.config.outpost_fire_rate_mult)
-                    if rng.random() < hit_prob:
-                        dmg = shooter.damage_per_shot
-                        if self.rune_buff_remaining_s.get(enemy_team, 0.0) > 0.0:
-                            dmg *= max(0.0, 1.0 - self.config.small_rune_defense_buff)
-                        self.apply_outpost_damage(enemy_team, dmg)
+                    if self._consume_ammo(shooter):
+                        shooter.heat += shot_heat
+                        shooter.fire_cooldown_s = shooter.fire_interval_s / max(0.1, self.config.outpost_fire_rate_mult)
+                        if rng.random() < hit_prob:
+                            dmg = shooter.damage_per_shot * shooter_atk_mult
+                            def_b = 0.0
+                            if self.rune_buff_remaining_s.get(enemy_team, 0.0) > 0.0:
+                                def_b = max(def_b, self.config.small_rune_defense_buff)
+                            if self.large_rune_buff_remaining_s.get(enemy_team, 0.0) > 0.0:
+                                def_b = max(def_b, self.large_rune_def_buff.get(enemy_team, 0.0))
+                            if enable_gold:
+                                def_b = max(def_b, self.team_assembly_def_buff.get(enemy_team, 0.0))
+                            dmg *= max(0.0, 1.0 - def_b)
+                            self.apply_outpost_damage(enemy_team, dmg)
+                elif target is None and self.can_heavy_lob_enemy_base(shooter):
+                    rng = self._robot_rngs[rid]
+                    enemy_team = "red" if shooter.team == "blue" else "blue"
+                    hit_prob = self._heavy_base_lob_hit_probability(shooter)
+                    if self._consume_ammo(shooter):
+                        shooter.heat += shot_heat
+                        shooter.fire_cooldown_s = shooter.fire_interval_s
+                        if rng.random() < hit_prob:
+                            self.apply_base_damage(enemy_team, shooter.damage_per_shot * shooter_atk_mult)
+                elif target is None and self.can_flat_attack_enemy_base(shooter):
+                    rng = self._robot_rngs[rid]
+                    enemy_team = "red" if shooter.team == "blue" else "blue"
+                    base_open = self.base_armor_open.get(enemy_team, False)
+                    hit_prob = 0.85 * (1.0 if base_open else self.config.base_closed_flat_hit_mult) * self._episode_hit_prob_mult
+                    if self._consume_ammo(shooter):
+                        shooter.heat += shot_heat
+                        shooter.fire_cooldown_s = shooter.fire_interval_s
+                        if rng.random() < hit_prob:
+                            self.apply_base_damage(enemy_team, shooter.damage_per_shot * shooter_atk_mult)
                 continue
 
             rng = self._robot_rngs[rid]
@@ -2102,25 +3001,30 @@ class RMUC2027SentryEnv:
                 target=target,
             )
 
-            shooter.ammo -= 1
+            if not self._consume_ammo(shooter):
+                continue
             shooter.heat += shot_heat
             shooter.fire_cooldown_s = shooter.fire_interval_s
 
             if rng.random() < hit_prob:
-                dmg = shooter.damage_per_shot
+                dmg = shooter.damage_per_shot * shooter_atk_mult
                 # Target defense / vulnerability modifiers
-                if target.role == "sentry":
-                    _, _, dmg_mult, _ = self._sentry_posture_modifiers(target)
+                if use_v8_buffs:
+                    _, dmg_mult, _ = self._robot_combat_modifiers(target)
                     dmg *= dmg_mult
-                elif (
-                    target.role == "hero_engineer"
-                    and target.phase != HeroEngineerPhase.COMBAT
-                    and self.match_time_s < self.config.heavy_early_defense_duration_s
-                ):
-                    # RMUC 2027 V1.0.0: Heavy Robot 50% defense buff in first 180s before 42mm
-                    dmg *= 0.50
-                if self.rune_buff_remaining_s.get(target.team, 0.0) > 0.0:
-                    dmg *= max(0.0, 1.0 - self.config.small_rune_defense_buff)
+                else:
+                    if target.role == "sentry":
+                        _, _, dmg_mult, _ = self._sentry_posture_modifiers(target)
+                        dmg *= dmg_mult
+                    elif (
+                        target.role == "hero_engineer"
+                        and target.phase != HeroEngineerPhase.COMBAT
+                        and self.match_time_s < self.config.heavy_early_defense_duration_s
+                    ):
+                        # RMUC 2027 V1.0.0: Heavy Robot 50% defense buff in first 180s before 42mm
+                        dmg *= 0.50
+                    if self.rune_buff_remaining_s.get(target.team, 0.0) > 0.0:
+                        dmg *= max(0.0, 1.0 - self.config.small_rune_defense_buff)
 
                 target.hp = max(0.0, target.hp - dmg)
                 target.last_damaged_time_s = self.match_time_s
@@ -2133,9 +3037,16 @@ class RMUC2027SentryEnv:
                         if robot.locked_target_id == target.robot_id:
                             robot.locked_target_id = None
 
-        # 3) Battlefield Control, Central Buff & Opening Small Power Rune
-        self._update_opening_rune(dt)
+        # 3) Battlefield Control, Fortress Capture/Buff, Opening Small Rune, Large Rune & Gold Economy
+        if self.config.enable_second_infantry:
+            self._update_opening_rune(dt)
+        if enable_large_rune:
+            self._update_large_rune(dt)
         self._update_battlefield_control(dt)
+        if enable_fortress:
+            self._update_fortress_mechanics(dt)
+        if enable_gold:
+            self._update_gold_economy(dt)
 
     def _opening_rune_point(self, team: str) -> Tuple[float, float]:
         """Point below central highland where infantry channels the opening small rune."""
@@ -2180,19 +3091,84 @@ class RMUC2027SentryEnv:
                     self.rune_buff_remaining_s[team] = self.config.small_rune_duration_s
 
     def _infantry_tactical_target(self, team: str, *, slot: int) -> Tuple[float, float]:
-        """Deconflicted lane targets for Infantry 1 and 2 (prevents center-pixel pileup)."""
+        """Deconflicted strategic targets for Infantry 1 & 2 (rune, outpost, fortress bloom/defense, control)."""
         if not self.config.fix_non_sentry_navigation:
             return _semantic_anchor(self.arena, "central_highland", team)
         enemy_team = "red" if team == "blue" else "blue"
         enemy_outpost_hp = self.red_outpost_hp if team == "blue" else self.blue_outpost_hp
-        # Slot 1 pushes into legal outpost attack ring (3.4m away, satisfying [d_min, 5.5m]) while enemy outpost stands
-        if slot == 1 and self.config.enable_outpost_attack and enemy_outpost_hp > 0.0:
-            ox, oy = _semantic_anchor(self.arena, "outpost", enemy_team)
+        own_base_hp = self.blue_base_hp if team == "blue" else self.red_base_hp
+        std_r = self.robots.get(f"{team}_standard" if slot == 1 else f"{team}_standard_2")
+        std1_alive = bool(self.robots.get(f"{team}_standard") and self.robots[f"{team}_standard"].alive)
+        std2_alive = bool(self.robots.get(f"{team}_standard_2") and self.robots[f"{team}_standard_2"].alive)
+        is_lead_attacker = (slot == 1) or (slot == 2 and not std1_alive)
+
+        # 1) Large Power Rune window (>= 3:00): Infantry 2 (or Infantry 1 fallback) activates Large Rune
+        if (
+            self.config.enable_large_rune
+            and self.large_rune_tokens.get(team, 0) > 0
+            and self.large_rune_buff_remaining_s.get(team, 0.0) <= 0.0
+            and ((slot == 2) or (slot == 1 and not std2_alive))
+        ):
+            return self._opening_rune_point(team)
+
+        # 2) Bidirectional Fortress Attack ("占敌堡垒让基地开花"): t>=180s & enemy outpost pos controlled by us
+        if (
+            self.config.enable_fortress_mechanics
+            and is_lead_attacker
+            and self.match_time_s >= self.config.fortress_attack_unlock_s
+            and self.position_owner.get(f"{enemy_team}_outpost_pos") == team
+            and not self.base_armor_open.get(enemy_team, False)
+            and (
+                std_r is None
+                or std_r.hp >= 0.20 * std_r.max_hp
+                or self.fortress_attack_progress_s.get(enemy_team, 0.0) >= 3.0
+            )
+        ):
+            return self._apply_safety_shield(team, *_semantic_anchor(self.arena, "enemy_fortress", team))
+
+        # 3) Own Fortress Defense (when enemy is capturing our fortress OR our base under pressure after outpost loss)
+        if (
+            self.config.enable_fortress_mechanics
+            and (slot == 2 or (slot == 1 and not std2_alive))
+            and self.position_owner.get(f"{team}_outpost_pos") != team
+            and (
+                self.fortress_attack_progress_s.get(team, 0.0) > 0.0
+                or own_base_hp < 0.90 * self.config.base_max_hp
+                or self.position_owner.get(f"{team}_base_pos") != team
+            )
+        ):
+            return _semantic_anchor(self.arena, "fortress", team)
+
+        # 4) Attack open enemy Base when enemy base armor has bloomed
+        if (
+            self.config.enable_fortress_mechanics
+            and is_lead_attacker
+            and self.base_armor_open.get(enemy_team, False)
+            and not self.position_full_control.get(f"{enemy_team}_outpost_pos", True)
+        ):
+            bx, by = _objective_physical_center(self.arena, "base", enemy_team)
             sign = 1.0 if team == "blue" else -1.0
-            cand = _snap_to_navigable(self.arena, ox + sign * 3.2, oy + (0.4 if team == "blue" else -0.4))
+            cand = _snap_to_navigable(self.arena, bx + sign * 3.8, by + (0.6 if team == "blue" else -0.6))
+            return self._apply_safety_shield(team, *cand)
+
+        # 5) Lead attacker pushes into legal outpost attack ring (3.2m from physical outpost tower) while enemy outpost stands
+        if is_lead_attacker and self.config.enable_outpost_attack and enemy_outpost_hp > 0.0:
+            ox, oy = _objective_physical_center(self.arena, "outpost", enemy_team)
+            sign = 1.0 if team == "blue" else -1.0
+            cand = _snap_to_navigable(self.arena, ox + sign * 3.1, oy + (0.4 if team == "blue" else -0.4))
             if not self.is_in_restricted_zone(team, *cand):
                 return cand
-        # Distinct safe flanks around central highland (away from central rune obstacle & restricted zones)
+
+        # 6) Actively contest enemy Fortress (+3 Control/s base_pos) once outpost position is won
+        if (
+            self.config.enable_fortress_mechanics
+            and is_lead_attacker
+            and self.position_owner.get(f"{enemy_team}_outpost_pos") == team
+            and self.position_owner.get(f"{enemy_team}_base_pos") != team
+        ):
+            return self._apply_safety_shield(team, *_semantic_anchor(self.arena, "enemy_fortress", team))
+
+        # 7) Distinct safe flanks around central highland (contest outpost_pos +1 Control/s)
         if isinstance(self.arena, ArenaMap25D):
             cy = 0.5 * (self.arena.y_min + self.arena.y_max)
             if team == "blue":
@@ -2204,33 +3180,71 @@ class RMUC2027SentryEnv:
         dy = 2.0 if slot == 1 else -2.0
         return self._apply_safety_shield(team, *_snap_to_navigable(self.arena, ch[0], ch[1] + dy))
 
-    def outpost_min_range_m(self, shooter_z: float) -> float:
-        """Minimum horizontal range to hit enemy outpost armor within max pitch angle (default 36 deg)."""
-        dz = max(0.0, self.config.outpost_armor_height_m - (shooter_z + self.config.sensor_height_m))
-        tan_pitch = math.tan(math.radians(max(1.0, min(85.0, self.config.outpost_max_pitch_deg))))
+    def _role_gun_height_m(self, role: str) -> float:
+        if not self.config.use_asymmetric_3d_los:
+            return float(self.config.sensor_height_m)
+        if role == "hero_engineer":
+            return float(self.config.heavy_gun_height_m)
+        if role == "standard":
+            return float(self.config.infantry_gun_height_m)
+        return float(self.config.sentry_gun_height_m)
+
+    def _role_armor_height_m(self, role: str) -> float:
+        if not self.config.use_asymmetric_3d_los:
+            return float(self.config.sensor_height_m)
+        if role == "hero_engineer":
+            return float(self.config.heavy_armor_height_m)
+        if role == "standard":
+            return float(self.config.infantry_armor_height_m)
+        return float(self.config.sentry_armor_height_m)
+
+    def _role_pitch_limits_deg(self, role: str) -> Tuple[float, float]:
+        if role == "hero_engineer":
+            return (float(self.config.heavy_pitch_down_deg), float(self.config.heavy_outpost_max_pitch_deg))
+        if role == "standard":
+            return (float(self.config.infantry_pitch_down_deg), float(self.config.outpost_max_pitch_deg))
+        return (float(self.config.sentry_pitch_down_deg), float(self.config.outpost_max_pitch_deg))
+
+    def outpost_min_range_m(self, shooter_z: float, role: str = "sentry") -> float:
+        """Minimum horizontal range to hit enemy outpost armor within role max pitch (heavy=39 deg, others=36 deg)."""
+        gun_h = self._role_gun_height_m(role)
+        dz = max(0.0, self.config.outpost_armor_height_m - (shooter_z + gun_h))
+        pitch_deg = (
+            self.config.heavy_outpost_max_pitch_deg
+            if role == "hero_engineer"
+            else self.config.outpost_max_pitch_deg
+        )
+        tan_pitch = math.tan(math.radians(max(1.0, min(85.0, pitch_deg))))
         return dz / tan_pitch
 
     def can_attack_enemy_outpost(self, shooter: RobotState) -> bool:
-        """Check if `shooter` can legally hit enemy outpost (alive, d_min(36 deg) <= dist <= 5.5m, 3D LOS)."""
+        """Check if `shooter` can legally hit enemy outpost (alive, d_min(pitch) <= dist <= 5.5m, 3D LOS)."""
         if not shooter.alive:
             return False
         enemy_team = "red" if shooter.team == "blue" else "blue"
         enemy_hp = self.red_outpost_hp if shooter.team == "blue" else self.blue_outpost_hp
         if enemy_hp <= 0.0:
             return False
-        ox, oy = _semantic_anchor(self.arena, "outpost", enemy_team)
+        ox, oy = _objective_physical_center(self.arena, "outpost", enemy_team)
         dist = math.hypot(ox - shooter.x, oy - shooter.y)
-        d_min = self.outpost_min_range_m(shooter.z)
+        d_min = self.outpost_min_range_m(shooter.z, role=shooter.role)
         if dist < d_min or dist > self.config.outpost_max_range_m:
             return False
-        sh = self.config.sensor_height_m
+        gun_h = self._role_gun_height_m(shooter.role)
+        # Aim at exterior rotating outpost armor surface (~0.55m from pillar center)
+        # so the 1.92m CAD outpost top roof does not self-occlude LOS to 1.62m armor.
+        if isinstance(self.arena, ArenaMap25D) and dist > 0.65:
+            ux, uy = (ox - shooter.x) / dist, (oy - shooter.y) / dist
+            tx, ty = ox - ux * 0.55, oy - uy * 0.55
+        else:
+            tx, ty = ox, oy
         return _arena_has_los(
             self.arena,
             shooter.x,
             shooter.y,
-            shooter.z + sh,
-            ox,
-            oy,
+            shooter.z + gun_h,
+            tx,
+            ty,
             self.config.outpost_armor_height_m,
         )
 
@@ -2310,9 +3324,27 @@ class RMUC2027SentryEnv:
 
         return float(min(0.95, max(0.02, prob)))
 
+    def _has_sensor_vision(self, a: RobotState, b: RobotState) -> bool:
+        """Unobstructed 3D sensor line-of-sight without gun pitch cutoff (used for local camera perception)."""
+        z_src = a.z + self._role_gun_height_m(a.role)
+        z_dst = b.z + self._role_armor_height_m(b.role)
+        return _arena_has_los(self.arena, a.x, a.y, z_src, b.x, b.y, z_dst)
+
     def _has_robot_los(self, a: RobotState, b: RobotState) -> bool:
-        sh = self.config.sensor_height_m
-        return _arena_has_los(self.arena, a.x, a.y, a.z + sh, b.x, b.y, b.z + sh)
+        if not self.config.use_asymmetric_3d_los:
+            sh = self.config.sensor_height_m
+            return _arena_has_los(self.arena, a.x, a.y, a.z + sh, b.x, b.y, b.z + sh)
+        z_src = a.z + self._role_gun_height_m(a.role)
+        z_dst = b.z + self._role_armor_height_m(b.role)
+        horiz = math.hypot(b.x - a.x, b.y - a.y)
+        if horiz > 1e-4:
+            pitch_deg = math.degrees(math.atan2(z_dst - z_src, horiz))
+            p_down, p_up = self._role_pitch_limits_deg(a.role)
+            if pitch_deg < p_down or pitch_deg > p_up:
+                return False
+        elif abs(z_dst - z_src) > 0.10:
+            return False
+        return _arena_has_los(self.arena, a.x, a.y, z_src, b.x, b.y, z_dst)
 
     def _combat_range(self, shooter: RobotState) -> float:
         return (self.config.sentry_target_range_m if shooter.role == "sentry"
@@ -2453,23 +3485,62 @@ class RMUC2027SentryEnv:
                 "blue_standard",
             ]
 
-        for rid in unit_order:
+        has_comms = (not self.config.enable_comms_dropout) or self.team_has_radar_comms.get(team, True)
+        masked_pos_slots: List[int] = []
+        for u_idx, rid in enumerate(unit_order):
             r = self.robots[rid]
-            visible = 1.0 if (r.alive and self._has_robot_los(ego, r)) else 0.0
-            phase_oh = [
-                1.0 if r.phase == HeroEngineerPhase.MINING else 0.0,
-                1.0 if r.phase == HeroEngineerPhase.MOUNTING_BARREL else 0.0,
-                1.0 if r.phase == HeroEngineerPhase.COMBAT else 0.0,
-            ]
+            is_enemy = r.team != team
+            in_local_vision = (
+                ego.alive
+                and r.alive
+                and math.hypot(r.x - ego.x, r.y - ego.y) <= self.config.sentry_target_range_m
+                and self._has_sensor_vision(ego, r)
+            )
+            if is_enemy and not has_comms:
+                if in_local_vision:
+                    dx_f = sign * (r.x - ego.x) / w
+                    dy_f = sign * (r.y - ego.y) / h
+                    dz_f = (r.z - ego.z) / 2.0
+                    heat_f = r.heat / r.max_heat
+                    ammo_f = r.ammo / max(1, r.max_ammo)
+                    phase_oh = [
+                        1.0 if r.phase == HeroEngineerPhase.MINING else 0.0,
+                        1.0 if r.phase == HeroEngineerPhase.MOUNTING_BARREL else 0.0,
+                        1.0 if r.phase == HeroEngineerPhase.COMBAT else 0.0,
+                    ]
+                    visible = 1.0
+                else:
+                    # Option A no-comms: only referee-broadcast alive & hp are known; mask position/heat/ammo/phase
+                    dx_f = 0.0
+                    dy_f = 0.0
+                    dz_f = 0.0
+                    heat_f = 0.0
+                    ammo_f = 0.0
+                    phase_oh = [0.0, 0.0, 0.0]
+                    visible = 0.0
+                    base_idx = 44 + 11 * u_idx
+                    masked_pos_slots.extend((base_idx + 1, base_idx + 2, base_idx + 3))
+            else:
+                dx_f = sign * (r.x - ego.x) / w
+                dy_f = sign * (r.y - ego.y) / h
+                dz_f = (r.z - ego.z) / 2.0
+                heat_f = r.heat / r.max_heat
+                ammo_f = r.ammo / max(1, r.max_ammo)
+                phase_oh = [
+                    1.0 if r.phase == HeroEngineerPhase.MINING else 0.0,
+                    1.0 if r.phase == HeroEngineerPhase.MOUNTING_BARREL else 0.0,
+                    1.0 if r.phase == HeroEngineerPhase.COMBAT else 0.0,
+                ]
+                visible = 1.0 if (r.alive and self._has_robot_los(ego, r)) else 0.0
             feats.extend(
                 [
                     1.0 if r.alive else 0.0,
-                    sign * (r.x - ego.x) / w,
-                    sign * (r.y - ego.y) / h,
-                    (r.z - ego.z) / 2.0,
+                    dx_f,
+                    dy_f,
+                    dz_f,
                     r.hp / r.max_hp,
-                    r.heat / r.max_heat,
-                    r.ammo / max(1, r.max_ammo),
+                    heat_f,
+                    ammo_f,
                     visible,
                     *phase_oh,
                 ]
@@ -2499,6 +3570,8 @@ class RMUC2027SentryEnv:
                 -2.0,
                 2.0,
             )
+            if masked_pos_slots:
+                arr[masked_pos_slots] = 0.0
         if self.config.enable_semantic_queue:
             director = self.semantic_directors.get(team)
             next_ctx = director.queue.next_context() if director is not None else None
