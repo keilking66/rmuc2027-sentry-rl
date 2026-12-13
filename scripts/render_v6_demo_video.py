@@ -15,14 +15,27 @@ import math
 from pathlib import Path
 import shutil
 import subprocess
-from typing import Any, Dict, List, Optional, Tuple
+import sys
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 import torch
 
-from rmuc2027_sim.deploy_adapter import SEMANTIC_POLICY_OBS_DIM, SentryPolicyAdapter
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+if str(ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(ROOT / "src"))
+
+from rmuc2027_sim.deploy_adapter import (
+    NUM_ACTIONS,
+    OBS_DIM as BASE_OBS_DIM,
+    SEMANTIC_POLICY_OBS_DIM,
+    SentryPolicyAdapter,
+)
 from rmuc2027_sim.env import (
+    HeroEngineerPhase,
     MatchConfig,
     RMUC2027SentryEnv,
     TacticalAction,
@@ -31,19 +44,47 @@ from rmuc2027_sim.env import (
     load_default_arena,
 )
 from rmuc2027_sim.map_25d import ArenaMap25D, HEAVY_STAIRS_BOUNDS, TUNNEL_BOUNDS
-from rmuc2027_sim.opponents import make_opponent
+from rmuc2027_sim.opponents import OPPONENT_STYLES, make_opponent
+from rmuc2027_sim.semantic_queue import PRESET_TACTIC_NAMES, build_preset_queue
 from scripts.train_v6_semantic import (
+    DEFAULT_SEED_A_CKPT,
+    DEFAULT_SEED_B_CKPT,
+    DEFAULT_V3_CKPT,
     DEFAULT_V4_CKPT,
     DEFAULT_V5_CKPT,
     make_policy_opponent_99,
+    make_policy_opponent_hybrid,
 )
+from scripts.train_v7_semantic import DEFAULT_V6_CKPT
 
-ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_V7_CKPT = ROOT / "outputs/v7_semantic_main/best_model.pt"
 DEFAULT_FFMPEG = (
     "/home/zwz666/Documents/Codex/2026-12-11/codex-threads-01a25a0a-f3f5-74c3-8040/"
     "work/replay_deps/imageio_ffmpeg/binaries/ffmpeg-linux-x86_64-v9.0.2"
 )
 DEFAULT_FONT = "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"
+
+PRESET_ZH = {
+    "central_control": "稳健控图",
+    "rush_outpost": "强拆前哨",
+    "defend_counter": "防守反击",
+    "anti_heavy": "针对重装",
+}
+PHASE_ZH = {
+    "mining": "采矿",
+    "mounting_barrel": "装管",
+    "combat": "42mm",
+}
+NAMED_OPPONENTS: Dict[str, Tuple[Path, str]] = {
+    "v2_seedA": (DEFAULT_SEED_A_CKPT, "V2 SeedA 冻结冠军"),
+    "v2_seedB": (DEFAULT_SEED_B_CKPT, "V2 SeedB 冻结冠军"),
+    "v3_best": (DEFAULT_V3_CKPT, "V3 冻结冠军"),
+    "v4_best": (DEFAULT_V4_CKPT, "V4 冻结冠军"),
+    "v5_best": (DEFAULT_V5_CKPT, "V5 冻结冠军"),
+    "v6_best": (DEFAULT_V6_CKPT, "V6 冻结冠军"),
+    "v7_best": (DEFAULT_V7_CKPT, "V7 冻结冠军"),
+    "v8_best": (ROOT / "outputs/v8_realistic_main/sentry_policy_2027_v8_semantic.ts.pt", "V8 当前冠军"),
+}
 
 TACTIC_ZH = {
     "push": "推进抢点",
@@ -127,6 +168,132 @@ def build_arena_bg(arena: ArenaMap25D, map_w: int, map_h: int) -> Image.Image:
     return img
 
 
+def _decide_outcome(env: RMUC2027SentryEnv) -> int:
+    """Exact 3-tier RMUC 2027 win rule: +1 Blue win, -1 Red win, 0 exact draw."""
+    b_a = env.robots["blue_sentry"].alive
+    r_a = env.robots["red_sentry"].alive
+    if b_a != r_a:
+        return 1 if b_a else -1
+    if (env.blue_base_hp <= 0.0) != (env.red_base_hp <= 0.0):
+        return 1 if env.red_base_hp <= 0.0 else -1
+    b_tot = float(env.blue_control_score + env.blue_mining_score)
+    r_tot = float(env.red_control_score + env.red_mining_score)
+    if b_tot > r_tot:
+        return 1
+    if r_tot > b_tot:
+        return -1
+    return 0
+
+
+def _match_won_blue(env: RMUC2027SentryEnv) -> bool:
+    return _decide_outcome(env) > 0
+
+
+def _short_robot_zh(rid: Optional[str]) -> str:
+    if not rid:
+        return "无"
+    return (
+        rid.replace("blue_", "蓝")
+        .replace("red_", "红")
+        .replace("sentry", "哨兵")
+        .replace("hero_engineer", "重装")
+        .replace("standard_2", "步2")
+        .replace("standard", "步1")
+    )
+
+
+def _load_policy_opponent(path: Path) -> Tuple[Callable[[Dict[str, Any]], Any], bool]:
+    """Load a .pt or .ts.pt opponent model, auto-detecting 99-dim vs 131-dim hybrid."""
+    if not path.exists():
+        raise FileNotFoundError(f"Opponent checkpoint not found: {path}")
+
+    # Try TorchScript first (.ts.pt or traced .pt)
+    try:
+        ts_mod = torch.jit.load(str(path), map_location="cpu")
+        ts_mod.eval()
+        # Probe 131-dim semantic model first
+        try:
+            with torch.inference_mode():
+                probe131 = ts_mod(torch.zeros((1, SEMANTIC_POLICY_OBS_DIM), dtype=torch.float32))
+            is_hybrid_out = (
+                (isinstance(probe131, torch.Tensor) and probe131.shape[-1] == NUM_ACTIONS + 2)
+                or (isinstance(probe131, tuple) and len(probe131) >= 2)
+            )
+            if is_hybrid_out:
+                @torch.inference_mode()
+                def _ts_hybrid(state: Dict[str, Any]) -> Tuple[int, float, float]:
+                    obs = np.asarray(state["enemy_obs"], dtype=np.float32)
+                    out = ts_mod(torch.from_numpy(obs).unsqueeze(0))
+                    if isinstance(out, tuple):
+                        logits, off = out[0], out[1]
+                        act_id = int(torch.argmax(logits, dim=-1).item())
+                        dx_n = float(torch.clamp(off[0, 0], -1.0, 1.0).item())
+                        dy_n = float(torch.clamp(off[0, 1], -1.0, 1.0).item())
+                        return act_id, dx_n, dy_n
+                    act_id = int(torch.argmax(out[:, :NUM_ACTIONS], dim=-1).item())
+                    dx_n = float(torch.clamp(out[0, NUM_ACTIONS], -1.0, 1.0).item())
+                    dy_n = float(torch.clamp(out[0, NUM_ACTIONS + 1], -1.0, 1.0).item())
+                    return act_id, dx_n, dy_n
+
+                return _ts_hybrid, True
+
+            @torch.inference_mode()
+            def _ts_131_discrete(state: Dict[str, Any]) -> int:
+                obs = np.asarray(state["enemy_obs"], dtype=np.float32)
+                out = ts_mod(torch.from_numpy(obs).unsqueeze(0))
+                logits = out[0] if isinstance(out, tuple) else out
+                return int(torch.argmax(logits, dim=-1).item())
+
+            return _ts_131_discrete, True
+        except Exception:
+            with torch.inference_mode():
+                _ = ts_mod(torch.zeros((1, BASE_OBS_DIM), dtype=torch.float32))
+
+            @torch.inference_mode()
+            def _ts_99(state: Dict[str, Any]) -> int:
+                obs = np.asarray(state["enemy_obs"][:BASE_OBS_DIM], dtype=np.float32)
+                out = ts_mod(torch.from_numpy(obs).unsqueeze(0))
+                logits = out[0] if isinstance(out, tuple) else out
+                return int(torch.argmax(logits, dim=-1).item())
+
+            return _ts_99, False
+    except Exception:
+        pass
+
+    # Standard PyTorch state_dict checkpoint (.pt)
+    ck = torch.load(path, map_location="cpu", weights_only=True)
+    sd = ck["model"] if isinstance(ck, dict) and "model" in ck else ck
+    if not isinstance(sd, dict):
+        raise ValueError(f"Unsupported opponent checkpoint format: {path}")
+    in_dim = int(sd["net.0.weight"].shape[1]) if "net.0.weight" in sd else BASE_OBS_DIM
+    if "offset_head.weight" in sd or in_dim == SEMANTIC_POLICY_OBS_DIM:
+        return make_policy_opponent_hybrid(sd, deterministic=True), True
+    return make_policy_opponent_99(sd, deterministic=True), False
+
+
+def resolve_opponent(
+    opponent_spec: str,
+    opp_label_override: Optional[str] = None,
+) -> Tuple[Callable[[Dict[str, Any]], Any], str, bool]:
+    """Resolve scripted style, frozen champion name, or arbitrary .pt/.ts.pt path."""
+    if opponent_spec in NAMED_OPPONENTS:
+        ckpt_path, default_lbl = NAMED_OPPONENTS[opponent_spec]
+        opp_fn, is_hybrid = _load_policy_opponent(ckpt_path)
+        return opp_fn, (opp_label_override or default_lbl), is_hybrid
+    if opponent_spec in OPPONENT_STYLES:
+        return make_opponent(opponent_spec), (opp_label_override or f"脚本 ({opponent_spec})"), False
+    cand = Path(opponent_spec)
+    if not cand.exists() and (ROOT / opponent_spec).exists():
+        cand = ROOT / opponent_spec
+    if cand.exists() and cand.is_file():
+        opp_fn, is_hybrid = _load_policy_opponent(cand)
+        return opp_fn, (opp_label_override or f"模型 ({cand.stem})"), is_hybrid
+    raise ValueError(
+        f"Unknown opponent {opponent_spec!r}: expected one of {list(OPPONENT_STYLES)}, "
+        f"{list(NAMED_OPPONENTS)}, or an existing .pt / .ts.pt model path."
+    )
+
+
 def render_demo(
     model_path: str,
     opponent_spec: str,
@@ -137,34 +304,51 @@ def render_demo(
     fps: int = 25,
     v8_physics: bool = False,
     speed: int = 1,
+    preset: str = "central_control",
+    comms: str = "auto",
+    title: Optional[str] = None,
+    opp_label: Optional[str] = None,
 ) -> Dict[str, Any]:
+    if preset not in PRESET_TACTIC_NAMES:
+        raise ValueError(f"Unknown preset {preset!r}. Expected one of {PRESET_TACTIC_NAMES}.")
+    if comms not in ("auto", "on", "off"):
+        raise ValueError(f"Unknown comms mode {comms!r}. Expected 'auto', 'on', or 'off'.")
+
     arena = load_default_arena()
     assert isinstance(arena, ArenaMap25D)
     if v8_physics:
-        cfg = MatchConfig.v8_realistic(domain_randomization=False)
+        v8_overrides: Dict[str, Any] = {"domain_randomization": False}
+        if comms == "on":
+            v8_overrides["radar_comms_probability"] = 1.0
+        elif comms == "off":
+            v8_overrides["radar_comms_probability"] = 0.0
+        cfg = MatchConfig.v8_realistic(**v8_overrides)
     else:
-        cfg = MatchConfig(
+        v6_kwargs: Dict[str, Any] = dict(
             domain_randomization=False,
             enable_second_infantry=True,
             opening_rune_probability=0.90,
             enable_semantic_queue=True,
         )
-    if opponent_spec == "v4_best":
-        ck = torch.load(DEFAULT_V4_CKPT, map_location="cpu", weights_only=True)
-        opp_fn = make_policy_opponent_99(ck["model"] if "model" in ck else ck, deterministic=True)
-        opp_label = "V4 冻结冠军"
-    elif opponent_spec == "v5_best":
-        ck = torch.load(DEFAULT_V5_CKPT, map_location="cpu", weights_only=True)
-        opp_fn = make_policy_opponent_99(ck["model"] if "model" in ck else ck, deterministic=True)
-        opp_label = "V5 冻结冠军"
-    else:
-        opp_fn = make_opponent(opponent_spec)
-        opp_label = f"脚本 ({opponent_spec})"
+        if comms == "off":
+            v6_kwargs["enable_comms_dropout"] = True
+            v6_kwargs["radar_comms_probability"] = 0.0
+        elif comms == "on":
+            v6_kwargs["enable_comms_dropout"] = False
+            v6_kwargs["radar_comms_probability"] = 1.0
+        cfg = MatchConfig(**v6_kwargs)
+
+    opp_fn, resolved_opp_label, opp_is_hybrid = resolve_opponent(opponent_spec, opp_label_override=opp_label)
 
     env = RMUC2027SentryEnv(arena=arena, config=cfg, opponent_policy=opp_fn, seed=seed)
     arena = env.arena  # Use env's arena (includes central obstacle LOS height fix when v8_physics=True)
     assert isinstance(arena, ArenaMap25D)
     adapter = SentryPolicyAdapter(model_path, team="blue", arena=arena, config=cfg, obs_dim=SEMANTIC_POLICY_OBS_DIM)
+
+    # Set semantic queues for Blue (and Red when opponent is a 131-dim hybrid/semantic model)
+    env.set_semantic_queue("blue", build_preset_queue(preset, team="blue"))
+    if opp_is_hybrid:
+        env.set_semantic_queue("red", build_preset_queue(preset, team="red"))
 
     # Record every physics substep (25 Hz) by wrapping _physics_substep
     frames: List[Dict[str, Any]] = []
@@ -192,6 +376,9 @@ def render_demo(
                         "z": float(r.z),
                         "hp": float(r.hp),
                         "max_hp": float(r.max_hp),
+                        "ammo": int(r.ammo),
+                        "max_ammo": int(r.max_ammo),
+                        "phase": r.phase.value,
                         "alive": bool(r.alive),
                         "posture": r.posture.name.lower(),
                         "locked": r.locked_target_id,
@@ -214,6 +401,8 @@ def render_demo(
                 "r_base": float(env.red_base_hp),
                 "b_outpost": float(env.blue_outpost_hp),
                 "r_outpost": float(env.red_outpost_hp),
+                "b_outpost_full": bool(env.position_full_control.get("blue_outpost_pos", False)),
+                "r_outpost_full": bool(env.position_full_control.get("red_outpost_pos", False)),
                 "b_rune_prog": float(env.rune_channel_progress_s["blue"]),
                 "r_rune_prog": float(env.rune_channel_progress_s["red"]),
                 "b_rune_rem": float(env.rune_buff_remaining_s["blue"]),
@@ -228,6 +417,10 @@ def render_demo(
                 "r_base_open": bool(env.base_armor_open["red"]),
                 "b_fort_prog": float(env.fortress_attack_progress_s["blue"]),
                 "r_fort_prog": float(env.fortress_attack_progress_s["red"]),
+                "b_fort_def": env.fortress_defender_id["blue"],
+                "r_fort_def": env.fortress_defender_id["red"],
+                "b_fort_ammo": int(env.fortress_reserve_ammo["blue"]),
+                "r_fort_ammo": int(env.fortress_reserve_ammo["red"]),
                 "b_comms": bool(env.team_has_radar_comms["blue"]),
                 "b_lob": bool(env.team_heavy_lob_enabled["blue"]),
                 "r_lob": bool(env.team_heavy_lob_enabled["red"]),
@@ -235,6 +428,12 @@ def render_demo(
                 "r_lob_idx": int(env.team_heavy_lob_spot_idx["red"]),
                 "b_gold": float(env.team_gold["blue"]),
                 "r_gold": float(env.team_gold["red"]),
+                "b_gold_rate": float(env.team_assembly_gold_per_10s["blue"]),
+                "r_gold_rate": float(env.team_assembly_gold_per_10s["red"]),
+                "b_17mm": int(env.team_17mm_bought["blue"]),
+                "r_17mm": int(env.team_17mm_bought["red"]),
+                "b_42mm": int(env.team_42mm_bought["blue"]),
+                "r_42mm": int(env.team_42mm_bought["red"]),
                 "b_asm": int(env.robots["blue_hero_engineer"].assembly_level),
                 "r_asm": int(env.robots["red_hero_engineer"].assembly_level),
                 "viol": int(env.restricted_zone_violations),
@@ -253,6 +452,18 @@ def render_demo(
         pre_lrune_r = env.large_rune_buff_remaining_s["red"] > 0.0
         pre_open_b = env.base_armor_open["blue"]
         pre_open_r = env.base_armor_open["red"]
+        pre_asm_b = int(env.robots["blue_hero_engineer"].assembly_level)
+        pre_asm_r = int(env.robots["red_hero_engineer"].assembly_level)
+        pre_phase_b = env.robots["blue_hero_engineer"].phase
+        pre_phase_r = env.robots["red_hero_engineer"].phase
+        pre_can_lob = {
+            t: env.can_heavy_lob_enemy_base(env.robots[f"{t}_hero_engineer"])
+            for t in ("blue", "red")
+        }
+        pre_he_cd = {
+            t: float(env.robots[f"{t}_hero_engineer"].fire_cooldown_s)
+            for t in ("blue", "red")
+        }
         orig_substep(dt)
         hits = []
         # Track outpost hits (all roles within [d_min, 5.5m])
@@ -286,7 +497,12 @@ def render_demo(
                 bx_t, by_t = _objective_physical_center(env.arena, "base", target_team)
                 atk_team = "red" if target_team == "blue" else "blue"
                 atk_he = env.robots[f"{atk_team}_hero_engineer"]
-                if atk_he.alive and bdmg >= 90.0:
+                did_lob_fire = (
+                    pre_can_lob[atk_team]
+                    and pre_he_cd[atk_team] <= 0.0
+                    and atk_he.fire_cooldown_s >= atk_he.fire_interval_s - 1e-6
+                )
+                if did_lob_fire:
                     hits.append({"from": (atk_he.x, atk_he.y), "to": (bx_t, by_t), "team": "lob", "dmg": round(bdmg, 1)})
                 else:
                     shooter = min(
@@ -296,6 +512,8 @@ def render_demo(
                     )
                     if shooter is not None:
                         hits.append({"from": (shooter.x, shooter.y), "to": (bx_t, by_t), "team": "outpost", "dmg": round(bdmg, 1)})
+            if pre_bhp > 0.0 and cur_bhp <= 0.0:
+                event_log.append((env.match_time_s, f"击毁：{'蓝方' if target_team == 'blue' else '红方'}基地被摧毁！"))
         for rid, r in env.robots.items():
             dmg = pre_hp[rid] - r.hp
             if dmg > 0.5:
@@ -321,6 +539,14 @@ def render_demo(
             if pre_hp[rid] > 0.0 and not r.alive:
                 label = rid.replace("blue_", "蓝").replace("red_", "红").replace("sentry", "哨兵").replace("hero_engineer", "重装").replace("standard_2", "2号步兵").replace("standard", "1号步兵")
                 event_log.append((env.match_time_s, f"击毁：{label} 阵亡"))
+        if env.robots["blue_hero_engineer"].assembly_level > pre_asm_b:
+            event_log.append((env.match_time_s, f"蓝重装升至 L{env.robots['blue_hero_engineer'].assembly_level}"))
+        if env.robots["red_hero_engineer"].assembly_level > pre_asm_r:
+            event_log.append((env.match_time_s, f"红重装升至 L{env.robots['red_hero_engineer'].assembly_level}"))
+        if pre_phase_b != HeroEngineerPhase.COMBAT and env.robots["blue_hero_engineer"].phase == HeroEngineerPhase.COMBAT:
+            event_log.append((env.match_time_s, "蓝重装进入42mm作战阶段"))
+        if pre_phase_r != HeroEngineerPhase.COMBAT and env.robots["red_hero_engineer"].phase == HeroEngineerPhase.COMBAT:
+            event_log.append((env.match_time_s, "红重装进入42mm作战阶段"))
         if not pre_rune_b and env.rune_activated["blue"]:
             event_log.append((env.match_time_s, "蓝方激活小能量机关 (+25%防御/45s)"))
         if not pre_rune_r and env.rune_activated["red"]:
@@ -337,6 +563,13 @@ def render_demo(
 
     env._physics_substep = wrapped_substep  # type: ignore[method-assign]
 
+    # Clear path caches on both nav arenas before reset when v8_physics=True for exact reproducibility
+    if v8_physics:
+        for _nav_a in (env.arena, getattr(env, "_heavy_nav_arena", None)):
+            if _nav_a is not None:
+                _nav_a.__dict__.pop("_sentry_path_cache", None)
+                _nav_a.__dict__.pop("_rmuc_astar_bucket_cache", None)
+
     obs, info = env.reset(seed=seed)
     last_item = info.get("semantic_item_id")
     event_log.append((0.0, f"开局任务：{last_item}"))
@@ -344,6 +577,8 @@ def render_demo(
 
     aligned_cnt = 0
     total_cnt = 0
+    won_blue = False
+    winner = ""
     while True:
         act_id, (dx_n, dy_n) = adapter.predict_action_and_offset(obs)
         cur_decision["action_name"] = TacticalAction(act_id).name
@@ -363,9 +598,14 @@ def render_demo(
             event_log.append((env.match_time_s, f"队列切换 → {zh}"))
             last_item = cur_item
         if term or trunc:
-            b_alive = env.robots["blue_sentry"].alive
-            r_alive = env.robots["red_sentry"].alive
-            winner = "蓝方 V6 获胜" if (b_alive and not r_alive) or (b_alive == r_alive and env.blue_control_score >= env.red_control_score) else "红方获胜"
+            outcome = _decide_outcome(env)
+            won_blue = outcome > 0
+            if outcome > 0:
+                winner = "蓝方 V8 获胜" if v8_physics else "蓝方 V6 获胜"
+            elif outcome < 0:
+                winner = "红方获胜"
+            else:
+                winner = "双方平局"
             event_log.append((env.match_time_s, f"终局：{winner}"))
             # Append 2.0s hold frames at end
             for _ in range(fps * 2):
@@ -466,16 +706,18 @@ def render_demo(
         # Header bar
         draw.rectangle([0, 0, W, 80], fill=(20, 29, 39))
         draw.line([0, 80, W, 80], fill=(44, 60, 76), width=2)
-        title_str = (
-            "RMUC 2027 V8 真实物理校验演示 · 官方前哨/堡垒开花/大符/重装吊射+三级台阶/非对称3D视线"
+        default_title = (
+            "RMUC 2027 V8 冠军策略演示 · 语义队列 → 混合点位控制 → 完整真实物理与经济规则"
             if v8_physics
             else "RMUC 2027 哨兵 V6 分层决策演示 · 雷达语义队列 → RL 模型 → 点位控制"
         )
+        title_str = title if title else default_title
         draw.text((24, 16), title_str, fill=(235, 244, 252), font=f_title)
+        preset_zh = PRESET_ZH.get(preset, preset)
         sub_str = (
-            f"蓝方: {Path(model_path).stem}  vs  红方: {opp_label}  |  通信:{'有雷达' if fr['b_comms'] else '无通信(6.5m本地)'} · 吊射:{'B'+str(fr['b_lob_idx']+1) if fr['b_lob'] else '前线'}/{'R'+str(fr['r_lob_idx']+1) if fr['r_lob'] else '前线'} · 种子 {seed}"
+            f"蓝方: {Path(model_path).stem}  vs  红方: {resolved_opp_label}  |  战术:{preset_zh} · 通信:{'有雷达' if fr['b_comms'] else '无通信(6.5m本地)'} · 吊射:{'B'+str(fr['b_lob_idx']+1) if fr['b_lob'] else '前线'}/{'R'+str(fr['r_lob_idx']+1) if fr['r_lob'] else '前线'} · 种子 {seed}"
             if v8_physics
-            else f"蓝方: V6 语义分层模型 (131维+点位偏移)   vs   红方: {opp_label}   |   规则: 双步兵 · 开局打符 · 6.5m统一射程 · 90%锁定 · 种子 {seed}"
+            else f"蓝方: V6 语义分层模型 (131维+点位偏移)   vs   红方: {resolved_opp_label}   |   战术:{preset_zh} · 双步兵 · 开局打符 · 6.5m统一射程 · 种子 {seed}"
         )
         draw.text((24, 52), sub_str, fill=(148, 174, 198), font=f_small)
         mm = int(fr["t"] // 60)
@@ -557,6 +799,39 @@ def render_demo(
             mdraw.polygon(pts, fill=op_col if op_hp > 0 else (75, 85, 95), outline=(240, 248, 255))
             mdraw.text((ox - 20, oy + 14), f"{op_lbl} {op_hp:.0f}", fill=op_col if op_hp > 0 else (120, 130, 140), font=f_small)
         if v8_physics:
+            for t_b, b_lbl, b_hp, b_open, op_full, b_col in (
+                ("blue", "蓝基地", fr["b_base"], fr["b_base_open"], fr["b_outpost_full"], (78, 168, 255)),
+                ("red", "红基地", fr["r_base"], fr["r_base_open"], fr["r_outpost_full"], (255, 107, 107)),
+            ):
+                bx_m, by_m = to_map_px(*_objective_physical_center(env.arena, "base", t_b))
+                sq = 13
+                if b_open and b_hp > 0:
+                    mdraw.rectangle(
+                        [bx_m - sq - 4, by_m - sq - 4, bx_m + sq + 4, by_m + sq + 4],
+                        outline=(255, 215, 75),
+                        width=3,
+                    )
+                fill_c = ((36, 78, 128) if t_b == "blue" else (112, 38, 44)) if b_hp > 0 else (65, 72, 82)
+                out_c = (255, 215, 75) if (b_open and b_hp > 0) else (b_col if b_hp > 0 else (115, 125, 135))
+                mdraw.rectangle([bx_m - sq, by_m - sq, bx_m + sq, by_m + sq], fill=fill_c, outline=out_c, width=2)
+                mdraw.rectangle([bx_m - 5, by_m - 5, bx_m + 5, by_m + 5], fill=b_col if b_hp > 0 else (90, 98, 108))
+                if op_full and b_hp > 0:
+                    sx_m, sy_m = bx_m + sq + 2, by_m - sq - 2
+                    sh_pts = [
+                        (sx_m, sy_m - 7),
+                        (sx_m + 7, sy_m - 4),
+                        (sx_m + 6, sy_m + 4),
+                        (sx_m, sy_m + 8),
+                        (sx_m - 6, sy_m + 4),
+                        (sx_m - 7, sy_m - 4),
+                    ]
+                    mdraw.polygon(sh_pts, fill=(42, 198, 224), outline=(235, 250, 255))
+                tag_b = "(盾)" if (op_full and b_hp > 0) else ("(开花)" if (b_open and b_hp > 0) else "")
+                txt_b = f"{b_lbl} {b_hp:.0f}{tag_b}"
+                tw_b = int(mdraw.textlength(txt_b, font=f_small))
+                lbl_bx = max(6, min(MAP_W - tw_b - 6, bx_m - tw_b // 2))
+                txt_col = (255, 215, 90) if (b_open and b_hp > 0) else (b_col if b_hp > 0 else (120, 130, 140))
+                mdraw.text((lbl_bx, by_m + sq + 6), txt_b, fill=txt_col, font=f_small)
             for t_f, f_lbl, f_prog, b_open, f_col in (
                 ("blue", "蓝堡垒", fr["b_fort_prog"], fr["b_base_open"], (78, 168, 255)),
                 ("red", "红堡垒", fr["r_fort_prog"], fr["r_base_open"], (255, 107, 107)),
@@ -600,8 +875,12 @@ def render_demo(
             col = ((64, 165, 255) if is_blue else (255, 96, 96)) if r["alive"] else (85, 96, 110)
             outline = (240, 250, 255) if is_sentry and r["alive"] else (20, 28, 36)
             mdraw.ellipse([px - rad, py - rad, px + rad, py + rad], fill=col, outline=outline, width=2)
-            if r["alive"] and ((is_blue and fr["b_rune_rem"] > 0) or ((not is_blue) and fr["r_rune_rem"] > 0)):
-                mdraw.ellipse([px - rad - 4, py - rad - 4, px + rad + 4, py + rad + 4], outline=(255, 214, 102), width=2)
+            if r["alive"] and (
+                (is_blue and (fr["b_rune_rem"] > 0 or fr["b_lrune_rem"] > 0))
+                or ((not is_blue) and (fr["r_rune_rem"] > 0 or fr["r_lrune_rem"] > 0))
+            ):
+                aura_col = (232, 121, 249) if ((is_blue and fr["b_lrune_rem"] > 0) or ((not is_blue) and fr["r_lrune_rem"] > 0)) else (255, 214, 102)
+                mdraw.ellipse([px - rad - 4, py - rad - 4, px + rad + 4, py + rad + 4], outline=aura_col, width=2)
             bw = 38 if is_sentry else 28
             bx0, by0 = px - bw // 2, py - rad - 11
             mdraw.rectangle([bx0, by0, bx0 + bw, by0 + 5], fill=(30, 38, 48))
@@ -617,17 +896,17 @@ def render_demo(
         # Bottom strip under map: Model Decision Card + Live Event Log
         BY = MAP_Y + MAP_H + 16
         BH = H - BY - 20
-        # Left card: Model output
+        # Left card: Model output & V8 economy/fortress HUD
         draw.rounded_rectangle([MAP_X, BY, MAP_X + 620, BY + BH], radius=12, fill=(22, 31, 42), outline=(44, 60, 76), width=2)
-        draw.text((MAP_X + 16, BY + 12), "下层 RL 模型实时输出（131维输入 → 混合点位输出）", fill=(92, 225, 184), font=f_h2)
+        draw.text((MAP_X + 16, BY + 10), "下层 RL 模型实时输出（131维输入 → 混合点位输出）", fill=(92, 225, 184), font=f_h2)
         act_cn = ACTION_ZH.get(fr["action_name"], fr["action_name"])
         dx_n, dy_n = fr["offset"]
-        draw.text((MAP_X + 16, BY + 48), f"大方向动作：{act_cn} ({fr['action_name']})", fill=(235, 244, 252), font=f_body)
-        draw.text((MAP_X + 16, BY + 78), f"连续点位偏移：(dx={dx_n:+.2f}, dy={dy_n:+.2f})  →  输出点位 ({fr['blue_goal'][0]:.2f}, {fr['blue_goal'][1]:.2f}) m", fill=(185, 210, 232), font=f_body)
-        draw.text((MAP_X + 16, BY + 108), f"当前姿态：{bs['posture'].upper()}   |   锁定目标：{bs['locked'] or '无'}", fill=(185, 210, 232), font=f_body)
+        draw.text((MAP_X + 16, BY + 42), f"大方向动作：{act_cn} ({fr['action_name']})", fill=(235, 244, 252), font=f_body)
+        draw.text((MAP_X + 16, BY + 68), f"连续点位偏移：(dx={dx_n:+.2f}, dy={dy_n:+.2f})  →  输出点位 ({fr['blue_goal'][0]:.2f}, {fr['blue_goal'][1]:.2f}) m", fill=(185, 210, 232), font=f_body)
+        draw.text((MAP_X + 16, BY + 94), f"当前姿态：{bs['posture'].upper()}   |   锁定目标：{bs['locked'] or '无'}", fill=(185, 210, 232), font=f_body)
         badge_txt = "✓ 严格符合当前雷达语义任务" if fr["aligned"] else "• 结合局势自主避险/权衡"
         badge_col = (92, 225, 184) if fr["aligned"] else (255, 209, 102)
-        draw.text((MAP_X + 16, BY + 144), badge_txt, fill=badge_col, font=f_h2)
+        draw.text((MAP_X + 16, BY + 124), badge_txt, fill=badge_col, font=f_h2)
         if fr["b_lrune_rem"] > 0:
             rune_txt = f"大符 {fr['b_lrune_rem']:.1f}s ({fr['b_lrune_atk']*100:.0f}%攻)"
         elif fr["b_rune_rem"] > 0:
@@ -636,8 +915,30 @@ def render_demo(
             rune_txt = f"小符读条 {fr['b_rune_prog']:.1f}/5.0s"
         else:
             rune_txt = "未激活"
-        draw.text((MAP_X + 16, BY + 184), f"能量机关：{rune_txt}   |   基地护甲：蓝{'开花' if fr['b_base_open'] else '闭合'}/红{'开花' if fr['r_base_open'] else '闭合'}", fill=(255, 214, 102), font=f_body)
-        draw.text((MAP_X + 16, BY + 214), f"控图：蓝{fr['b_ctrl']:.0f}/红{fr['r_ctrl']:.0f}  |  金币：蓝{fr['b_gold']:.0f}(L{fr['b_asm']})/红{fr['r_gold']:.0f}(L{fr['r_asm']})  |  通信:{'有' if fr['b_comms'] else '断联'}", fill=(185, 210, 232), font=f_body)
+        draw.text((MAP_X + 16, BY + 158), f"能量机关：{rune_txt}   |   基地护甲：蓝{'开花' if fr['b_base_open'] else '闭合'}/红{'开花' if fr['r_base_open'] else '闭合'}", fill=(255, 214, 102), font=f_body)
+        if v8_physics:
+            draw.text(
+                (MAP_X + 16, BY + 186),
+                f"控图 蓝{fr['b_ctrl']:.0f}/红{fr['r_ctrl']:.0f}  |  金币 蓝{fr['b_gold']:.0f}(+{fr['b_gold_rate']:.0f}/10s·L{fr['b_asm']}) / 红{fr['r_gold']:.0f}(+{fr['r_gold_rate']:.0f}/10s·L{fr['r_asm']})",
+                fill=(185, 210, 232),
+                font=f_small,
+            )
+            draw.text(
+                (MAP_X + 16, BY + 209),
+                f"已购弹药 17mm 蓝{fr['b_17mm']}/红{fr['r_17mm']} · 42mm 蓝{fr['b_42mm']}/红{fr['r_42mm']}",
+                fill=(158, 206, 224),
+                font=f_small,
+            )
+            b_def_s = _short_robot_zh(fr["b_fort_def"])
+            r_def_s = _short_robot_zh(fr["r_fort_def"])
+            draw.text(
+                (MAP_X + 16, BY + 232),
+                f"堡垒守军 蓝:{b_def_s}(备{fr['b_fort_ammo']}) / 红:{r_def_s}(备{fr['r_fort_ammo']})  |  通信:{'有雷达' if fr['b_comms'] else '断联'}",
+                fill=(158, 206, 224),
+                font=f_small,
+            )
+        else:
+            draw.text((MAP_X + 16, BY + 194), f"控图：蓝{fr['b_ctrl']:.0f}/红{fr['r_ctrl']:.0f}  |  金币：蓝{fr['b_gold']:.0f}(L{fr['b_asm']})/红{fr['r_gold']:.0f}(L{fr['r_asm']})  |  通信:{'有' if fr['b_comms'] else '断联'}", fill=(185, 210, 232), font=f_body)
 
         # Right card under map: Event timeline
         EX = MAP_X + 638
@@ -683,39 +984,59 @@ def render_demo(
         HH = H - HY - 20
         draw.rounded_rectangle([RX, HY, RX + RW, HY + HH], radius=12, fill=(22, 31, 42), outline=(44, 60, 76), width=2)
         draw.text((RX + 16, HY + 12), "双方核心单位与建筑血量", fill=(200, 220, 238), font=f_h2)
-        bars = [
-            ("蓝方哨兵 (V6)", fr["robots"]["blue_sentry"]["hp"], 400.0, True),
-            ("红方哨兵", fr["robots"]["red_sentry"]["hp"], 400.0, False),
-            ("蓝方重装", fr["robots"]["blue_hero_engineer"]["hp"], 400.0, True),
-            ("红方重装", fr["robots"]["red_hero_engineer"]["hp"], 400.0, False),
-            ("蓝步1 / 蓝步2", fr["robots"]["blue_standard"]["hp"] + fr["robots"]["blue_standard_2"]["hp"], 500.0, True),
-            ("红步1 / 红步2", fr["robots"]["red_standard"]["hp"] + fr["robots"]["red_standard_2"]["hp"], 500.0, False),
-            ("蓝前哨 / 红前哨", fr["b_outpost"], 1000.0, True),
-            ("红前哨站", fr["r_outpost"], 1000.0, False),
-            ("蓝方基地", fr["b_base"], 10000.0, True),
-            ("红方基地", fr["r_base"], 10000.0, False),
-        ]
-        # Clean 2-column HP bar grid
+
+        b_s = fr["robots"]["blue_sentry"]
+        r_s = fr["robots"]["red_sentry"]
+        b_he = fr["robots"]["blue_hero_engineer"]
+        r_he = fr["robots"]["red_hero_engineer"]
+        b_st1 = fr["robots"]["blue_standard"]
+        r_st1 = fr["robots"]["red_standard"]
+        b_st2 = fr["robots"]["blue_standard_2"]
+        r_st2 = fr["robots"]["red_standard_2"]
+
+        def _heavy_tag(hr: Dict[str, Any], asm: int) -> str:
+            ph = PHASE_ZH.get(hr["phase"], hr["phase"])
+            if hr["phase"] == "mining":
+                return f"L{asm}·{ph}"
+            return f"L{asm}·{ph}·弹{hr['ammo']}"
+
+        def _base_tag(hp: float, op_full: bool, b_open: bool) -> Tuple[str, Tuple[int, int, int]]:
+            if hp <= 0:
+                return "已毁", (140, 150, 162)
+            if op_full:
+                return "前哨护盾", (76, 215, 238)
+            if b_open:
+                return "护甲开花!", (255, 215, 75)
+            return "护甲闭合", (148, 174, 198)
+
+        b_base_tag, b_base_tcol = _base_tag(fr["b_base"], fr["b_outpost_full"], fr["b_base_open"])
+        r_base_tag, r_base_tcol = _base_tag(fr["r_base"], fr["r_outpost_full"], fr["r_base_open"])
+        ammo_col = (148, 218, 205)
+
+        # Clean 2-column HP bar grid with compact V8 ammo/phase/status tags
         bars_grid = [
-            ("蓝哨兵 (V8)" if v8_physics else "蓝哨兵 (V6)", fr["robots"]["blue_sentry"]["hp"], fr["robots"]["blue_sentry"]["max_hp"], True),
-            ("红哨兵", fr["robots"]["red_sentry"]["hp"], fr["robots"]["red_sentry"]["max_hp"], False),
-            ("蓝重装", fr["robots"]["blue_hero_engineer"]["hp"], fr["robots"]["blue_hero_engineer"]["max_hp"], True),
-            ("红重装", fr["robots"]["red_hero_engineer"]["hp"], fr["robots"]["red_hero_engineer"]["max_hp"], False),
-            ("蓝1号步兵", fr["robots"]["blue_standard"]["hp"], fr["robots"]["blue_standard"]["max_hp"], True),
-            ("红1号步兵", fr["robots"]["red_standard"]["hp"], fr["robots"]["red_standard"]["max_hp"], False),
-            ("蓝2号步兵(打符)", fr["robots"]["blue_standard_2"]["hp"], fr["robots"]["blue_standard_2"]["max_hp"], True),
-            ("红2号步兵(打符)", fr["robots"]["red_standard_2"]["hp"], fr["robots"]["red_standard_2"]["max_hp"], False),
-            ("蓝前哨站", fr["b_outpost"], 1000.0, True),
-            ("红前哨站", fr["r_outpost"], 1000.0, False),
-            ("蓝方基地", fr["b_base"], 10000.0, True),
-            ("红方基地", fr["r_base"], 10000.0, False),
+            ("蓝哨兵(V8)" if v8_physics else "蓝哨兵(V6)", b_s["hp"], b_s["max_hp"], True, f"弹{b_s['ammo']}" if v8_physics else "", ammo_col),
+            ("红哨兵", r_s["hp"], r_s["max_hp"], False, f"弹{r_s['ammo']}" if v8_physics else "", ammo_col),
+            ("蓝重装", b_he["hp"], b_he["max_hp"], True, _heavy_tag(b_he, fr["b_asm"]) if v8_physics else f"L{fr['b_asm']}", (255, 214, 102)),
+            ("红重装", r_he["hp"], r_he["max_hp"], False, _heavy_tag(r_he, fr["r_asm"]) if v8_physics else f"L{fr['r_asm']}", (255, 214, 102)),
+            ("蓝1号步兵", b_st1["hp"], b_st1["max_hp"], True, f"弹{b_st1['ammo']}" if v8_physics else "", ammo_col),
+            ("红1号步兵", r_st1["hp"], r_st1["max_hp"], False, f"弹{r_st1['ammo']}" if v8_physics else "", ammo_col),
+            ("蓝2号步(符)", b_st2["hp"], b_st2["max_hp"], True, f"弹{b_st2['ammo']}" if v8_physics else "", ammo_col),
+            ("红2号步(符)", r_st2["hp"], r_st2["max_hp"], False, f"弹{r_st2['ammo']}" if v8_physics else "", ammo_col),
+            ("蓝前哨站", fr["b_outpost"], 1000.0, True, "已毁" if fr["b_outpost"] <= 0 else "", (140, 150, 162)),
+            ("红前哨站", fr["r_outpost"], 1000.0, False, "已毁" if fr["r_outpost"] <= 0 else "", (140, 150, 162)),
+            ("蓝方基地", fr["b_base"], 10000.0, True, b_base_tag if v8_physics else "", b_base_tcol),
+            ("红方基地", fr["r_base"], 10000.0, False, r_base_tag if v8_physics else "", r_base_tcol),
         ]
-        for bi, (name, val, vmax, is_b) in enumerate(bars_grid):
+        for bi, (name, val, vmax, is_b, tag, tag_col) in enumerate(bars_grid):
             col_i = bi % 2
             row_i = bi // 2
             bx = RX + 16 + col_i * 276
             by = HY + 50 + row_i * 60
-            draw.text((bx, by), f"{name}: {val:.0f}/{vmax:.0f}", fill=(220, 232, 244), font=f_small)
+            draw.text((bx, by), f"{name} {val:.0f}/{vmax:.0f}", fill=(220, 232, 244), font=f_small)
+            if tag:
+                tw = int(draw.textlength(tag, font=f_small))
+                draw.text((bx + 258 - tw, by), tag, fill=tag_col, font=f_small)
             draw.rounded_rectangle([bx, by + 22, bx + 258, by + 38], radius=4, fill=(32, 42, 54))
             frac = max(0.0, min(1.0, val / max(1.0, vmax)))
             if frac > 0:
@@ -741,6 +1062,11 @@ def render_demo(
         "frames": len(frames),
         "duration_s": round(len(frames) / fps, 2),
         "match_time_s": round(env.match_time_s, 2),
+        "won_blue": bool(won_blue),
+        "winner": winner,
+        "preset": preset,
+        "comms": comms,
+        "opponent": opponent_spec,
         "cmd_acc": round(cur_decision["cmd_acc"], 3),
         "violations": int(env.restricted_zone_violations),
         "preview_frames": sorted(str(preview_dir / fn) for fn in preview_indices.values()),
@@ -748,21 +1074,55 @@ def render_demo(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Render 1080p 25fps V6 Semantic-Queue Demo Video")
+    parser = argparse.ArgumentParser(description="Render 1080p 25fps V6/V8 Semantic-Queue Demo Video")
     parser.add_argument("--model", type=str, default=str(ROOT / "outputs/v6_semantic_main/sentry_policy_2027_v6_semantic.ts.pt"))
-    parser.add_argument("--opponent", type=str, default="v4_best")
+    parser.add_argument(
+        "--opponent",
+        type=str,
+        default="v4_best",
+        help="Opponent spec: scripted style, frozen champion (v2_seedA..v7_best), or arbitrary .pt/.ts.pt path",
+    )
     parser.add_argument("--seed", type=int, default=720007)
     parser.add_argument("--out", type=str, default=str(ROOT / "outputs/v6_semantic_main/replay/RMUC2027_V6_semantic_demo_seed720007.mp4"))
-    parser.add_argument("--desktop-copy", type=str, default="/home/zwz666/桌面/RMUC2027_V6_语义队列演示视频.mp4")
+    parser.add_argument("--desktop-copy", type=str, default="", help="Optional path to copy rendered MP4 (empty = disabled)")
     parser.add_argument("--ffmpeg", type=str, default=None)
     parser.add_argument("--v8-physics", action="store_true", help="Enable full V8 realistic physics rules")
     parser.add_argument("--speed", type=int, default=1, help="Playback speed multiplier (1 or 2)")
+    parser.add_argument(
+        "--preset",
+        type=str,
+        default="central_control",
+        choices=list(PRESET_TACTIC_NAMES),
+        help="Pre-match semantic tactic preset queue",
+    )
+    parser.add_argument(
+        "--comms",
+        type=str,
+        default="auto",
+        choices=("auto", "on", "off"),
+        help="Radar communications mode (auto|on|off)",
+    )
+    parser.add_argument("--title", type=str, default="", help="Optional header title override")
+    parser.add_argument("--opp-label", type=str, default="", help="Optional opponent display label override")
     args = parser.parse_args()
 
     ffmpeg = find_ffmpeg(args.ffmpeg)
     out_mp4 = Path(args.out)
     preview_dir = out_mp4.parent / "preview_frames"
-    meta = render_demo(args.model, args.opponent, args.seed, out_mp4, preview_dir, ffmpeg, v8_physics=args.v8_physics, speed=args.speed)
+    meta = render_demo(
+        args.model,
+        args.opponent,
+        args.seed,
+        out_mp4,
+        preview_dir,
+        ffmpeg,
+        v8_physics=args.v8_physics,
+        speed=args.speed,
+        preset=args.preset,
+        comms=args.comms,
+        title=args.title or None,
+        opp_label=args.opp_label or None,
+    )
     if args.desktop_copy:
         dst = Path(args.desktop_copy)
         shutil.copy2(out_mp4, dst)
