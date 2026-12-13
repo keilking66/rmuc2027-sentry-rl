@@ -940,17 +940,28 @@ def _spawn_track_subprocess(args_list: List[str], log_path: Path) -> subprocess.
         )
 
 
-def run_marathon(out_root: Path, min_hours: float, smoke_test: bool) -> None:
-    """Orchestrate the full >=18-hour multi-stage marathon safely."""
+def run_marathon(
+    out_root: Path,
+    min_hours: float,
+    smoke_test: bool,
+    resume: bool = False,
+    prior_hours: float = 0.0,
+) -> None:
+    """Orchestrate the full >=18-hour multi-stage marathon safely (with lossless --resume)."""
     out_root.mkdir(parents=True, exist_ok=True)
     t_marathon_start = time.perf_counter()
+    prior_seconds = max(0.0, float(prior_hours) * 3600.0)
     min_seconds = 0.0 if smoke_test else min_hours * 3600.0
     status_path = out_root / "marathon_status.json"
+
+    def total_elapsed_s() -> float:
+        return prior_seconds + (time.perf_counter() - t_marathon_start)
 
     def write_status(stage: str, extra: Optional[Dict[str, Any]] = None) -> None:
         payload = {
             "stage": stage,
-            "elapsed_hours": round((time.perf_counter() - t_marathon_start) / 3600.0, 3),
+            "elapsed_hours": round(total_elapsed_s() / 3600.0, 3),
+            "prior_hours": round(prior_seconds / 3600.0, 3),
             "target_min_hours": min_hours,
             "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
             "resources": read_system_resources(),
@@ -971,59 +982,66 @@ def run_marathon(out_root: Path, min_hours: float, smoke_test: bool) -> None:
             )
             time.sleep(60.0)
 
-    # Stage 1: Parallel Dual-Track (Warm-Start from V7 + Fresh-From-Scratch)
-    # Calibrated to Intel i7-14650HX (24 threads, ~6-8 GiB free RAM): adaptive 6+6 or 5+5 envs (>=2.5 GiB free)
-    r0 = wait_for_guardrails("stage1")
-    s1_steps = 16_384 if smoke_test else 10_000_000
-    s1_eval = 16_384 if smoke_test else 500_000
-    s1_envs = 4 if smoke_test else (6 if r0["mem_avail_gib"] >= 5.2 else 5)
-    s1_T = 128 if smoke_test else 512
-
-    write_status("stage1_dual_track_running", {"s1_steps_each": s1_steps, "envs_each": s1_envs})
-    print(f"=== MARATHON STAGE 1: Dual-Track Parallel ({s1_envs}+{s1_envs} envs, {s1_steps:,} steps each) ===", flush=True)
-
-    p1a = _spawn_track_subprocess(
-        [
-            "--track-name", "stage1_warm",
-            "--out-dir", str(out_root / "stage1_warm"),
-            "--global-best-dir", str(out_root),
-            "--total-steps", str(s1_steps),
-            "--num-envs", str(s1_envs),
-            "--rollout-steps", str(s1_T),
-            "--eval-every", str(s1_eval),
-            "--lr-start", "1.0e-4", "--lr-end", "2.0e-5",
-            "--ent-start", "0.018", "--ent-end", "0.007",
-            "--league-prob", "0.55", "--comms-prob", "0.80",
-            "--seed", "202701",
-            "--warm-start", str(DEFAULT_V7_CKPT),
-        ],
-        out_root / "stage1_warm" / "train.log",
-    )
-    p1b = _spawn_track_subprocess(
-        [
-            "--track-name", "stage1_scratch",
-            "--out-dir", str(out_root / "stage1_scratch"),
-            "--global-best-dir", str(out_root),
-            "--total-steps", str(s1_steps),
-            "--num-envs", str(s1_envs),
-            "--rollout-steps", str(s1_T),
-            "--eval-every", str(s1_eval),
-            "--lr-start", "2.5e-4", "--lr-end", "3.0e-5",
-            "--ent-start", "0.024", "--ent-end", "0.008",
-            "--league-prob", "0.50", "--comms-prob", "0.80",
-            "--seed", "202702",
-        ],
-        out_root / "stage1_scratch" / "train.log",
-    )
-    rc1a, rc1b = p1a.wait(), p1b.wait()
-    if rc1a != 0 and rc1b != 0:
-        raise RuntimeError(f"Stage 1 failed on both tracks: stage1_warm rc={rc1a}, stage1_scratch rc={rc1b}")
-    if rc1a != 0 or rc1b != 0:
-        print(f"[WARNING] Stage 1 partial exit: warm={rc1a}, scratch={rc1b}; continuing with surviving track", flush=True)
-
     s1_warm_ckpt = out_root / "stage1_warm" / "best_model.pt"
     s1_scratch_ckpt = out_root / "stage1_scratch" / "best_model.pt"
     s1_champ = out_root / "best_model.pt"
+
+    if resume and s1_warm_ckpt.exists() and s1_scratch_ckpt.exists():
+        print(
+            f"=== RESUME: Stage 1 checkpoints verified ({s1_warm_ckpt.name}, {s1_scratch_ckpt.name}); skipping Stage 1 ===",
+            flush=True,
+        )
+    else:
+        # Stage 1: Parallel Dual-Track (Warm-Start from V7 + Fresh-From-Scratch)
+        # Calibrated to Intel i7-14650HX (24 threads, ~6-8 GiB free RAM): adaptive 6+6 or 5+5 envs (>=2.5 GiB free)
+        r0 = wait_for_guardrails("stage1")
+        s1_steps = 16_384 if smoke_test else 10_000_000
+        s1_eval = 16_384 if smoke_test else 500_000
+        s1_envs = 4 if smoke_test else (6 if r0["mem_avail_gib"] >= 5.2 else 5)
+        s1_T = 128 if smoke_test else 512
+
+        write_status("stage1_dual_track_running", {"s1_steps_each": s1_steps, "envs_each": s1_envs})
+        print(f"=== MARATHON STAGE 1: Dual-Track Parallel ({s1_envs}+{s1_envs} envs, {s1_steps:,} steps each) ===", flush=True)
+
+        p1a = _spawn_track_subprocess(
+            [
+                "--track-name", "stage1_warm",
+                "--out-dir", str(out_root / "stage1_warm"),
+                "--global-best-dir", str(out_root),
+                "--total-steps", str(s1_steps),
+                "--num-envs", str(s1_envs),
+                "--rollout-steps", str(s1_T),
+                "--eval-every", str(s1_eval),
+                "--lr-start", "1.0e-4", "--lr-end", "2.0e-5",
+                "--ent-start", "0.018", "--ent-end", "0.007",
+                "--league-prob", "0.55", "--comms-prob", "0.80",
+                "--seed", "202701",
+                "--warm-start", str(DEFAULT_V7_CKPT),
+            ],
+            out_root / "stage1_warm" / "train.log",
+        )
+        p1b = _spawn_track_subprocess(
+            [
+                "--track-name", "stage1_scratch",
+                "--out-dir", str(out_root / "stage1_scratch"),
+                "--global-best-dir", str(out_root),
+                "--total-steps", str(s1_steps),
+                "--num-envs", str(s1_envs),
+                "--rollout-steps", str(s1_T),
+                "--eval-every", str(s1_eval),
+                "--lr-start", "2.5e-4", "--lr-end", "3.0e-5",
+                "--ent-start", "0.024", "--ent-end", "0.008",
+                "--league-prob", "0.50", "--comms-prob", "0.80",
+                "--seed", "202702",
+            ],
+            out_root / "stage1_scratch" / "train.log",
+        )
+        rc1a, rc1b = p1a.wait(), p1b.wait()
+        if rc1a != 0 and rc1b != 0:
+            raise RuntimeError(f"Stage 1 failed on both tracks: stage1_warm rc={rc1a}, stage1_scratch rc={rc1b}")
+        if rc1a != 0 or rc1b != 0:
+            print(f"[WARNING] Stage 1 partial exit: warm={rc1a}, scratch={rc1b}; continuing with surviving track", flush=True)
+
     if not s1_champ.exists():
         fallback = s1_warm_ckpt if s1_warm_ckpt.exists() else s1_scratch_ckpt
         shutil.copy2(fallback, s1_champ)
@@ -1034,67 +1052,89 @@ def run_marathon(out_root: Path, min_hours: float, smoke_test: bool) -> None:
         frozen_list.append(("v8_s1_scratch", s1_scratch_ckpt))
 
     if not smoke_test:
-        # Stage 2: Parallel Cross-Track Champion League (Balanced 80/20 + Hard No-Comms 65/35)
-        r2 = wait_for_guardrails("stage2")
-        s2_envs = 6 if r2["mem_avail_gib"] >= 5.2 else 5
-        s2_steps = 12_000_000
-        s2_eval = 500_000
-        frozen_args = [f"{n}={p}" for n, p in frozen_list]
-        write_status("stage2_champion_league_running", {"s2_steps_each": s2_steps, "envs_each": s2_envs})
-        print(f"=== MARATHON STAGE 2: Parallel Champion League ({s2_envs}+{s2_envs} envs, {s2_steps:,} steps each) ===", flush=True)
+        s2_bal_ckpt = out_root / "stage2_balanced" / "best_model.pt"
+        s2_nc_ckpt = out_root / "stage2_nocomms_hard" / "best_model.pt"
+        if resume and s2_bal_ckpt.exists() and s2_nc_ckpt.exists():
+            print(
+                f"=== RESUME: Stage 2 checkpoints verified ({s2_bal_ckpt.parent.name}, {s2_nc_ckpt.parent.name}); entering Stage 3 ===",
+                flush=True,
+            )
+            frozen_list.append(("v8_s2_bal", s2_bal_ckpt))
+            frozen_list.append(("v8_s2_nc", s2_nc_ckpt))
+        else:
+            # Stage 2: Parallel Cross-Track Champion League (Balanced 80/20 + Hard No-Comms 65/35)
+            r2 = wait_for_guardrails("stage2")
+            s2_envs = 6 if r2["mem_avail_gib"] >= 5.2 else 5
+            s2_steps = 12_000_000
+            s2_eval = 500_000
+            frozen_args = [f"{n}={p}" for n, p in frozen_list]
+            write_status("stage2_champion_league_running", {"s2_steps_each": s2_steps, "envs_each": s2_envs})
+            print(f"=== MARATHON STAGE 2: Parallel Champion League ({s2_envs}+{s2_envs} envs, {s2_steps:,} steps each) ===", flush=True)
 
-        p2a = _spawn_track_subprocess(
-            [
-                "--track-name", "stage2_balanced",
-                "--out-dir", str(out_root / "stage2_balanced"),
-                "--global-best-dir", str(out_root),
-                "--total-steps", str(s2_steps),
-                "--num-envs", str(s2_envs),
-                "--rollout-steps", "512",
-                "--eval-every", str(s2_eval),
-                "--lr-start", "8.0e-5", "--lr-end", "1.5e-5",
-                "--ent-start", "0.012", "--ent-end", "0.005",
-                "--league-prob", "0.65", "--comms-prob", "0.80",
-                "--random-queue-prob", "0.35", "--mid-inject-prob", "0.65",
-                "--seed", "202703",
-                "--warm-start", str(s1_champ),
-                "--extra-frozen", *frozen_args,
-            ],
-            out_root / "stage2_balanced" / "train.log",
-        )
-        p2b = _spawn_track_subprocess(
-            [
-                "--track-name", "stage2_nocomms_hard",
-                "--out-dir", str(out_root / "stage2_nocomms_hard"),
-                "--global-best-dir", str(out_root),
-                "--total-steps", str(s2_steps),
-                "--num-envs", str(s2_envs),
-                "--rollout-steps", "512",
-                "--eval-every", str(s2_eval),
-                "--lr-start", "8.0e-5", "--lr-end", "1.5e-5",
-                "--ent-start", "0.013", "--ent-end", "0.005",
-                "--league-prob", "0.70", "--comms-prob", "0.65",
-                "--random-queue-prob", "0.40", "--mid-inject-prob", "0.70",
-                "--seed", "202704",
-                "--warm-start", str(s1_champ),
-                "--extra-frozen", *frozen_args,
-            ],
-            out_root / "stage2_nocomms_hard" / "train.log",
-        )
-        rc2a, rc2b = p2a.wait(), p2b.wait()
-        if rc2a != 0 and rc2b != 0:
-            print(f"[WARNING] Stage 2 both tracks failed ({rc2a}, {rc2b}); proceeding to Stage 3 with Stage 1 champion", flush=True)
-        if rc2a == 0 and (out_root / "stage2_balanced" / "best_model.pt").exists():
-            frozen_list.append(("v8_s2_bal", out_root / "stage2_balanced" / "best_model.pt"))
-        if rc2b == 0 and (out_root / "stage2_nocomms_hard" / "best_model.pt").exists():
-            frozen_list.append(("v8_s2_nc", out_root / "stage2_nocomms_hard" / "best_model.pt"))
+            p2a = _spawn_track_subprocess(
+                [
+                    "--track-name", "stage2_balanced",
+                    "--out-dir", str(out_root / "stage2_balanced"),
+                    "--global-best-dir", str(out_root),
+                    "--total-steps", str(s2_steps),
+                    "--num-envs", str(s2_envs),
+                    "--rollout-steps", "512",
+                    "--eval-every", str(s2_eval),
+                    "--lr-start", "8.0e-5", "--lr-end", "1.5e-5",
+                    "--ent-start", "0.012", "--ent-end", "0.005",
+                    "--league-prob", "0.65", "--comms-prob", "0.80",
+                    "--random-queue-prob", "0.35", "--mid-inject-prob", "0.65",
+                    "--seed", "202703",
+                    "--warm-start", str(s1_champ),
+                    "--extra-frozen", *frozen_args,
+                ],
+                out_root / "stage2_balanced" / "train.log",
+            )
+            p2b = _spawn_track_subprocess(
+                [
+                    "--track-name", "stage2_nocomms_hard",
+                    "--out-dir", str(out_root / "stage2_nocomms_hard"),
+                    "--global-best-dir", str(out_root),
+                    "--total-steps", str(s2_steps),
+                    "--num-envs", str(s2_envs),
+                    "--rollout-steps", "512",
+                    "--eval-every", str(s2_eval),
+                    "--lr-start", "8.0e-5", "--lr-end", "1.5e-5",
+                    "--ent-start", "0.013", "--ent-end", "0.005",
+                    "--league-prob", "0.70", "--comms-prob", "0.65",
+                    "--random-queue-prob", "0.40", "--mid-inject-prob", "0.70",
+                    "--seed", "202704",
+                    "--warm-start", str(s1_champ),
+                    "--extra-frozen", *frozen_args,
+                ],
+                out_root / "stage2_nocomms_hard" / "train.log",
+            )
+            rc2a, rc2b = p2a.wait(), p2b.wait()
+            if rc2a != 0 and rc2b != 0:
+                print(f"[WARNING] Stage 2 both tracks failed ({rc2a}, {rc2b}); proceeding to Stage 3 with Stage 1 champion", flush=True)
+            if rc2a == 0 and s2_bal_ckpt.exists():
+                frozen_list.append(("v8_s2_bal", s2_bal_ckpt))
+            if rc2b == 0 and s2_nc_ckpt.exists():
+                frozen_list.append(("v8_s2_nc", s2_nc_ckpt))
 
-        # Stage 3: Iterative Anti-Forgetting Diverse Polish until elapsed >= min_hours (18.0h)
+        # Discover any already-finished Stage 3 rounds on resume
         round_idx = 0
-        while (time.perf_counter() - t_marathon_start) < min_seconds:
+        if resume:
+            while True:
+                cand_dir = out_root / f"stage3_polish_r{round_idx + 1}"
+                if (cand_dir / "summary.json").exists() and (cand_dir / "best_model.pt").exists():
+                    round_idx += 1
+                    frozen_list.append((f"v8_s3_r{round_idx}", cand_dir / "best_model.pt"))
+                else:
+                    break
+            if round_idx > 0:
+                print(f"=== RESUME: Recovered {round_idx} completed Stage 3 round(s) ===", flush=True)
+
+        # Stage 3: Iterative Anti-Forgetting Diverse Polish until total_elapsed >= min_hours (18.0h)
+        while total_elapsed_s() < min_seconds:
             round_idx += 1
             res = wait_for_guardrails(f"stage3_r{round_idx}")
-            n_envs_r = 10 if res["mem_avail_gib"] >= 4.8 else (8 if res["mem_avail_gib"] >= 3.5 else 6)
+            n_envs_r = 12 if res["mem_avail_gib"] >= 6.2 else (10 if res["mem_avail_gib"] >= 4.8 else (8 if res["mem_avail_gib"] >= 3.5 else 6))
             r_steps = 8_000_000
             r_name = f"stage3_polish_r{round_idx}"
             # Cycle 3 complementary polish regimes to avoid policy collapse across >=18h
@@ -1109,7 +1149,7 @@ def run_marathon(out_root: Path, min_hours: float, smoke_test: bool) -> None:
             write_status(r_name, {"round": round_idx, "regime": regime_tag, "num_envs": n_envs_r})
             print(
                 f"=== MARATHON STAGE 3 Round {round_idx} [{regime_tag}]: {r_name} ({n_envs_r} envs, {r_steps:,} steps, "
-                f"elapsed={(time.perf_counter()-t_marathon_start)/3600:.2f}h/{min_hours:.1f}h) ===",
+                f"elapsed={total_elapsed_s()/3600:.2f}h/{min_hours:.1f}h) ===",
                 flush=True,
             )
             # Keep last 4 extra frozen champions to bound league eval time
@@ -1151,7 +1191,7 @@ def run_marathon(out_root: Path, min_hours: float, smoke_test: bool) -> None:
             "final_viol": report["deep_eval"]["viol"],
         },
     )
-    print(f"=== MARATHON COMPLETE in {(time.perf_counter()-t_marathon_start)/3600:.2f} hours ===", flush=True)
+    print(f"=== MARATHON COMPLETE in {total_elapsed_s()/3600:.2f} total hours ===", flush=True)
 
 
 def main() -> None:
@@ -1160,6 +1200,8 @@ def main() -> None:
     parser.add_argument("--out-dir", type=str, default=str(ROOT / "outputs/v8_realistic_main"))
     parser.add_argument("--global-best-dir", type=str, default=None)
     parser.add_argument("--min-hours", type=float, default=18.0)
+    parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--prior-hours", type=float, default=0.0)
     parser.add_argument("--smoke-test", action="store_true")
     # Track-mode flags
     parser.add_argument("--track-name", type=str, default="v8_track")
@@ -1181,7 +1223,13 @@ def main() -> None:
     args = parser.parse_args()
 
     if args.mode == "marathon":
-        run_marathon(Path(args.out_dir), min_hours=args.min_hours, smoke_test=args.smoke_test)
+        run_marathon(
+            Path(args.out_dir),
+            min_hours=args.min_hours,
+            smoke_test=args.smoke_test,
+            resume=args.resume,
+            prior_hours=args.prior_hours,
+        )
     else:
         extra: List[Tuple[str, Path]] = []
         for item in args.extra_frozen:
