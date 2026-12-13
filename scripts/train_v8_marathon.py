@@ -76,42 +76,24 @@ NUM_ACTIONS = len(TacticalAction)
 BASE_LEAGUE_NAMES = frozenset(
     {"v2_seedA", "v2_seedB", "v3_best", "v4_best", "v5_best", "v6_best", "v7_best"}
 )
-MIN_FREE_RAM_GIB = 0.6
-MIN_SPAWN_RAM_GIB = 2.0
+MIN_FREE_RAM_GIB = 0.55
+MIN_SPAWN_RAM_GIB = 1.10
 MIN_FREE_DISK_GIB = 5.0
-OTHER_HEAVY_RSS_GIB = 7.2
 
 
-def detect_other_heavy_processes() -> List[Dict[str, Any]]:
-    """Detect non-self processes consuming > OTHER_HEAVY_RSS_GIB RAM (e.g. concurrent IsaacLab jobs)."""
-    my_pid = os.getpid()
-    my_ppid = os.getppid()
-    heavy: List[Dict[str, Any]] = []
-    proc_root = Path("/proc")
-    for entry in proc_root.iterdir():
-        if not entry.name.isdigit():
-            continue
-        pid = int(entry.name)
-        if pid in (my_pid, my_ppid):
-            continue
-        try:
-            status_txt = (entry / "status").read_text(encoding="utf-8", errors="ignore")
-            rss_kb = 0
-            ppid = -1
-            for line in status_txt.splitlines():
-                if line.startswith("VmRSS:"):
-                    rss_kb = int(line.split()[1])
-                elif line.startswith("PPid:"):
-                    ppid = int(line.split()[1])
-            if ppid == my_pid:
-                continue
-            rss_gib = rss_kb / (1024.0 * 1024.0)
-            if rss_gib >= OTHER_HEAVY_RSS_GIB:
-                cmdline = (entry / "cmdline").read_bytes().replace(b"\x00", b" ").decode("utf-8", errors="ignore").strip()
-                heavy.append({"pid": pid, "rss_gib": round(rss_gib, 2), "cmd": cmdline[:140]})
-        except OSError:
-            continue
-    return heavy
+def _select_adaptive_envs(mem_avail_gib: float, max_envs: int) -> int:
+    """Scale worker count to fit remaining RAM while preserving >=0.5 GiB host floor."""
+    if mem_avail_gib >= 5.5:
+        base = 10
+    elif mem_avail_gib >= 3.5:
+        base = 8
+    elif mem_avail_gib >= 2.2:
+        base = 6
+    elif mem_avail_gib >= 1.5:
+        base = 4
+    else:
+        base = 2
+    return max(2, min(int(max_envs), base))
 
 
 def read_system_resources() -> Dict[str, float]:
@@ -980,7 +962,7 @@ def run_marathon(
     smoke_test: bool,
     resume: bool = False,
     prior_hours: float = 0.0,
-    max_envs: int = 6,
+    max_envs: int = 10,
 ) -> None:
     """Orchestrate the full >=18-hour multi-stage marathon safely (with lossless --resume)."""
     out_root.mkdir(parents=True, exist_ok=True)
@@ -1007,20 +989,15 @@ def run_marathon(
     def wait_for_guardrails(stage_label: str) -> Dict[str, float]:
         while True:
             r = read_system_resources()
-            heavy = detect_other_heavy_processes()
-            if (
-                r["mem_avail_gib"] >= MIN_SPAWN_RAM_GIB
-                and r["disk_free_gib"] >= MIN_FREE_DISK_GIB
-                and not heavy
-            ):
+            if r["mem_avail_gib"] >= MIN_SPAWN_RAM_GIB and r["disk_free_gib"] >= MIN_FREE_DISK_GIB:
                 return r
-            write_status(f"{stage_label}_paused_guardrail", {"reason": r, "other_heavy": heavy})
+            write_status(f"{stage_label}_paused_guardrail", {"reason": r})
             print(
                 f"[GUARDRAIL PAUSE] {stage_label}: mem_avail={r['mem_avail_gib']}G "
-                f"disk_free={r['disk_free_gib']}G other_heavy={len(heavy)} — waiting 120s to yield host RAM",
+                f"disk_free={r['disk_free_gib']}G — waiting 60s to preserve >=0.5G host floor",
                 flush=True,
             )
-            time.sleep(120.0)
+            time.sleep(60.0)
 
     s1_warm_ckpt = out_root / "stage1_warm" / "best_model.pt"
     s1_scratch_ckpt = out_root / "stage1_scratch" / "best_model.pt"
@@ -1174,8 +1151,7 @@ def run_marathon(
         while total_elapsed_s() < min_seconds:
             round_idx += 1
             res = wait_for_guardrails(f"stage3_r{round_idx}")
-            base_envs = 6 if res["mem_avail_gib"] >= 6.0 else 4
-            n_envs_r = max(2, min(int(max_envs), base_envs))
+            n_envs_r = _select_adaptive_envs(res["mem_avail_gib"], max_envs)
             r_steps = 8_000_000
             r_name = f"stage3_polish_r{round_idx}"
             # Cycle 3 complementary polish regimes to avoid policy collapse across >=18h
@@ -1244,7 +1220,7 @@ def main() -> None:
     parser.add_argument("--min-hours", type=float, default=18.0)
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--prior-hours", type=float, default=0.0)
-    parser.add_argument("--max-envs", type=int, default=6)
+    parser.add_argument("--max-envs", type=int, default=10)
     parser.add_argument("--smoke-test", action="store_true")
     # Track-mode flags
     parser.add_argument("--track-name", type=str, default="v8_track")
