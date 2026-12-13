@@ -76,8 +76,42 @@ NUM_ACTIONS = len(TacticalAction)
 BASE_LEAGUE_NAMES = frozenset(
     {"v2_seedA", "v2_seedB", "v3_best", "v4_best", "v5_best", "v6_best", "v7_best"}
 )
-MIN_FREE_RAM_GIB = 2.0
+MIN_FREE_RAM_GIB = 3.0
+MIN_SPAWN_RAM_GIB = 4.0
 MIN_FREE_DISK_GIB = 5.0
+OTHER_HEAVY_RSS_GIB = 2.5
+
+
+def detect_other_heavy_processes() -> List[Dict[str, Any]]:
+    """Detect non-self processes consuming > OTHER_HEAVY_RSS_GIB RAM (e.g. concurrent IsaacLab jobs)."""
+    my_pid = os.getpid()
+    my_ppid = os.getppid()
+    heavy: List[Dict[str, Any]] = []
+    proc_root = Path("/proc")
+    for entry in proc_root.iterdir():
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        if pid in (my_pid, my_ppid):
+            continue
+        try:
+            status_txt = (entry / "status").read_text(encoding="utf-8", errors="ignore")
+            rss_kb = 0
+            ppid = -1
+            for line in status_txt.splitlines():
+                if line.startswith("VmRSS:"):
+                    rss_kb = int(line.split()[1])
+                elif line.startswith("PPid:"):
+                    ppid = int(line.split()[1])
+            if ppid == my_pid:
+                continue
+            rss_gib = rss_kb / (1024.0 * 1024.0)
+            if rss_gib >= OTHER_HEAVY_RSS_GIB:
+                cmdline = (entry / "cmdline").read_bytes().replace(b"\x00", b" ").decode("utf-8", errors="ignore").strip()
+                heavy.append({"pid": pid, "rss_gib": round(rss_gib, 2), "cmd": cmdline[:140]})
+        except OSError:
+            continue
+    return heavy
 
 
 def read_system_resources() -> Dict[str, float]:
@@ -946,6 +980,7 @@ def run_marathon(
     smoke_test: bool,
     resume: bool = False,
     prior_hours: float = 0.0,
+    max_envs: int = 6,
 ) -> None:
     """Orchestrate the full >=18-hour multi-stage marathon safely (with lossless --resume)."""
     out_root.mkdir(parents=True, exist_ok=True)
@@ -972,15 +1007,20 @@ def run_marathon(
     def wait_for_guardrails(stage_label: str) -> Dict[str, float]:
         while True:
             r = read_system_resources()
-            if r["mem_avail_gib"] >= MIN_FREE_RAM_GIB and r["disk_free_gib"] >= MIN_FREE_DISK_GIB:
+            heavy = detect_other_heavy_processes()
+            if (
+                r["mem_avail_gib"] >= MIN_SPAWN_RAM_GIB
+                and r["disk_free_gib"] >= MIN_FREE_DISK_GIB
+                and not heavy
+            ):
                 return r
-            write_status(f"{stage_label}_paused_guardrail", {"reason": r})
+            write_status(f"{stage_label}_paused_guardrail", {"reason": r, "other_heavy": heavy})
             print(
                 f"[GUARDRAIL PAUSE] {stage_label}: mem_avail={r['mem_avail_gib']}G "
-                f"disk_free={r['disk_free_gib']}G — waiting 60s before spawning next stage",
+                f"disk_free={r['disk_free_gib']}G other_heavy={len(heavy)} — waiting 120s to yield host RAM",
                 flush=True,
             )
-            time.sleep(60.0)
+            time.sleep(120.0)
 
     s1_warm_ckpt = out_root / "stage1_warm" / "best_model.pt"
     s1_scratch_ckpt = out_root / "stage1_scratch" / "best_model.pt"
@@ -1134,7 +1174,8 @@ def run_marathon(
         while total_elapsed_s() < min_seconds:
             round_idx += 1
             res = wait_for_guardrails(f"stage3_r{round_idx}")
-            n_envs_r = 12 if res["mem_avail_gib"] >= 6.2 else (10 if res["mem_avail_gib"] >= 4.8 else (8 if res["mem_avail_gib"] >= 3.5 else 6))
+            base_envs = 6 if res["mem_avail_gib"] >= 6.0 else 4
+            n_envs_r = max(2, min(int(max_envs), base_envs))
             r_steps = 8_000_000
             r_name = f"stage3_polish_r{round_idx}"
             # Cycle 3 complementary polish regimes to avoid policy collapse across >=18h
@@ -1175,7 +1216,8 @@ def run_marathon(
             )
             rc3 = p3.wait()
             if rc3 != 0:
-                print(f"[WARNING] {r_name} exited rc={rc3}; continuing with current global champion", flush=True)
+                write_status(f"{r_name}_failed", {"rc": rc3, "note": "Stopped without auto-restart per resource safety policy"})
+                raise RuntimeError(f"{r_name} exited with rc={rc3}; stopping cleanly without auto-restart")
             elif (out_root / r_name / "best_model.pt").exists():
                 frozen_list.append((f"v8_s3_r{round_idx}", out_root / r_name / "best_model.pt"))
 
@@ -1202,6 +1244,7 @@ def main() -> None:
     parser.add_argument("--min-hours", type=float, default=18.0)
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--prior-hours", type=float, default=0.0)
+    parser.add_argument("--max-envs", type=int, default=6)
     parser.add_argument("--smoke-test", action="store_true")
     # Track-mode flags
     parser.add_argument("--track-name", type=str, default="v8_track")
@@ -1229,6 +1272,7 @@ def main() -> None:
             smoke_test=args.smoke_test,
             resume=args.resume,
             prior_hours=args.prior_hours,
+            max_envs=args.max_envs,
         )
     else:
         extra: List[Tuple[str, Path]] = []
