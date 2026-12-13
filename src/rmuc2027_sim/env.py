@@ -240,7 +240,7 @@ def _build_arena_landmarks(arena: ArenaLike) -> Dict[str, Dict[str, Tuple[float,
             "supply": (11.8, 6.75),
             "mining_zone": (11.8, 6.75),
             "resource_pickup": (5.5, 5.5),
-            "workbench": (11.2, 5.20),
+            "workbench": (12.40, 6.80),
             "dart_launch": (13.225, -4.00),
             "tunnel_choke": (4.55, 6.85),
             "tunnel_top_left": (-0.95, 7.60),
@@ -255,7 +255,7 @@ def _build_arena_landmarks(arena: ArenaLike) -> Dict[str, Dict[str, Tuple[float,
             "enemy_highground": (-12.00, 2.0 * cy - (-2.75)),
             "enemy_supply": (-11.8, 2.0 * cy - 6.75),
             "enemy_mining_zone": (-11.8, 2.0 * cy - 6.75),
-            "enemy_workbench": (-11.2, 2.0 * cy - 5.20),
+            "enemy_workbench": (-12.40, 2.0 * cy - 6.80),
             "enemy_dart_launch": (-13.225, 2.0 * cy - (-4.00)),
         }
         red_raw: Dict[str, Tuple[float, float]] = {
@@ -344,6 +344,24 @@ def _heavy_lob_spots(arena: ArenaLike, team: str) -> Tuple[Tuple[float, float], 
     return ((0.65 * w, 0.75 * h), (0.63 * w, 0.25 * h), (0.92 * w, 0.20 * h))
 
 
+def _resource_station_point(arena: ArenaLike, team: str) -> Tuple[float, float]:
+    """Official RMUC 2027 §4.2.6 Resource Station inside Supply Zone (single ore pickup)."""
+    if isinstance(arena, ArenaMap25D):
+        cy = 0.5 * (arena.y_min + arena.y_max)
+        raw = (12.20, 7.80) if team == "blue" else (-12.20, 2.0 * cy - 7.80)
+        return _snap_to_navigable(arena, *raw)
+    return _semantic_anchor(arena, "supply", team)
+
+
+def _assembly_core_point(arena: ArenaLike, team: str) -> Tuple[float, float]:
+    """Official RMUC 2027 §4.3.2.1 Assembly Zone / Tech Core under Central Energy Mechanism."""
+    if isinstance(arena, ArenaMap25D):
+        cy = 0.5 * (arena.y_min + arena.y_max)
+        raw = (0.80, 0.80) if team == "blue" else (-0.80, 2.0 * cy - 0.80)
+        return _snap_to_navigable(arena, *raw)
+    return _semantic_anchor(arena, "central_highland", team)
+
+
 def _tunnel_guard_target(arena: ArenaLike, team: str) -> Tuple[float, float]:
     """Guard outside the CAD tunnel while preserving landmark observations."""
     if isinstance(arena, ArenaMap25D):
@@ -407,6 +425,10 @@ class MatchConfig:
     heavy_assembly_level_duration_s: float = 30.0
     heavy_mount_duration_s: float = 15.0
     heavy_early_defense_duration_s: float = 180.0
+    # V8 realistic single-trip workflow: 1x Resource Station pickup -> 1x Central Tech Core exchange -> ~20s Workbench barrel mount
+    heavy_single_trip_assembly: bool = False
+    heavy_pickup_duration_s: float = 4.0
+    heavy_single_exchange_duration_s: float = 12.0
     # Optional explicit time overrides (primarily for fast unit tests)
     mining_end_s: Optional[float] = None
     mounting_barrel_end_s: Optional[float] = None
@@ -569,6 +591,8 @@ class MatchConfig:
             enable_large_rune=True,
             enable_comms_dropout=True,
             enable_gold_economy=True,
+            heavy_single_trip_assembly=True,
+            heavy_mount_duration_s=20.0,
         )
         defaults.update(overrides)
         return cls(**defaults)
@@ -1000,6 +1024,7 @@ class RMUC2027SentryEnv:
                 assembly_progress_s=0.0,
                 mounting_progress_s=0.0,
                 launcher_unlocked=False,
+                mining_shuttle_leg="pickup" if self.config.heavy_single_trip_assembly else "deliver",
             )
             # Standard infantry
             self.robots[f"{team}_standard"] = RobotState(
@@ -1381,7 +1406,7 @@ class RMUC2027SentryEnv:
                     robot.x - _semantic_anchor(self.arena, "workbench", robot.team)[0],
                     robot.y - _semantic_anchor(self.arena, "workbench", robot.team)[1],
                 )
-                < 2.0
+                < (1.2 if self.config.heavy_single_trip_assembly else 2.0)
             )
         ):
             robot.navigation_stall_s = 0.0
@@ -1698,7 +1723,12 @@ class RMUC2027SentryEnv:
             he = self.robots[f"{team}_hero_engineer"]
             if he.alive:
                 if he.phase == HeroEngineerPhase.MINING:
-                    if he.mining_shuttle_leg == "pickup":
+                    if self.config.heavy_single_trip_assembly:
+                        if he.mining_shuttle_leg == "pickup":
+                            self._plan_waypoints(he, _resource_station_point(self.arena, team))
+                        else:
+                            self._plan_waypoints(he, _assembly_core_point(self.arena, team))
+                    elif he.mining_shuttle_leg == "pickup":
                         self._plan_waypoints(he, _semantic_anchor(self.arena, "resource_pickup", team))
                     else:
                         self._plan_waypoints(he, _semantic_anchor(self.arena, "supply", team))
@@ -1962,95 +1992,157 @@ class RMUC2027SentryEnv:
             )
 
         if he.phase == HeroEngineerPhase.MINING:
-            sx, sy = _semantic_anchor(self.arena, "supply", team)
-            rx, ry = _semantic_anchor(self.arena, "resource_pickup", team)
+            if self.config.heavy_single_trip_assembly:
+                res_x, res_y = _resource_station_point(self.arena, team)
+                asm_x, asm_y = _assembly_core_point(self.arena, team)
+                if he.mining_shuttle_leg == "pickup":
+                    if math.hypot(he.x - res_x, he.y - res_y) <= 1.2:
+                        he.mining_shuttle_timer_s += dt
+                        if he.mining_shuttle_timer_s >= self.config.heavy_pickup_duration_s:
+                            he.carrying_energy_unit = True
+                            if team == "blue":
+                                self.blue_mining_score += 2.0
+                            else:
+                                self.red_mining_score += 2.0
+                            he.mining_shuttle_leg = "deliver"
+                            he.mining_shuttle_timer_s = 0.0
+                            he.waypoints = []
+                            self._plan_waypoints(he, (asm_x, asm_y))
+                else:
+                    # Single assembly/exchange at Central Highland Tech Core (§4.3.2.1)
+                    if math.hypot(he.x - asm_x, he.y - asm_y) <= 1.6:
+                        exch_dur = max(1.0, float(self.config.heavy_single_exchange_duration_s))
+                        prog_rate = (3.0 * self.config.heavy_assembly_level_duration_s) / exch_dur
+                        if team == "blue":
+                            self.blue_mining_score += dt
+                        else:
+                            self.red_mining_score += dt
+                        if he.assembly_level < 4:
+                            he.assembly_progress_s += prog_rate * dt * self._episode_assembly_speed_mult
 
-            if he.mining_shuttle_leg == "pickup":
-                he.mining_shuttle_timer_s += dt
-                # Heavy damage while exposed forces abort back to supply empty-handed
-                if he.hp < 0.55 * he.max_hp:
-                    he.carrying_energy_unit = False
-                    he.mining_shuttle_leg = "deliver"
-                    he.mining_shuttle_timer_s = 0.0
-                    he.waypoints = []
-                    self._plan_waypoints(he, (sx, sy))
-                elif math.hypot(he.x - rx, he.y - ry) <= 1.5:
-                    # Picked up Energy Unit outside Supply restricted zone
-                    he.carrying_energy_unit = True
-                    if team == "blue":
-                        self.blue_mining_score += 2.0
-                    else:
-                        self.red_mining_score += 2.0
-                    he.mining_shuttle_leg = "deliver"
-                    he.mining_shuttle_timer_s = 0.0
-                    he.waypoints = []
-                    self._plan_waypoints(he, (sx, sy))
-                elif he.mining_shuttle_timer_s >= 8.0:
-                    # Cycle timeout safety: return to supply
-                    he.carrying_energy_unit = False
-                    he.mining_shuttle_leg = "deliver"
-                    he.mining_shuttle_timer_s = 0.0
-                    he.waypoints = []
-                    self._plan_waypoints(he, (sx, sy))
-            else:
-                # "deliver" leg: return to supply & assemble on Tech Core
-                if he.carrying_energy_unit and he.hp < 0.35 * he.max_hp:
-                    # Severe fire during return drops carried Energy Unit
-                    he.carrying_energy_unit = False
+                # Level-up progression (also honors direct progress injections in unit tests)
+                while (
+                    he.assembly_level < 4
+                    and he.assembly_progress_s >= self.config.heavy_assembly_level_duration_s
+                ):
+                    he.assembly_progress_s -= self.config.heavy_assembly_level_duration_s
+                    he.assembly_level += 1
+                    hp_table = {1: 450.0, 2: 500.0, 3: 600.0, 4: 600.0}
+                    new_max = hp_table[he.assembly_level]
+                    if new_max > he.max_hp:
+                        he.hp += new_max - he.max_hp
+                        he.max_hp = new_max
+                    if self.config.enable_gold_economy:
+                        gold_inc_table = {1: 40.0, 2: 20.0, 3: 20.0, 4: 40.0}
+                        self.team_assembly_gold_per_10s[team] += gold_inc_table.get(he.assembly_level, 0.0)
+                        if he.assembly_level == 3:
+                            self.team_assembly_def_buff[team] = max(self.team_assembly_def_buff[team], 0.25)
+                        elif he.assembly_level >= 4:
+                            self.team_assembly_def_buff[team] = max(self.team_assembly_def_buff[team], 0.50)
 
-                if math.hypot(he.x - sx, he.y - sy) < 2.2:
+                t_unlock = self.compute_heavy_unlock_time(team)
+                if he.assembly_level >= 3 or self.match_time_s >= t_unlock:
                     if he.carrying_energy_unit:
                         he.carrying_energy_unit = False
                         if team == "blue":
                             self.blue_mining_score += 6.0
                         else:
                             self.red_mining_score += 6.0
-                        if he.assembly_level < 4:
-                            he.assembly_progress_s += 6.0 * self._episode_assembly_speed_mult
+                    he.launcher_unlocked = True
+                    he.phase = HeroEngineerPhase.MOUNTING_BARREL
+                    he.mounting_progress_s = 0.0
+                    he.waypoints = []
+                    self._plan_waypoints(he, _semantic_anchor(self.arena, "workbench", team))
+            else:
+                sx, sy = _semantic_anchor(self.arena, "supply", team)
+                rx, ry = _semantic_anchor(self.arena, "resource_pickup", team)
 
-                    if he.hp >= 0.70 * he.max_hp:
-                        if team == "blue":
-                            self.blue_mining_score += dt
-                        else:
-                            self.red_mining_score += dt
-                        if he.assembly_level < 4:
-                            he.assembly_progress_s += dt * self._episode_assembly_speed_mult
-
-                    while (
-                        he.assembly_level < 4
-                        and he.assembly_progress_s >= self.config.heavy_assembly_level_duration_s
-                    ):
-                        he.assembly_progress_s -= self.config.heavy_assembly_level_duration_s
-                        he.assembly_level += 1
-                        # HP progression: 400 -> 450 -> 500 -> 600
-                        hp_table = {1: 450.0, 2: 500.0, 3: 600.0, 4: 600.0}
-                        new_max = hp_table[he.assembly_level]
-                        if new_max > he.max_hp:
-                            he.hp += new_max - he.max_hp
-                            he.max_hp = new_max
-                        # RMUC 2027 Table 5-12: Heavy Assembly Gold Income & Team Defense Buffs
-                        if self.config.enable_gold_economy:
-                            gold_inc_table = {1: 40.0, 2: 20.0, 3: 20.0, 4: 40.0}
-                            self.team_assembly_gold_per_10s[team] += gold_inc_table.get(he.assembly_level, 0.0)
-                            if he.assembly_level == 3:
-                                self.team_assembly_def_buff[team] = max(self.team_assembly_def_buff[team], 0.25)
-                            elif he.assembly_level >= 4:
-                                self.team_assembly_def_buff[team] = max(self.team_assembly_def_buff[team], 0.50)
-
+                if he.mining_shuttle_leg == "pickup":
                     he.mining_shuttle_timer_s += dt
-                    if he.mining_shuttle_timer_s >= 3.5 and he.hp >= 0.80 * he.max_hp:
-                        he.mining_shuttle_leg = "pickup"
+                    # Heavy damage while exposed forces abort back to supply empty-handed
+                    if he.hp < 0.55 * he.max_hp:
+                        he.carrying_energy_unit = False
+                        he.mining_shuttle_leg = "deliver"
                         he.mining_shuttle_timer_s = 0.0
                         he.waypoints = []
-                        self._plan_waypoints(he, (rx, ry))
+                        self._plan_waypoints(he, (sx, sy))
+                    elif math.hypot(he.x - rx, he.y - ry) <= 1.5:
+                        # Picked up Energy Unit outside Supply restricted zone
+                        he.carrying_energy_unit = True
+                        if team == "blue":
+                            self.blue_mining_score += 2.0
+                        else:
+                            self.red_mining_score += 2.0
+                        he.mining_shuttle_leg = "deliver"
+                        he.mining_shuttle_timer_s = 0.0
+                        he.waypoints = []
+                        self._plan_waypoints(he, (sx, sy))
+                    elif he.mining_shuttle_timer_s >= 8.0:
+                        # Cycle timeout safety: return to supply
+                        he.carrying_energy_unit = False
+                        he.mining_shuttle_leg = "deliver"
+                        he.mining_shuttle_timer_s = 0.0
+                        he.waypoints = []
+                        self._plan_waypoints(he, (sx, sy))
+                else:
+                    # "deliver" leg: return to supply & assemble on Tech Core
+                    if he.carrying_energy_unit and he.hp < 0.35 * he.max_hp:
+                        # Severe fire during return drops carried Energy Unit
+                        he.carrying_energy_unit = False
 
-            t_unlock = self.compute_heavy_unlock_time(team)
-            if he.assembly_level >= 3 or self.match_time_s >= t_unlock:
-                he.launcher_unlocked = True
-                he.phase = HeroEngineerPhase.MOUNTING_BARREL
-                he.mounting_progress_s = 0.0
-                he.carrying_energy_unit = False
-                he.waypoints = []
+                    if math.hypot(he.x - sx, he.y - sy) < 2.2:
+                        if he.carrying_energy_unit:
+                            he.carrying_energy_unit = False
+                            if team == "blue":
+                                self.blue_mining_score += 6.0
+                            else:
+                                self.red_mining_score += 6.0
+                            if he.assembly_level < 4:
+                                he.assembly_progress_s += 6.0 * self._episode_assembly_speed_mult
+
+                        if he.hp >= 0.70 * he.max_hp:
+                            if team == "blue":
+                                self.blue_mining_score += dt
+                            else:
+                                self.red_mining_score += dt
+                            if he.assembly_level < 4:
+                                he.assembly_progress_s += dt * self._episode_assembly_speed_mult
+
+                        while (
+                            he.assembly_level < 4
+                            and he.assembly_progress_s >= self.config.heavy_assembly_level_duration_s
+                        ):
+                            he.assembly_progress_s -= self.config.heavy_assembly_level_duration_s
+                            he.assembly_level += 1
+                            # HP progression: 400 -> 450 -> 500 -> 600
+                            hp_table = {1: 450.0, 2: 500.0, 3: 600.0, 4: 600.0}
+                            new_max = hp_table[he.assembly_level]
+                            if new_max > he.max_hp:
+                                he.hp += new_max - he.max_hp
+                                he.max_hp = new_max
+                            # RMUC 2027 Table 5-12: Heavy Assembly Gold Income & Team Defense Buffs
+                            if self.config.enable_gold_economy:
+                                gold_inc_table = {1: 40.0, 2: 20.0, 3: 20.0, 4: 40.0}
+                                self.team_assembly_gold_per_10s[team] += gold_inc_table.get(he.assembly_level, 0.0)
+                                if he.assembly_level == 3:
+                                    self.team_assembly_def_buff[team] = max(self.team_assembly_def_buff[team], 0.25)
+                                elif he.assembly_level >= 4:
+                                    self.team_assembly_def_buff[team] = max(self.team_assembly_def_buff[team], 0.50)
+
+                        he.mining_shuttle_timer_s += dt
+                        if he.mining_shuttle_timer_s >= 3.5 and he.hp >= 0.80 * he.max_hp:
+                            he.mining_shuttle_leg = "pickup"
+                            he.mining_shuttle_timer_s = 0.0
+                            he.waypoints = []
+                            self._plan_waypoints(he, (rx, ry))
+
+                t_unlock = self.compute_heavy_unlock_time(team)
+                if he.assembly_level >= 3 or self.match_time_s >= t_unlock:
+                    he.launcher_unlocked = True
+                    he.phase = HeroEngineerPhase.MOUNTING_BARREL
+                    he.mounting_progress_s = 0.0
+                    he.carrying_energy_unit = False
+                    he.waypoints = []
 
         elif he.phase == HeroEngineerPhase.MOUNTING_BARREL:
             if self.config.mounting_barrel_end_s is not None:
@@ -2061,7 +2153,8 @@ class RMUC2027SentryEnv:
                         he.max_hp = 600.0
             else:
                 wx, wy = _semantic_anchor(self.arena, "workbench", team)
-                if math.hypot(he.x - wx, he.y - wy) < 2.5:
+                mount_r = 1.2 if self.config.heavy_single_trip_assembly else 2.5
+                if math.hypot(he.x - wx, he.y - wy) < mount_r:
                     he.mounting_progress_s += dt
                     if he.mounting_progress_s >= self.config.heavy_mount_duration_s:
                         he.phase = HeroEngineerPhase.COMBAT
@@ -2757,7 +2850,7 @@ class RMUC2027SentryEnv:
                         r.x - workbench_by_team[r.team][0],
                         r.y - workbench_by_team[r.team][1],
                     )
-                    < 2.0
+                    < (1.2 if self.config.heavy_single_trip_assembly else 2.0)
                 )
             )
             if mounting_frozen:
@@ -3049,17 +3142,18 @@ class RMUC2027SentryEnv:
             self._update_gold_economy(dt)
 
     def _opening_rune_point(self, team: str) -> Tuple[float, float]:
-        """Point below central highland where infantry channels the opening small rune."""
+        """Point below central highland behind B2/R2 lobbing spots where infantry channels small/large rune (Option B)."""
         cache = self.__dict__.get("_opening_rune_points")
         if cache is None:
-            ch_b = _semantic_anchor(self.arena, "central_highland", "blue")
-            ch_r = _semantic_anchor(self.arena, "central_highland", "red")
             if isinstance(self.arena, ArenaMap25D):
+                cy = 0.5 * (self.arena.y_min + self.arena.y_max)
                 cache = {
-                    "blue": _snap_to_navigable(self.arena, ch_b[0] + 3.2, ch_b[1]),
-                    "red": _snap_to_navigable(self.arena, ch_r[0] - 3.2, ch_r[1]),
+                    "blue": _snap_to_navigable(self.arena, 5.20, -1.50),
+                    "red": _snap_to_navigable(self.arena, -5.20, 2.0 * cy + 1.50),
                 }
             else:
+                ch_b = _semantic_anchor(self.arena, "central_highland", "blue")
+                ch_r = _semantic_anchor(self.arena, "central_highland", "red")
                 cache = {
                     "blue": _snap_to_navigable(self.arena, ch_b[0] - 2.0, ch_b[1]),
                     "red": _snap_to_navigable(self.arena, ch_r[0] + 2.0, ch_r[1]),

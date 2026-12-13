@@ -519,3 +519,74 @@ def test_official_gold_economy_assembly_income_and_ammo_purchasing():
     env._update_gold_economy(0.04)
     assert he.ammo == 10
     assert he.pending_remote_ammo == 0
+
+
+def test_v8_heavy_single_trip_and_20s_workbench_mount() -> None:
+    """V8 Heavy picks up once at Resource Station, exchanges once at Central Core, mounts 20s at Workbench."""
+    arena = load_default_arena()
+    cfg = MatchConfig.v8_realistic(domain_randomization=False, radar_comms_probability=1.0)
+    assert cfg.heavy_single_trip_assembly is True
+    assert cfg.heavy_mount_duration_s == pytest.approx(20.0)
+
+    env = RMUC2027SentryEnv(arena=arena, config=cfg, seed=7701)
+    env.reset(seed=7701)
+    he = env.robots["blue_hero_engineer"]
+    assert he.phase == HeroEngineerPhase.MINING
+    assert he.mining_shuttle_leg == "pickup"
+
+    # Place at Resource Station -> single pickup dwell (4.0s) switches leg to "deliver"
+    from rmuc2027_sim.env import _assembly_core_point, _resource_station_point
+    rx, ry = _resource_station_point(env.arena, "blue")
+    he.x, he.y = rx, ry
+    for _ in range(105):  # 4.2s
+        env._update_heavy_robot_lifecycle("blue", 0.04)
+    assert he.carrying_energy_unit is True
+    assert he.mining_shuttle_leg == "deliver"
+
+    # Place at Central Highland Assembly Core -> single exchange completes L3 & transitions to MOUNTING_BARREL
+    ax, ay = _assembly_core_point(env.arena, "blue")
+    he.x, he.y = ax, ay
+    for _ in range(320):  # 12.8s
+        env._update_heavy_robot_lifecycle("blue", 0.04)
+        if he.phase == HeroEngineerPhase.MOUNTING_BARREL:
+            break
+    assert he.assembly_level == 3
+    assert he.phase == HeroEngineerPhase.MOUNTING_BARREL
+    assert he.launcher_unlocked is True
+    assert he.carrying_energy_unit is False
+
+    # Place at official Workbench inside Supply Zone -> ~20s mount enters COMBAT
+    wx, wy = env.landmarks["blue"]["workbench"]
+    assert wx == pytest.approx(12.40, abs=0.1)
+    assert wy == pytest.approx(6.80, abs=0.1)
+    he.x, he.y = wx, wy
+    for _ in range(450):  # 18.0s -> still mounting
+        env._update_heavy_robot_lifecycle("blue", 0.04)
+    assert he.phase == HeroEngineerPhase.MOUNTING_BARREL
+    for _ in range(60):  # +2.4s -> 20.4s total -> COMBAT
+        env._update_heavy_robot_lifecycle("blue", 0.04)
+    assert he.phase == HeroEngineerPhase.COMBAT
+    assert he.max_hp == pytest.approx(600.0)
+
+
+def test_v8_opening_rune_option_b_symmetric_off_highland() -> None:
+    """Option B rune shooting points sit off Central Highland (z=0), behind B2/R2, centrally symmetric."""
+    arena = load_default_arena()
+    env = RMUC2027SentryEnv(arena=arena, config=MatchConfig.v8_realistic(), seed=7702)
+    env.reset(seed=7702)
+
+    cx = 0.5 * (arena.x_min + arena.x_max)
+    cy = 0.5 * (arena.y_min + arena.y_max)
+    bx, by = env._opening_rune_point("blue")
+    rx, ry = env._opening_rune_point("red")
+
+    assert bx == pytest.approx(5.20, abs=0.10)
+    assert by == pytest.approx(-1.50, abs=0.10)
+    assert (bx + rx) * 0.5 == pytest.approx(cx, abs=0.10)
+    assert (by + ry) * 0.5 == pytest.approx(cy, abs=0.10)
+
+    for px, py in ((bx, by), (rx, ry)):
+        c = int(round((px - arena.x_min) / arena.resolution_m))
+        r = int(round((py - arena.y_min) / arena.resolution_m))
+        assert arena.height_m[r, c] < 0.08  # flat ground off Central Highland
+        assert not arena.nav_blocked[r, c]
