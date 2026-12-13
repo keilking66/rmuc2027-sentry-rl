@@ -76,10 +76,10 @@ NUM_ACTIONS = len(TacticalAction)
 BASE_LEAGUE_NAMES = frozenset(
     {"v2_seedA", "v2_seedB", "v3_best", "v4_best", "v5_best", "v6_best", "v7_best"}
 )
-MIN_FREE_RAM_GIB = 3.0
-MIN_SPAWN_RAM_GIB = 4.0
+MIN_FREE_RAM_GIB = 0.6
+MIN_SPAWN_RAM_GIB = 2.0
 MIN_FREE_DISK_GIB = 5.0
-OTHER_HEAVY_RSS_GIB = 2.5
+OTHER_HEAVY_RSS_GIB = 7.2
 
 
 def detect_other_heavy_processes() -> List[Dict[str, Any]]:
