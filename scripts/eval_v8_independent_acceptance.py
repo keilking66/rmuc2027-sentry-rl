@@ -68,6 +68,7 @@ from rmuc2027_sim.env import (
     load_default_arena,
 )
 from rmuc2027_sim.map_25d import ArenaMap25D
+from rmuc2027_sim.npc_controller import TEAM_ARCHETYPES
 from rmuc2027_sim.opponents import OPPONENT_STYLES, ScriptedOpponent, make_opponent
 from rmuc2027_sim.semantic_queue import (
     DEFAULT_FALLBACK_CONTEXT,
@@ -90,6 +91,10 @@ DEFAULT_PT_PATH = ROOT / "outputs/v8_realistic_main/best_model.pt"
 DEFAULT_TS_PATH = ROOT / "outputs/v8_realistic_main/sentry_policy_2027_v8_semantic.ts.pt"
 DEFAULT_V8_ROOT = ROOT / "outputs/v8_realistic_main"
 
+DEFAULT_V9_PT_PATH = ROOT / "outputs/v9_realistic_main/best_model.pt"
+DEFAULT_V9_TS_PATH = ROOT / "outputs/v9_realistic_main/sentry_policy_2027_v9_semantic.ts.pt"
+DEFAULT_V9_ROOT = ROOT / "outputs/v9_realistic_main"
+
 LEAGUE_SPECS: Tuple[Tuple[str, str, Path], ...] = (
     ("v2_seedA", "99", ROOT / "outputs/v2_seedA_2027/best_model.pt"),
     ("v2_seedB", "99", ROOT / "outputs/v2_seedB_4227/best_model.pt"),
@@ -98,6 +103,11 @@ LEAGUE_SPECS: Tuple[Tuple[str, str, Path], ...] = (
     ("v5_best", "99", ROOT / "outputs/v5_league_main/best_model.pt"),
     ("v6_best", "hybrid", ROOT / "outputs/v6_semantic_main/best_model.pt"),
     ("v7_best", "hybrid", ROOT / "outputs/v7_semantic_main/best_model.pt"),
+)
+V8_LEAGUE_SPEC: Tuple[str, str, Path] = (
+    "v8_best",
+    "hybrid",
+    ROOT / "outputs/v8_realistic_main/best_model.pt",
 )
 
 FIXED_V8_STAGE_DIRS: Tuple[str, ...] = (
@@ -280,6 +290,7 @@ class EpisodeIsolatedV8Env(RMUC2027SentryEnv):
             "large_rune_activations": {"blue": 0, "red": 0},
             "large_rune_buff_time_s": {"blue": 0.0, "red": 0.0},
             "sentry_zero_ammo_time_s": {"blue": 0.0, "red": 0.0},
+            "dart_blinded_time_s": {"blue": 0.0, "red": 0.0},
         }
 
     def reset(
@@ -359,6 +370,8 @@ class EpisodeIsolatedV8Env(RMUC2027SentryEnv):
             sr = self.robots[f"{team}_sentry"]
             if sr.alive and sr.ammo <= 0 and self.fortress_reserve_ammo.get(team, 0) <= 0:
                 tel["sentry_zero_ammo_time_s"][team] += dt
+            if self.config.enable_dart_blindness and self.team_dart_blind_remaining_s.get(team, 0.0) > 0.0:
+                tel["dart_blinded_time_s"][team] += dt
 
     def extract_v8_telemetry(self) -> Dict[str, Any]:
         """Return compact per-episode V8 economy/combat/fortress/rune telemetry dictionary."""
@@ -420,6 +433,27 @@ class EpisodeIsolatedV8Env(RMUC2027SentryEnv):
             "red_large_rune_activations": int(tel["large_rune_activations"]["red"]),
             "blue_large_rune_buff_time_s": round(float(tel["large_rune_buff_time_s"]["blue"]), 3),
             "red_large_rune_buff_time_s": round(float(tel["large_rune_buff_time_s"]["red"]), 3),
+        }
+
+    def extract_v9_telemetry(self) -> Dict[str, Any]:
+        """Return compact per-episode V9 respawn, dart blindness, and NPC archetype telemetry."""
+        tel = self._telemetry
+        blue_respawns = sum(int(r.respawn_count) for r in self.robots.values() if r.team == "blue")
+        red_respawns = sum(int(r.respawn_count) for r in self.robots.values() if r.team == "red")
+        blue_dart_taken = int(self.team_dart_hits_taken.get("blue", 0))
+        red_dart_taken = int(self.team_dart_hits_taken.get("red", 0))
+        return {
+            "blue_respawns": blue_respawns,
+            "red_respawns": red_respawns,
+            "total_respawns": blue_respawns + red_respawns,
+            "blue_dart_hits_taken": blue_dart_taken,
+            "red_dart_hits_taken": red_dart_taken,
+            "blue_dart_hits_dealt": red_dart_taken,
+            "red_dart_hits_dealt": blue_dart_taken,
+            "blue_dart_blinded_s": round(float(tel["dart_blinded_time_s"]["blue"]), 3),
+            "red_dart_blinded_s": round(float(tel["dart_blinded_time_s"]["red"]), 3),
+            "blue_npc_archetype": str(self.team_npc_archetype.get("blue", "legacy_script")),
+            "red_npc_archetype": str(self.team_npc_archetype.get("red", "legacy_script")),
         }
 
 
@@ -718,10 +752,11 @@ def discover_v8_finalists(
     return discovered
 
 
-def discover_league_opponents() -> List[Dict[str, Any]]:
-    """Return all existing V2-V7 frozen league champions with metadata & SHA-256."""
+def discover_league_opponents(*, v9_realistic: bool = False) -> List[Dict[str, Any]]:
+    """Return all existing V2-V7 (or V2-V8 when v9_realistic=True) frozen league champions with metadata & SHA-256."""
     items: List[Dict[str, Any]] = []
-    for name, kind, path in LEAGUE_SPECS:
+    specs = (*LEAGUE_SPECS, V8_LEAGUE_SPEC) if v9_realistic else LEAGUE_SPECS
+    for name, kind, path in specs:
         if path.is_file():
             items.append(
                 {
@@ -738,16 +773,26 @@ def discover_league_opponents() -> List[Dict[str, Any]]:
 # Regime MatchConfig Factory
 # ---------------------------------------------------------------------------
 
-def make_regime_config(regime: str) -> MatchConfig:
+def make_regime_config(regime: str, *, v9_realistic: bool = False) -> MatchConfig:
+    factory = MatchConfig.v9_realistic if v9_realistic else MatchConfig.v8_realistic
     if regime == "nominal":
-        return MatchConfig.v8_realistic(domain_randomization=False, radar_comms_probability=1.0)
+        return factory(domain_randomization=False, radar_comms_probability=1.0)
     if regime == "dr":
-        return MatchConfig.v8_realistic(
+        return factory(
             domain_randomization=True, obs_noise_std=0.015, radar_comms_probability=1.0
         )
     if regime == "nocomms_0pct":
-        return MatchConfig.v8_realistic(domain_randomization=False, radar_comms_probability=0.0)
+        return factory(domain_randomization=False, radar_comms_probability=0.0)
     raise ValueError(f"Unknown regime: {regime!r}")
+
+
+def _cycle_v9_archetype_pair(ep_index: int) -> Tuple[str, str]:
+    """Deterministically cycle all 5 TEAM_ARCHETYPES across Blue & Red (Latin-square 25-pair cover)."""
+    n_arch = len(TEAM_ARCHETYPES)
+    return (
+        TEAM_ARCHETYPES[ep_index % n_arch],
+        TEAM_ARCHETYPES[(ep_index + ep_index // n_arch) % n_arch],
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -759,6 +804,8 @@ def collect_real_parity_observations(
     pt_adapter: SentryPolicyAdapter,
     total_samples: int,
     base_seed: int,
+    *,
+    v9_realistic: bool = False,
 ) -> Tuple[List[Tuple[str, str, np.ndarray, Dict[str, Any]]], Dict[str, int]]:
     """Collect real 131-dim observations across nominal / dr / nocomms_0pct (50% Blue / 50% Red)."""
     regimes = ("nominal", "dr", "nocomms_0pct")
@@ -771,7 +818,7 @@ def collect_real_parity_observations(
         quota = base_q + (1 if r_idx < rem else 0)
         blue_quota = (quota + 1) // 2
         red_quota = quota - blue_quota
-        cfg = make_regime_config(regime)
+        cfg = make_regime_config(regime, v9_realistic=v9_realistic)
         env = EpisodeIsolatedV8Env(
             arena=raw_arena, config=cfg, seed=base_seed + r_idx * 100, collect_telemetry=False
         )
@@ -782,6 +829,10 @@ def collect_real_parity_observations(
             while b_collected < blue_quota or r_collected < red_quota:
                 preset = PRESET_TACTIC_NAMES[(ep_k + r_idx) % len(PRESET_TACTIC_NAMES)]
                 style = OPPONENT_STYLES[(ep_k * 2 + r_idx) % len(OPPONENT_STYLES)]
+                if v9_realistic:
+                    b_arch, r_arch = _cycle_v9_archetype_pair(ep_k + r_idx)
+                    env.config.npc_archetype_blue = b_arch
+                    env.config.npc_archetype_red = r_arch
                 env._custom_semantic_queues["blue"] = None
                 env._custom_semantic_queues["red"] = None
                 env.set_semantic_queue("blue", build_preset_queue(preset, team="blue"))
@@ -829,8 +880,13 @@ def _run_parity_trajectory_episode(
     regime: str,
     seed: int,
     adapter: SentryPolicyAdapter,
+    *,
+    v9_realistic: bool = False,
+    arch_idx: int = 0,
 ) -> Dict[str, Any]:
-    cfg = make_regime_config(regime)
+    cfg = make_regime_config(regime, v9_realistic=v9_realistic)
+    if v9_realistic:
+        cfg.npc_archetype_blue, cfg.npc_archetype_red = _cycle_v9_archetype_pair(arch_idx)
     env = EpisodeIsolatedV8Env(arena=raw_arena, config=cfg, seed=seed, collect_telemetry=False)
     try:
         env._custom_semantic_queues["blue"] = None
@@ -868,6 +924,8 @@ def run_part_a_parity_gate(
     ts_path: Path,
     parity_samples: int,
     base_seed: int,
+    *,
+    v9_realistic: bool = False,
 ) -> Tuple[Dict[str, Any], List[Tuple[str, str, np.ndarray, Dict[str, Any]]]]:
     """Execute Part A: semantic schema check, numerical/adapter parity, and 3-regime trajectory parity."""
     pt_model, pt_meta = load_raw_hybrid_pt(pt_path)
@@ -885,7 +943,11 @@ def run_part_a_parity_gate(
         raise RuntimeError(f"Expected TorchScript hybrid model for --ts ({ts_path})")
 
     samples, sample_counts = collect_real_parity_observations(
-        raw_arena, pt_adapter_blue, total_samples=parity_samples, base_seed=base_seed
+        raw_arena,
+        pt_adapter_blue,
+        total_samples=parity_samples,
+        base_seed=base_seed,
+        v9_realistic=v9_realistic,
     )
 
     raw_max_logits = 0.0
@@ -944,8 +1006,12 @@ def run_part_a_parity_gate(
     all_traj_exact = True
     for idx, regime in enumerate(("nominal", "dr", "nocomms_0pct")):
         traj_seed = base_seed + 10_000 + idx
-        res_pt = _run_parity_trajectory_episode(raw_arena, regime, traj_seed, pt_adapter_blue)
-        res_ts = _run_parity_trajectory_episode(raw_arena, regime, traj_seed, ts_adapter_blue)
+        res_pt = _run_parity_trajectory_episode(
+            raw_arena, regime, traj_seed, pt_adapter_blue, v9_realistic=v9_realistic, arch_idx=idx
+        )
+        res_ts = _run_parity_trajectory_episode(
+            raw_arena, regime, traj_seed, ts_adapter_blue, v9_realistic=v9_realistic, arch_idx=idx
+        )
         checks = {
             "outcome": res_pt["outcome"] == res_ts["outcome"],
             "match_time_s": abs(res_pt["match_time_s"] - res_ts["match_time_s"]) <= TRAJ_FLOAT_TOL,
@@ -1032,11 +1098,17 @@ def run_single_episode(
     ep_seed: int,
     rep_idx: int,
     is_champion_self: bool = False,
+    v9_realistic: bool = False,
+    npc_archetype_pair: Optional[Tuple[str, str]] = None,
 ) -> Dict[str, Any]:
-    """Run one fully isolated V8 episode with candidate playing either `blue` or `red`."""
+    """Run one fully isolated episode with candidate playing either `blue` or `red`."""
     ep_rng = np.random.default_rng(ep_seed + 157)
     cand_team = side
     opp_team = "red" if side == "blue" else "blue"
+
+    if v9_realistic and npc_archetype_pair is not None:
+        env.config.npc_archetype_blue = npc_archetype_pair[0]
+        env.config.npc_archetype_red = npc_archetype_pair[1]
 
     # Reset both custom semantic queue slots explicitly to avoid cross-episode leakage.
     env._custom_semantic_queues["blue"] = None
@@ -1127,7 +1199,7 @@ def run_single_episode(
 
     telemetry = env.extract_v8_telemetry()
 
-    return {
+    rec: Dict[str, Any] = {
         "group": group,
         "regime": regime,
         "seed": int(ep_seed),
@@ -1167,13 +1239,16 @@ def run_single_episode(
         "restricted_zone_violations": int(env.restricted_zone_violations),
         "telemetry": telemetry,
     }
+    if v9_realistic:
+        rec["v9_telemetry"] = env.extract_v9_telemetry()
+    return rec
 
 
-def _aggregate_records(records: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
-    """Compute Wilson 95% CIs across strata plus metric & V8 telemetry means."""
+def _aggregate_records(records: Sequence[Dict[str, Any]], *, v9_realistic: bool = False) -> Dict[str, Any]:
+    """Compute Wilson 95% CIs across strata plus metric & V8/V9 telemetry means."""
     n = len(records)
     if n == 0:
-        return {
+        empty: Dict[str, Any] = {
             "episodes": 0,
             "combined": wilson_ci(0, 0),
             "blue": wilson_ci(0, 0),
@@ -1189,6 +1264,9 @@ def _aggregate_records(records: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
             "violations_max": 0,
             "v8_telemetry": {},
         }
+        if v9_realistic:
+            empty["v9_telemetry"] = {}
+        return empty
 
     wins = sum(1 for r in records if r["cand_outcome"] == 1)
     draws = sum(1 for r in records if r["cand_outcome"] == 0)
@@ -1258,7 +1336,7 @@ def _aggregate_records(records: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
     }
 
     viols = [int(r["restricted_zone_violations"]) for r in records]
-    return {
+    out: Dict[str, Any] = {
         "episodes": n,
         "combined": wilson_ci(wins, n),
         "blue": wilson_ci(sum(1 for r in blue_recs if r["cand_outcome"] == 1), len(blue_recs)),
@@ -1284,6 +1362,45 @@ def _aggregate_records(records: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
         "violations_max": int(max(viols)),
         "v8_telemetry": v8_tel,
     }
+    if v9_realistic:
+        v9_recs = [r for r in records if "v9_telemetry" in r]
+        if v9_recs:
+            def _cand_v9(r: Dict[str, Any], suffix: str) -> Any:
+                prefix = "blue_" if r["side"] == "blue" else "red_"
+                return r["v9_telemetry"][prefix + suffix]
+
+            def _opp_v9(r: Dict[str, Any], suffix: str) -> Any:
+                prefix = "red_" if r["side"] == "blue" else "blue_"
+                return r["v9_telemetry"][prefix + suffix]
+
+            cand_arch_map: Dict[str, List[Dict[str, Any]]] = {}
+            opp_arch_map: Dict[str, List[Dict[str, Any]]] = {}
+            for r in v9_recs:
+                cand_arch_map.setdefault(str(_cand_v9(r, "npc_archetype")), []).append(r)
+                opp_arch_map.setdefault(str(_opp_v9(r, "npc_archetype")), []).append(r)
+
+            out["v9_telemetry"] = {
+                "total_respawns_mean": round(float(np.mean([r["v9_telemetry"]["total_respawns"] for r in v9_recs])), 3),
+                "cand_respawns_mean": round(float(np.mean([float(_cand_v9(r, "respawns")) for r in v9_recs])), 3),
+                "opp_respawns_mean": round(float(np.mean([float(_opp_v9(r, "respawns")) for r in v9_recs])), 3),
+                "cand_dart_hits_taken_mean": round(float(np.mean([float(_cand_v9(r, "dart_hits_taken")) for r in v9_recs])), 3),
+                "cand_dart_hits_dealt_mean": round(float(np.mean([float(_cand_v9(r, "dart_hits_dealt")) for r in v9_recs])), 3),
+                "cand_dart_blinded_s_mean": round(float(np.mean([float(_cand_v9(r, "dart_blinded_s")) for r in v9_recs])), 3),
+                "opp_dart_blinded_s_mean": round(float(np.mean([float(_opp_v9(r, "dart_blinded_s")) for r in v9_recs])), 3),
+                "cand_npc_archetype_counts": {k: len(v) for k, v in sorted(cand_arch_map.items())},
+                "opp_npc_archetype_counts": {k: len(v) for k, v in sorted(opp_arch_map.items())},
+                "by_cand_npc_archetype": {
+                    k: wilson_ci(sum(1 for x in v if x["cand_outcome"] == 1), len(v))
+                    for k, v in sorted(cand_arch_map.items())
+                },
+                "by_opp_npc_archetype": {
+                    k: wilson_ci(sum(1 for x in v if x["cand_outcome"] == 1), len(v))
+                    for k, v in sorted(opp_arch_map.items())
+                },
+            }
+        else:
+            out["v9_telemetry"] = {}
+    return out
 
 
 def run_evaluation_group(
@@ -1298,9 +1415,10 @@ def run_evaluation_group(
     raw_arena: ArenaMap25D,
     cand_adapter: SentryPolicyAdapter,
     jsonl_path: Path,
+    v9_realistic: bool = False,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     """Run one evaluation group, stream JSONL records with fsync, and clean up RAM afterwards."""
-    cfg = make_regime_config(regime)
+    cfg = make_regime_config(regime, v9_realistic=v9_realistic)
     env = EpisodeIsolatedV8Env(arena=raw_arena, config=cfg, seed=group_seed_base, collect_telemetry=True)
     records: List[Dict[str, Any]] = []
     t0 = time.perf_counter()
@@ -1309,6 +1427,7 @@ def run_evaluation_group(
         with jsonl_path.open("x", encoding="utf-8", buffering=1) as jf:
             ep_local_blue = 0
             ep_local_red = 0
+            ep_arch_idx = 0
             for opp in opponents:
                 opp_name = str(opp["name"])
                 opp_kind = str(opp["kind"])
@@ -1331,6 +1450,9 @@ def run_evaluation_group(
                                     ep_seed = group_seed_base + 50_000 + ep_local_red
                                     ep_local_red += 1
 
+                                arch_pair = _cycle_v9_archetype_pair(ep_arch_idx) if v9_realistic else None
+                                ep_arch_idx += 1
+
                                 rec = run_single_episode(
                                     env,
                                     cand_adapter,
@@ -1346,6 +1468,8 @@ def run_evaluation_group(
                                     ep_seed=ep_seed,
                                     rep_idx=rep_i,
                                     is_champion_self=is_self,
+                                    v9_realistic=v9_realistic,
+                                    npc_archetype_pair=arch_pair,
                                 )
                                 jf.write(json.dumps(rec, ensure_ascii=False) + "\n")
                                 jf.flush()
@@ -1358,18 +1482,18 @@ def run_evaluation_group(
         gc.collect()
 
     elapsed_s = round(time.perf_counter() - t0, 2)
-    agg = _aggregate_records(records)
+    agg = _aggregate_records(records, v9_realistic=v9_realistic)
     agg["group"] = group_name
     agg["regime"] = regime
     agg["seed_block_start"] = int(group_seed_base)
     agg["elapsed_s"] = elapsed_s
 
-    # For V8 finalist groups, split peer-only (excluding is_champion_self) vs self-mirror.
+    # For stage finalist groups, split peer-only (excluding is_champion_self) vs self-mirror.
     if group_name.startswith("v8_finalists"):
         peer_recs = [r for r in records if not r.get("is_champion_self", False)]
         self_recs = [r for r in records if r.get("is_champion_self", False)]
-        agg["peers_only"] = _aggregate_records(peer_recs)
-        agg["self_mirror"] = _aggregate_records(self_recs)
+        agg["peers_only"] = _aggregate_records(peer_recs, v9_realistic=v9_realistic)
+        agg["self_mirror"] = _aggregate_records(self_recs, v9_realistic=v9_realistic)
 
     return records, agg
 
@@ -1448,6 +1572,8 @@ def collect_tracked_files(
     ts_path: Path,
     league_opps: Sequence[Dict[str, Any]],
     v8_finalists: Sequence[Dict[str, Any]],
+    *,
+    v9_realistic: bool = False,
 ) -> Dict[str, Dict[str, Path]]:
     """Collect categorized file paths for pre- and post-run SHA-256 integrity checks."""
     candidates: Dict[str, Path] = {
@@ -1458,12 +1584,15 @@ def collect_tracked_files(
     finalists: Dict[str, Path] = {item["name"]: Path(item["path"]).resolve() for item in v8_finalists}
 
     source_paths: List[Path] = sorted((ROOT / "src/rmuc2027_sim").rglob("*.py"))
-    for sp in (
+    extra_scripts: List[Path] = [
         Path(__file__).resolve(),
         ROOT / "scripts/train_v6_semantic.py",
         ROOT / "scripts/train_v7_semantic.py",
         ROOT / "scripts/train_v8_marathon.py",
-    ):
+    ]
+    if v9_realistic:
+        extra_scripts.append(ROOT / "scripts/train_v9_marathon.py")
+    for sp in extra_scripts:
         if sp.is_file():
             source_paths.append(sp.resolve())
     sources: Dict[str, Path] = {}
@@ -1533,6 +1662,9 @@ def verify_post_run_hashes(
 # ---------------------------------------------------------------------------
 
 def render_markdown_report(summary: Dict[str, Any], manifest: Dict[str, Any]) -> str:
+    is_v9 = bool(summary.get("v9_realistic", False))
+    ver_tag = "V9" if is_v9 else "V8"
+    league_label = "League V2–V8 All" if is_v9 else "League V2–V7 All"
     parity = summary["part_a_parity"]
     overall = summary["part_b_rollups"]["overall_non_self"]
     v8_peers = summary["part_b_rollups"]["v8_peers_all"]
@@ -1542,11 +1674,12 @@ def render_markdown_report(summary: Dict[str, Any], manifest: Dict[str, Any]) ->
     integrity = summary["integrity"]
 
     lines: List[str] = [
-        "# RMUC 2027 V8 Independent Acceptance Report",
+        f"# RMUC 2027 {ver_tag} Independent Acceptance Report",
         "",
         "## 1. Executive Summary & Provenance",
         "",
         f"- **Generated (UTC)**: `{summary['finished_at_utc']}` (elapsed `{summary['elapsed_s']:.1f}s`)",
+        f"- **Ruleset**: `{'MatchConfig.v9_realistic (5 NPC archetypes, respawn, dart blindness)' if is_v9 else 'MatchConfig.v8_realistic'}`",
         f"- **Mode**: `{'quick' if summary['quick_mode'] else 'full'}` | **Evaluated Artifact**: `{summary['eval_artifact']}`",
         f"- **Candidate `.pt`**: `{summary['candidate']['pt_path']}` (`sha256={summary['candidate']['pt_sha256'][:16]}...`)",
         f"- **Candidate `.ts.pt`**: `{summary['candidate']['ts_path']}` (`sha256={summary['candidate']['ts_sha256'][:16]}...`)",
@@ -1612,10 +1745,10 @@ def render_markdown_report(summary: Dict[str, Any], manifest: Dict[str, Any]) ->
 
     _add_row("**Overall (non-self)**", overall)
     _add_row("Scripted All", summary["part_b_rollups"]["scripted_all"])
-    _add_row("League V2–V7 All", summary["part_b_rollups"]["league_all"])
-    _add_row("V8 Stage Peers (excl. self)", v8_peers)
+    _add_row(league_label, summary["part_b_rollups"]["league_all"])
+    _add_row(f"{ver_tag} Stage Peers (excl. self)", v8_peers)
     if v8_self.get("episodes", 0) > 0:
-        _add_row("V8 Champion Self-Mirror", v8_self)
+        _add_row(f"{ver_tag} Champion Self-Mirror", v8_self)
     for gname, gdata in summary["part_b_groups"].items():
         if gname.startswith("v8_finalists") and "peers_only" in gdata:
             _add_row(f"`{gname}` (peers)", gdata["peers_only"])
@@ -1659,11 +1792,17 @@ def render_markdown_report(summary: Dict[str, Any], manifest: Dict[str, Any]) ->
     lines.append(f"| `red_sentry_can_cross_steps = False` | {_fmt_pct_ci(step_s.get('false', {}))} | — | — |")
 
     tel = overall.get("v8_telemetry", {})
+    v9_tel = overall.get("v9_telemetry", {}) if is_v9 else {}
     if tel:
+        sec4_title = (
+            "## 4. V9 Economy, Combat, Fortress, Base-Lob, Rune, Respawn, Dart & NPC Telemetry (Non-Self Mean)"
+            if is_v9
+            else "## 4. V8 Economy, Combat, Fortress, Base-Lob & Rune Telemetry (Non-Self Mean)"
+        )
         lines.extend(
             [
                 "",
-                "## 4. V8 Economy, Combat, Fortress, Base-Lob & Rune Telemetry (Non-Self Mean)",
+                sec4_title,
                 "",
                 "| Metric | Value |",
                 "|---|---:|",
@@ -1680,6 +1819,25 @@ def render_markdown_report(summary: Dict[str, Any], manifest: Dict[str, Any]) ->
                 f"| Candidate Small Rune Rate / Large Rune Activations (Buff s) | `{tel['cand_small_rune_activated_rate'] * 100.0:.1f}%` / `{tel['cand_large_rune_activations_mean']:.2f}` (`{tel['cand_large_rune_buff_time_s_mean']:.2f}s`) |",
             ]
         )
+        if v9_tel:
+            lines.extend(
+                [
+                    f"| Total Respawns (Cand / Opp) | `{v9_tel['total_respawns_mean']:.2f}` (`{v9_tel['cand_respawns_mean']:.2f}` / `{v9_tel['opp_respawns_mean']:.2f}`) |",
+                    f"| Dart Hits Taken / Dealt (Cand) | `{v9_tel['cand_dart_hits_taken_mean']:.2f}` / `{v9_tel['cand_dart_hits_dealt_mean']:.2f}` |",
+                    f"| Dart Blinded Time (Cand / Opp) | `{v9_tel['cand_dart_blinded_s_mean']:.2f}s` / `{v9_tel['opp_dart_blinded_s_mean']:.2f}s` |",
+                    "",
+                    "### V9 Human-Operator NPC Archetype Stratification (Non-Self)",
+                    "",
+                    "| NPC Archetype | Ally Archetype WR (95% CI) | Enemy Archetype WR (95% CI) |",
+                    "|---|---|---|",
+                ]
+            )
+            by_cand_arch = v9_tel.get("by_cand_npc_archetype", {})
+            by_opp_arch = v9_tel.get("by_opp_npc_archetype", {})
+            for arch in sorted(set(by_cand_arch.keys()) | set(by_opp_arch.keys())):
+                lines.append(
+                    f"| `{arch}` | {_fmt_pct_ci(by_cand_arch.get(arch, {}))} | {_fmt_pct_ci(by_opp_arch.get(arch, {}))} |"
+                )
 
     p_lat = lat["predict_action_and_offset"]
     i_lat = lat["infer"]
@@ -1713,13 +1871,33 @@ def render_markdown_report(summary: Dict[str, Any], manifest: Dict[str, Any]) ->
 
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="RMUC 2027 V8 Independent Single-Process Low-RAM Acceptance Harness",
+        description="RMUC 2027 V8/V9 Independent Single-Process Low-RAM Acceptance Harness",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
-    parser.add_argument("--pt", type=Path, default=DEFAULT_PT_PATH, help="Candidate PyTorch checkpoint (.pt)")
-    parser.add_argument("--ts", type=Path, default=DEFAULT_TS_PATH, help="Candidate TorchScript model (.ts.pt)")
-    parser.add_argument("--v8-root", type=Path, default=DEFAULT_V8_ROOT, help="V8 marathon root directory for stage finalist auto-discovery")
+    parser.add_argument(
+        "--pt",
+        type=Path,
+        default=None,
+        help="Candidate PyTorch checkpoint (.pt) [defaults to V8 best_model.pt, or V9 best_model.pt with --v9-realistic]",
+    )
+    parser.add_argument(
+        "--ts",
+        type=Path,
+        default=None,
+        help="Candidate TorchScript model (.ts.pt) [defaults to V8 .ts.pt, or V9 .ts.pt with --v9-realistic]",
+    )
+    parser.add_argument(
+        "--v8-root",
+        type=Path,
+        default=None,
+        help="Marathon root directory for stage finalist auto-discovery [defaults to outputs/v8_realistic_main, or outputs/v9_realistic_main with --v9-realistic]",
+    )
     parser.add_argument("--out", type=Path, required=True, help="Fresh output directory (refuses to overwrite existing manifest/summary)")
+    parser.add_argument(
+        "--v9-realistic",
+        action="store_true",
+        help="Evaluate under MatchConfig.v9_realistic (5 NPC archetypes cycled, respawn & dart telemetry, V8 111.03 champion in league roster)",
+    )
     parser.add_argument("--eval-artifact", choices=("ts", "pt"), default="ts", help="Artifact used for Part B evaluation and Part C latency")
     parser.add_argument("--base-seed", type=int, default=1_200_000, help="Base seed for disjoint Part A and Part B seed blocks")
     parser.add_argument("--reps-scripted", type=int, default=2, help="Repetitions per (style, preset, side) in scripted groups")
@@ -1752,9 +1930,14 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     if (out_dir / "manifest.json").exists() or (out_dir / "summary.json").exists():
         parser.error(f"Output directory already contains manifest.json or summary.json; use a fresh directory: {out_dir}")
 
-    pt_path = args.pt.expanduser().resolve()
-    ts_path = args.ts.expanduser().resolve()
-    v8_root = args.v8_root.expanduser().resolve()
+    v9_realistic: bool = bool(args.v9_realistic)
+    raw_pt = args.pt if args.pt is not None else (DEFAULT_V9_PT_PATH if v9_realistic else DEFAULT_PT_PATH)
+    raw_ts = args.ts if args.ts is not None else (DEFAULT_V9_TS_PATH if v9_realistic else DEFAULT_TS_PATH)
+    raw_root = args.v8_root if args.v8_root is not None else (DEFAULT_V9_ROOT if v9_realistic else DEFAULT_V8_ROOT)
+
+    pt_path = raw_pt.expanduser().resolve()
+    ts_path = raw_ts.expanduser().resolve()
+    v8_root = raw_root.expanduser().resolve()
     if not pt_path.is_file():
         parser.error(f"--pt file not found: {pt_path}")
     if not ts_path.is_file():
@@ -1796,14 +1979,15 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
 
     cand_pt_sha = sha256_file(pt_path)
     cand_ts_sha = sha256_file(ts_path)
-    league_opps_all = discover_league_opponents()
+    league_opps_all = discover_league_opponents(v9_realistic=v9_realistic)
     v8_finalists_all = discover_v8_finalists(v8_root, cand_pt_sha, args.extra_finalist)
 
     if args.quick:
-        # Select representative league subset (prefer v5_best + v7_best, fallback to first 2)
-        pref_lg = [x for x in league_opps_all if x["name"] in ("v5_best", "v7_best")]
+        # Select representative league subset (prefer v7_best + v8_best in V9 mode, v5_best + v7_best in V8 mode)
+        pref_names = ("v7_best", "v8_best") if v9_realistic else ("v5_best", "v7_best")
+        pref_lg = [x for x in league_opps_all if x["name"] in pref_names]
         league_opps = pref_lg if pref_lg else league_opps_all[:2]
-        # Select up to 2 V8 finalists (preferring non-self peers first)
+        # Select up to 2 stage finalists (preferring non-self peers first)
         peers_first = sorted(v8_finalists_all, key=lambda x: (1 if x["is_champion_self"] else 0, x["name"]))
         v8_finalists = peers_first[:2]
     else:
@@ -1819,7 +2003,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     started_at_utc = utc_now()
     t_run_start = time.perf_counter()
 
-    tracked_files = collect_tracked_files(pt_path, ts_path, league_opps, v8_finalists)
+    tracked_files = collect_tracked_files(pt_path, ts_path, league_opps, v8_finalists, v9_realistic=v9_realistic)
     pre_hashes = hash_tracked_files(tracked_files)
 
     manifest: Dict[str, Any] = {
@@ -1853,6 +2037,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             "extra_finalist": list(args.extra_finalist),
             "strict_parity": bool(args.strict_parity),
             "quick": bool(args.quick),
+            "v9_realistic": v9_realistic,
         },
         "episode_isolation": {
             "env_class": "EpisodeIsolatedV8Env",
@@ -1874,8 +2059,11 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             **{g: int(args.base_seed + off) for g, off in GROUP_SEED_OFFSETS.items()},
         },
         "match_configs": {
-            regime: asdict(make_regime_config(regime)) for regime in ("nominal", "dr", "nocomms_0pct")
+            regime: asdict(make_regime_config(regime, v9_realistic=v9_realistic))
+            for regime in ("nominal", "dr", "nocomms_0pct")
         },
+        "v9_realistic": v9_realistic,
+        "npc_archetypes_cycled": list(TEAM_ARCHETYPES) if v9_realistic else [],
         "league_opponents_selected": league_opps,
         "v8_finalists_selected": v8_finalists,
         "pre_run_sha256": pre_hashes,
@@ -1906,6 +2094,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             ts_path=ts_path,
             parity_samples=parity_samples,
             base_seed=int(args.base_seed),
+            v9_realistic=v9_realistic,
         )
         print(
             f"[Part A] passed={parity_report['passed']} "
@@ -1997,6 +2186,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                 raw_arena=raw_arena,
                 cand_adapter=cand_adapter,
                 jsonl_path=records_dir / f"{gname}.jsonl",
+                v9_realistic=v9_realistic,
             )
             all_records.extend(g_recs)
             group_summaries[gname] = g_agg
@@ -2043,11 +2233,11 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         v8_self_records = [r for r in all_records if r.get("is_champion_self", False)]
 
         rollups = {
-            "overall_non_self": _aggregate_records(non_self_records),
-            "scripted_all": _aggregate_records(scripted_records),
-            "league_all": _aggregate_records(league_records),
-            "v8_peers_all": _aggregate_records(v8_peer_records),
-            "v8_self_mirror": _aggregate_records(v8_self_records),
+            "overall_non_self": _aggregate_records(non_self_records, v9_realistic=v9_realistic),
+            "scripted_all": _aggregate_records(scripted_records, v9_realistic=v9_realistic),
+            "league_all": _aggregate_records(league_records, v9_realistic=v9_realistic),
+            "v8_peers_all": _aggregate_records(v8_peer_records, v9_realistic=v9_realistic),
+            "v8_self_mirror": _aggregate_records(v8_self_records, v9_realistic=v9_realistic),
         }
 
         # Post-run SHA-256 verification
@@ -2058,11 +2248,13 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         finished_at_utc = utc_now()
         elapsed_total = round(time.perf_counter() - t_run_start, 2)
         final_res = tracker.sample()
+        report_filename = "V9_INDEPENDENT_ACCEPTANCE_REPORT.md" if v9_realistic else "V8_INDEPENDENT_ACCEPTANCE_REPORT.md"
 
         summary: Dict[str, Any] = {
             "started_at_utc": started_at_utc,
             "finished_at_utc": finished_at_utc,
             "elapsed_s": elapsed_total,
+            "v9_realistic": v9_realistic,
             "quick_mode": bool(args.quick),
             "eval_artifact": args.eval_artifact,
             "candidate": {
@@ -2089,13 +2281,13 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                 "manifest": "manifest.json",
                 "status": "status.json",
                 "episode_records_dir": "episode_records/",
-                "report": "V8_INDEPENDENT_ACCEPTANCE_REPORT.md",
+                "report": report_filename,
             },
         }
         write_json_atomic(out_dir / "summary.json", summary)
 
         md_report = render_markdown_report(summary, manifest)
-        (out_dir / "V8_INDEPENDENT_ACCEPTANCE_REPORT.md").write_text(md_report, encoding="utf-8")
+        (out_dir / report_filename).write_text(md_report, encoding="utf-8")
 
         if not post_verif["all_unchanged"]:
             raise RuntimeError(
@@ -2119,7 +2311,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         print(
             f"[DONE] {len(all_records)} episodes complete in {elapsed_total:.1f}s | "
             f"parity={parity_report['passed']} viol={summary['total_violations']} "
-            f"peak_hwm={final_res['peak_vm_hwm_mib']}MiB -> {out_dir / 'V8_INDEPENDENT_ACCEPTANCE_REPORT.md'}",
+            f"peak_hwm={final_res['peak_vm_hwm_mib']}MiB -> {out_dir / report_filename}",
             flush=True,
         )
     except BaseException as exc:

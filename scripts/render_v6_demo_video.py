@@ -39,6 +39,7 @@ from rmuc2027_sim.env import (
     MatchConfig,
     RMUC2027SentryEnv,
     TacticalAction,
+    _assembly_core_point,
     _heavy_lob_spots,
     _objective_physical_center,
     load_default_arena,
@@ -303,6 +304,7 @@ def render_demo(
     ffmpeg: str,
     fps: int = 25,
     v8_physics: bool = False,
+    v9_realistic: bool = False,
     speed: int = 1,
     preset: str = "central_control",
     comms: str = "auto",
@@ -313,10 +315,19 @@ def render_demo(
         raise ValueError(f"Unknown preset {preset!r}. Expected one of {PRESET_TACTIC_NAMES}.")
     if comms not in ("auto", "on", "off"):
         raise ValueError(f"Unknown comms mode {comms!r}. Expected 'auto', 'on', or 'off'.")
+    if v9_realistic:
+        v8_physics = True
 
     arena = load_default_arena()
     assert isinstance(arena, ArenaMap25D)
-    if v8_physics:
+    if v9_realistic:
+        v9_overrides: Dict[str, Any] = {"domain_randomization": False}
+        if comms == "on":
+            v9_overrides["radar_comms_probability"] = 1.0
+        elif comms == "off":
+            v9_overrides["radar_comms_probability"] = 0.0
+        cfg = MatchConfig.v9_realistic(**v9_overrides)
+    elif v8_physics:
         v8_overrides: Dict[str, Any] = {"domain_randomization": False}
         if comms == "on":
             v8_overrides["radar_comms_probability"] = 1.0
@@ -383,6 +394,13 @@ def render_demo(
                         "posture": r.posture.name.lower(),
                         "locked": r.locked_target_id,
                         "fire_block": r.fire_block_reason,
+                        "weakened": bool(r.weakened),
+                        "respawn_pct": (
+                            min(1.0, float(r.respawn_progress_s) / max(1.0, float(r.respawn_required_s)))
+                            if (not r.alive and r.respawn_required_s > 0.0)
+                            else 0.0
+                        ),
+                        "invuln": bool(env._is_robot_invulnerable(r)),
                     }
                     for rid, r in env.robots.items()
                 },
@@ -436,6 +454,10 @@ def render_demo(
                 "r_42mm": int(env.team_42mm_bought["red"]),
                 "b_asm": int(env.robots["blue_hero_engineer"].assembly_level),
                 "r_asm": int(env.robots["red_hero_engineer"].assembly_level),
+                "b_blind": float(env.team_dart_blind_remaining_s.get("blue", 0.0)),
+                "r_blind": float(env.team_dart_blind_remaining_s.get("red", 0.0)),
+                "b_arch": str(env.team_npc_archetype.get("blue", "legacy_script")),
+                "r_arch": str(env.team_npc_archetype.get("red", "legacy_script")),
                 "viol": int(env.restricted_zone_violations),
                 "hits": hits,
                 "events": list(event_log[-6:]),
@@ -444,6 +466,8 @@ def render_demo(
 
     def wrapped_substep(dt: float) -> None:
         pre_hp = {rid: r.hp for rid, r in env.robots.items()}
+        pre_alive = {rid: bool(r.alive) for rid, r in env.robots.items()}
+        pre_dart_n = len(env.dart_events)
         pre_outpost_b, pre_outpost_r = env.blue_outpost_hp, env.red_outpost_hp
         pre_base_b, pre_base_r = env.blue_base_hp, env.red_base_hp
         pre_rune_b = env.rune_activated["blue"]
@@ -539,6 +563,15 @@ def render_demo(
             if pre_hp[rid] > 0.0 and not r.alive:
                 label = rid.replace("blue_", "蓝").replace("red_", "红").replace("sentry", "哨兵").replace("hero_engineer", "重装").replace("standard_2", "2号步兵").replace("standard", "1号步兵")
                 event_log.append((env.match_time_s, f"击毁：{label} 阵亡"))
+            if (not pre_alive[rid]) and r.alive:
+                label = rid.replace("blue_", "蓝").replace("red_", "红").replace("sentry", "哨兵").replace("hero_engineer", "重装").replace("standard_2", "2号步兵").replace("standard", "1号步兵")
+                event_log.append((env.match_time_s, f"复活：{label} 读条完成(虚弱返补给)"))
+        if len(env.dart_events) > pre_dart_n:
+            for dev in env.dart_events[pre_dart_n:]:
+                victim_zh = "蓝方" if dev.get("victim") == "blue" else "红方"
+                blind_s = float(dev.get("blind_s", 0.0))
+                target_kind = str(dev.get("target_kind", "unknown"))
+                event_log.append((env.match_time_s, f"⚡ 飞镖命中：{victim_zh}致盲 {blind_s:.0f}s ({target_kind})"))
         if env.robots["blue_hero_engineer"].assembly_level > pre_asm_b:
             event_log.append((env.match_time_s, f"蓝重装升至 L{env.robots['blue_hero_engineer'].assembly_level}"))
         if env.robots["red_hero_engineer"].assembly_level > pre_asm_r:
@@ -601,7 +634,7 @@ def render_demo(
             outcome = _decide_outcome(env)
             won_blue = outcome > 0
             if outcome > 0:
-                winner = "蓝方 V8 获胜" if v8_physics else "蓝方 V6 获胜"
+                winner = "蓝方 V9 获胜" if v9_realistic else ("蓝方 V8 获胜" if v8_physics else "蓝方 V6 获胜")
             elif outcome < 0:
                 winner = "红方获胜"
             else:
@@ -707,15 +740,20 @@ def render_demo(
         draw.rectangle([0, 0, W, 80], fill=(20, 29, 39))
         draw.line([0, 80, W, 80], fill=(44, 60, 76), width=2)
         default_title = (
-            "RMUC 2027 V8 冠军策略演示 · 语义队列 → 混合点位控制 → 完整真实物理与经济规则"
-            if v8_physics
-            else "RMUC 2027 哨兵 V6 分层决策演示 · 雷达语义队列 → RL 模型 → 点位控制"
+            "RMUC 2027 V9 拟人全规则演示 · 复活/飞镖致盲/R57装配禁区/效用AI"
+            if v9_realistic
+            else (
+                "RMUC 2027 V8 冠军策略演示 · 语义队列 → 混合点位控制 → 完整真实物理与经济规则"
+                if v8_physics
+                else "RMUC 2027 哨兵 V6 分层决策演示 · 雷达语义队列 → RL 模型 → 点位控制"
+            )
         )
         title_str = title if title else default_title
         draw.text((24, 16), title_str, fill=(235, 244, 252), font=f_title)
         preset_zh = PRESET_ZH.get(preset, preset)
+        arch_suffix = f" · AI:{fr['b_arch']}/{fr['r_arch']}" if v9_realistic else ""
         sub_str = (
-            f"蓝方: {Path(model_path).stem}  vs  红方: {resolved_opp_label}  |  战术:{preset_zh} · 通信:{'有雷达' if fr['b_comms'] else '无通信(6.5m本地)'} · 吊射:{'B'+str(fr['b_lob_idx']+1) if fr['b_lob'] else '前线'}/{'R'+str(fr['r_lob_idx']+1) if fr['r_lob'] else '前线'} · 种子 {seed}"
+            f"蓝方: {Path(model_path).stem}  vs  红方: {resolved_opp_label}  |  战术:{preset_zh} · 通信:{'有雷达' if fr['b_comms'] else '无通信(6.5m本地)'} · 吊射:{'B'+str(fr['b_lob_idx']+1) if fr['b_lob'] else '前线'}/{'R'+str(fr['r_lob_idx']+1) if fr['r_lob'] else '前线'}{arch_suffix} · 种子 {seed}"
             if v8_physics
             else f"蓝方: V6 语义分层模型 (131维+点位偏移)   vs   红方: {resolved_opp_label}   |   战术:{preset_zh} · 双步兵 · 开局打符 · 6.5m统一射程 · 种子 {seed}"
         )
@@ -741,6 +779,24 @@ def render_demo(
                     lx, ly = to_map_px(*pt_l)
                     mdraw.ellipse([lx - 9, ly - 9, lx + 9, ly + 9], outline=(245, 215, 75), width=2)
                     mdraw.text((lx + 11, ly - 8), f"{prefix}{idx_l+1}", fill=col_l, font=f_small)
+        if v9_realistic:
+            asm_rad_m = float(getattr(cfg, "restricted_assembly_radius_m", 1.15))
+            asm_rx = max(8, int(round(asm_rad_m * scale_x)))
+            asm_ry = max(8, int(round(asm_rad_m * scale_y)))
+            for team_a, a_lbl, tint_col in (
+                ("blue", "蓝R57装配禁区", (110, 188, 255)),
+                ("red", "红R57装配禁区", (255, 130, 118)),
+            ):
+                ax, ay = to_map_px(*_assembly_core_point(env.arena, team_a))
+                bbox_a = [ax - asm_rx, ay - asm_ry, ax + asm_rx, ay + asm_ry]
+                # Subtle dashed amber/team-tinted R57 restricted zone ring
+                for deg in range(0, 360, 24):
+                    mdraw.arc(bbox_a, deg, deg + 13, fill=(240, 178, 70), width=2)
+                inner_bbox = [ax - asm_rx + 3, ay - asm_ry + 3, ax + asm_rx - 3, ay + asm_ry - 3]
+                for deg in range(12, 372, 30):
+                    mdraw.arc(inner_bbox, deg, deg + 12, fill=tint_col, width=1)
+                tw_a = int(mdraw.textlength(a_lbl, font=f_small))
+                mdraw.text((ax - tw_a // 2, ay + asm_ry + 3), a_lbl, fill=(235, 186, 92), font=f_small)
 
         # Draw opening rune points
         for team_r, rpt, prog, act, col in (
@@ -875,6 +931,23 @@ def render_demo(
             col = ((64, 165, 255) if is_blue else (255, 96, 96)) if r["alive"] else (85, 96, 110)
             outline = (240, 250, 255) if is_sentry and r["alive"] else (20, 28, 36)
             mdraw.ellipse([px - rad, py - rad, px + rad, py + rad], fill=col, outline=outline, width=2)
+            if v9_realistic:
+                if (not r["alive"]) and (not is_sentry) and r.get("respawn_pct", 0.0) > 0.0:
+                    rp = min(1.0, float(r["respawn_pct"]))
+                    mdraw.ellipse([px - rad - 5, py - rad - 5, px + rad + 5, py + rad + 5], outline=(62, 78, 94), width=2)
+                    mdraw.arc(
+                        [px - rad - 5, py - rad - 5, px + rad + 5, py + rad + 5],
+                        -90,
+                        -90 + int(360 * rp),
+                        fill=(92, 225, 184),
+                        width=3,
+                    )
+                if r["alive"] and r.get("invuln", False):
+                    mdraw.ellipse(
+                        [px - rad - 3, py - rad - 3, px + rad + 3, py + rad + 3],
+                        outline=(248, 252, 255),
+                        width=2,
+                    )
             if r["alive"] and (
                 (is_blue and (fr["b_rune_rem"] > 0 or fr["b_lrune_rem"] > 0))
                 or ((not is_blue) and (fr["r_rune_rem"] > 0 or fr["r_lrune_rem"] > 0))
@@ -889,6 +962,24 @@ def render_demo(
                 mdraw.rectangle([bx0, by0, bx0 + int(bw * frac_hp), by0 + 5], fill=(92, 225, 184) if is_blue else (255, 118, 118))
             short = rid.replace("blue_", "蓝").replace("red_", "红").replace("sentry", "哨").replace("hero_engineer", "重").replace("standard_2", "步2").replace("standard", "步1")
             mdraw.text((px + rad + 4, py - 9), short, fill=(225, 236, 246) if r["alive"] else (120, 130, 142), font=f_small)
+            if v9_realistic and r["alive"] and r.get("weakened", False):
+                sw = int(mdraw.textlength(short, font=f_small))
+                mdraw.text((px + rad + 6 + sw, py - 9), "[虚]", fill=(165, 176, 190), font=f_small)
+
+        if v9_realistic and (fr["b_blind"] > 0.0 or fr["r_blind"] > 0.0):
+            blind_pills: List[Tuple[str, Tuple[int, int, int], Tuple[int, int, int]]] = []
+            if fr["b_blind"] > 0.0:
+                blind_pills.append((f"⚡ 蓝方致盲 {fr['b_blind']:.1f}s", (24, 38, 60), (110, 195, 255)))
+            if fr["r_blind"] > 0.0:
+                blind_pills.append((f"⚡ 红方致盲 {fr['r_blind']:.1f}s", (58, 24, 28), (255, 128, 120)))
+            pill_widths = [int(mdraw.textlength(t_p, font=f_body)) + 26 for t_p, _, _ in blind_pills]
+            gap_p = 12
+            total_pw = sum(pill_widths) + gap_p * (len(pill_widths) - 1)
+            cur_px = (MAP_W - total_pw) // 2
+            for (t_p, bg_p, bd_p), pw in zip(blind_pills, pill_widths):
+                mdraw.rounded_rectangle([cur_px, 10, cur_px + pw, 38], radius=14, fill=bg_p, outline=bd_p, width=2)
+                mdraw.text((cur_px + 13, 14), t_p, fill=(255, 224, 118), font=f_body)
+                cur_px += pw + gap_p
 
         canvas.paste(map_layer, (MAP_X, MAP_Y))
         draw.rectangle([MAP_X, MAP_Y, MAP_X + MAP_W, MAP_Y + MAP_H], outline=(64, 86, 108), width=2)
@@ -1013,9 +1104,9 @@ def render_demo(
         r_base_tag, r_base_tcol = _base_tag(fr["r_base"], fr["r_outpost_full"], fr["r_base_open"])
         ammo_col = (148, 218, 205)
 
-        # Clean 2-column HP bar grid with compact V8 ammo/phase/status tags
+        # Clean 2-column HP bar grid with compact V8/V9 ammo/phase/status tags
         bars_grid = [
-            ("蓝哨兵(V8)" if v8_physics else "蓝哨兵(V6)", b_s["hp"], b_s["max_hp"], True, f"弹{b_s['ammo']}" if v8_physics else "", ammo_col),
+            ("蓝哨兵(V9)" if v9_realistic else ("蓝哨兵(V8)" if v8_physics else "蓝哨兵(V6)"), b_s["hp"], b_s["max_hp"], True, f"弹{b_s['ammo']}" if v8_physics else "", ammo_col),
             ("红哨兵", r_s["hp"], r_s["max_hp"], False, f"弹{r_s['ammo']}" if v8_physics else "", ammo_col),
             ("蓝重装", b_he["hp"], b_he["max_hp"], True, _heavy_tag(b_he, fr["b_asm"]) if v8_physics else f"L{fr['b_asm']}", (255, 214, 102)),
             ("红重装", r_he["hp"], r_he["max_hp"], False, _heavy_tag(r_he, fr["r_asm"]) if v8_physics else f"L{fr['r_asm']}", (255, 214, 102)),
@@ -1074,7 +1165,7 @@ def render_demo(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Render 1080p 25fps V6/V8 Semantic-Queue Demo Video")
+    parser = argparse.ArgumentParser(description="Render 1080p 25fps V6/V8/V9 Semantic-Queue Demo Video")
     parser.add_argument("--model", type=str, default=str(ROOT / "outputs/v6_semantic_main/sentry_policy_2027_v6_semantic.ts.pt"))
     parser.add_argument(
         "--opponent",
@@ -1087,6 +1178,11 @@ def main() -> None:
     parser.add_argument("--desktop-copy", type=str, default="", help="Optional path to copy rendered MP4 (empty = disabled)")
     parser.add_argument("--ffmpeg", type=str, default=None)
     parser.add_argument("--v8-physics", action="store_true", help="Enable full V8 realistic physics rules")
+    parser.add_argument(
+        "--v9-realistic",
+        action="store_true",
+        help="Enable full V9 realistic human-operator & complete rulebook simulation (implies --v8-physics)",
+    )
     parser.add_argument("--speed", type=int, default=1, help="Playback speed multiplier (1 or 2)")
     parser.add_argument(
         "--preset",
@@ -1116,7 +1212,8 @@ def main() -> None:
         out_mp4,
         preview_dir,
         ffmpeg,
-        v8_physics=args.v8_physics,
+        v8_physics=args.v8_physics or args.v9_realistic,
+        v9_realistic=args.v9_realistic,
         speed=args.speed,
         preset=args.preset,
         comms=args.comms,

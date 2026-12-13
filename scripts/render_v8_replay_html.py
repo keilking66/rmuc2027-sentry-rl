@@ -48,6 +48,7 @@ from rmuc2027_sim.env import (
     MatchConfig,
     RMUC2027SentryEnv,
     TacticalAction,
+    _assembly_core_point,
     _heavy_lob_spots,
     _objective_physical_center,
     load_default_arena,
@@ -376,8 +377,9 @@ def run_v8_replay(
     seed: int,
     max_steps: int,
     title: Optional[str],
+    v9_realistic: bool = False,
 ) -> Dict[str, Any]:
-    """Run one deterministic V8 realistic episode and collect all replay telemetry."""
+    """Run one deterministic V8/V9 realistic episode and collect all replay telemetry."""
     if comms_mode == "on":
         comms_prob = 1.0
     elif comms_mode == "off":
@@ -386,10 +388,16 @@ def run_v8_replay(
         comms_prob = 0.80
 
     opp_fn, opp_label, opp_is_hybrid = build_opponent(opponent_spec, opp_label_override)
-    cfg = MatchConfig.v8_realistic(
-        domain_randomization=False,
-        radar_comms_probability=comms_prob,
-    )
+    if v9_realistic:
+        cfg = MatchConfig.v9_realistic(
+            domain_randomization=False,
+            radar_comms_probability=comms_prob,
+        )
+    else:
+        cfg = MatchConfig.v8_realistic(
+            domain_randomization=False,
+            radar_comms_probability=comms_prob,
+        )
     raw_arena = load_default_arena()
     env = RMUC2027SentryEnv(arena=raw_arena, config=cfg, opponent_policy=opp_fn, seed=seed)
     adapter = SentryPolicyAdapter(
@@ -437,6 +445,7 @@ def run_v8_replay(
     def wrapped_substep(dt: float) -> None:
         pre_hp = {rid: float(r.hp) for rid, r in env.robots.items()}
         pre_alive = {rid: bool(r.alive) for rid, r in env.robots.items()}
+        pre_dart_n = len(env.dart_events)
         pre_outpost_b, pre_outpost_r = float(env.blue_outpost_hp), float(env.red_outpost_hp)
         pre_base_b, pre_base_r = float(env.blue_base_hp), float(env.red_base_hp)
         pre_rune_b, pre_rune_r = bool(env.rune_activated["blue"]), bool(env.rune_activated["red"])
@@ -559,6 +568,16 @@ def run_v8_replay(
                         "detail": f"坐标 ({r.x:.1f}, {r.y:.1f})m",
                     }
                 )
+            if (not pre_alive[rid]) and r.alive:
+                step_events_acc.append(
+                    {
+                        "t": t_now,
+                        "kind": "respawn",
+                        "team": r.team,
+                        "label": f"{ROBOT_ZH.get(rid, rid)} 复活",
+                        "detail": "读条完成（虚弱状态返补给清除，获临时无敌）",
+                    }
+                )
 
         # 4) Heavy assembly level up & combat phase unlock
         for team, t_zh in (("blue", "蓝方"), ("red", "红方")):
@@ -642,6 +661,26 @@ def run_v8_replay(
                     }
                 )
 
+        # 7) V9 Dart hits & operator blindness
+        if len(env.dart_events) > pre_dart_n:
+            for dev in env.dart_events[pre_dart_n:]:
+                victim = str(dev.get("victim", "blue"))
+                shooter = str(dev.get("shooter", "red" if victim == "blue" else "blue"))
+                v_zh = "蓝方" if victim == "blue" else "红方"
+                tkind = str(dev.get("target_kind", "unknown"))
+                blind_s = float(dev.get("blind_s", 0.0))
+                shock = float(dev.get("hp_shock_ratio", 0.0))
+                shock_txt = f" · 全队-{shock * 100:.0f}%血震荡" if shock > 0.0 else ""
+                step_events_acc.append(
+                    {
+                        "t": t_now,
+                        "kind": "dart_hit",
+                        "team": shooter,
+                        "label": f"⚡ 飞镖命中：{v_zh}致盲 {blind_s:.0f}s",
+                        "detail": f"目标 {tkind} · 第{int(dev.get('hit_idx', 1))}发命中{shock_txt}",
+                    }
+                )
+
     env._physics_substep = wrapped_substep  # type: ignore[method-assign]
 
     obs, info = env.reset(seed=seed)
@@ -690,6 +729,13 @@ def run_v8_replay(
                 "ammo": int(r.ammo),
                 "mammo": int(r.max_ammo),
                 "prem": int(r.pending_remote_ammo),
+                "weak": bool(r.weakened),
+                "resp_p": (
+                    round(min(1.0, float(r.respawn_progress_s) / max(1.0, float(r.respawn_required_s))), 3)
+                    if (not r.alive and r.respawn_required_s > 0.0)
+                    else 0.0
+                ),
+                "invuln": bool(env._is_robot_invulnerable(r)),
             }
             if r.role == "sentry":
                 entry["posture"] = r.posture.name
@@ -777,6 +823,12 @@ def run_v8_replay(
                 "r_42": int(env.team_42mm_bought.get("red", 0)),
                 "b_lidx": int(env.team_heavy_lob_spot_idx.get("blue", 0)),
                 "r_lidx": int(env.team_heavy_lob_spot_idx.get("red", 0)),
+            },
+            "dart": {
+                "b_blind": round(float(env.team_dart_blind_remaining_s.get("blue", 0.0)), 2),
+                "r_blind": round(float(env.team_dart_blind_remaining_s.get("red", 0.0)), 2),
+                "b_hits": int(env.team_dart_hits_taken.get("blue", 0)),
+                "r_hits": int(env.team_dart_hits_taken.get("red", 0)),
             },
             "robots": robots_dict,
             "hits": hits,
@@ -907,6 +959,12 @@ def run_v8_replay(
             "blue": [round(float(v), 3) for v in env._opening_rune_point("blue")],
             "red": [round(float(v), 3) for v in env._opening_rune_point("red")],
         },
+        "assembly_zones": {
+            "enabled": bool(cfg.enable_assembly_restricted_zone),
+            "radius_m": round(float(cfg.restricted_assembly_radius_m), 3),
+            "blue": [round(float(v), 3) for v in _assembly_core_point(arena, "blue")],
+            "red": [round(float(v), 3) for v in _assembly_core_point(arena, "red")],
+        },
         "caps": {
             "outpost_hp": float(cfg.outpost_max_hp),
             "base_hp": float(cfg.base_max_hp),
@@ -920,8 +978,18 @@ def run_v8_replay(
         },
     }
 
+    default_title = (
+        "RMUC 2027 V9 拟人全规则 · 复活/飞镖致盲/R57装配禁区/效用AI · 交互式赛场回放"
+        if v9_realistic
+        else "RMUC 2027 V8 真实物理与经济系统 · 交互式赛场回放"
+    )
     return {
-        "title": title or "RMUC 2027 V8 真实物理与经济系统 · 交互式赛场回放",
+        "title": title or default_title,
+        "v9_realistic": bool(v9_realistic),
+        "archetypes": {
+            "blue": str(env.team_npc_archetype.get("blue", "legacy_script")),
+            "red": str(env.team_npc_archetype.get("red", "legacy_script")),
+        },
         "model_name": model_path.name,
         "opponent_spec": opponent_spec,
         "opponent_label": opp_label,
@@ -992,6 +1060,7 @@ button:hover,select:hover{border-color:var(--mint);background:#223244}
 .pill.blue{color:#8cc8ff;border-color:rgba(78,168,255,.45);background:rgba(78,168,255,.12)}
 .pill.red{color:#ff9c9c;border-color:rgba(255,107,107,.45);background:rgba(255,107,107,.12)}
 .pill.purple{color:#d8b4fe;border-color:rgba(192,132,252,.45);background:rgba(192,132,252,.12)}
+.pill.dart{color:#ffe076;border-color:rgba(251,191,36,.75);background:rgba(245,158,11,.22)}
 
 .scrub-wrap{position:relative;margin-top:10px;padding-bottom:8px}
 input[type=range]{width:100%;accent-color:var(--mint);cursor:pointer;margin:0}
@@ -1032,7 +1101,7 @@ canvas{width:100%;height:auto;background:#0a1017;border:1px solid var(--line2);b
 .mini-card{background:var(--card);border:1px solid var(--line);border-radius:9px;padding:8px 10px}
 .bar-bg{height:6px;background:#1d2a38;border-radius:4px;overflow:hidden;margin-top:5px}
 .bar-fg{height:100%;border-radius:4px;transition:width .08s linear}
-.bar-b{background:var(--blue)}.bar-r{background:var(--red)}.bar-g{background:var(--gold)}.bar-m{background:var(--mint)}.bar-p{background:var(--purple)}
+.bar-b{background:var(--blue)}.bar-r{background:var(--red)}.bar-g{background:var(--gold)}.bar-m{background:var(--mint)}.bar-p{background:var(--purple)}.bar-c{background:#38bdf8}
 
 .unit-grid{display:grid;grid-template-columns:1fr 1fr;gap:8px}
 .unit-card{background:var(--card);border:1px solid var(--line);border-radius:9px;padding:8px 10px}
@@ -1046,6 +1115,9 @@ canvas{width:100%;height:auto;background:#0a1017;border:1px solid var(--line2);b
 .tag.combat{color:var(--orange);border-color:rgba(255,140,43,.5)}
 .tag.mount{color:var(--gold);border-color:rgba(255,209,102,.5)}
 .tag.mine{color:#8cc8ff}
+.tag.weak{color:#94a3b8;border-color:rgba(148,163,184,.5);background:rgba(100,116,139,.18)}
+.tag.invuln{color:#f8fafc;border-color:rgba(248,250,252,.75);background:rgba(248,250,252,.14)}
+.tag.resp{color:#7dd3fc;border-color:rgba(56,189,248,.55);background:rgba(56,189,248,.14)}
 
 .queue-list{display:flex;flex-direction:column;gap:6px;max-height:290px;overflow:auto}
 .task{display:flex;align-items:center;gap:9px;padding:8px 10px;border:1px solid var(--line);border-radius:9px;background:var(--card)}
@@ -1074,6 +1146,8 @@ canvas{width:100%;height:auto;background:#0a1017;border:1px solid var(--line2);b
 .k-heavy_level_up,.k-heavy_combat{background:rgba(78,168,255,.18);color:#8cc8ff}
 .k-small_rune,.k-large_rune{background:rgba(192,132,252,.2);color:#e0baff}
 .k-base_bloom{background:rgba(255,209,102,.24);color:var(--gold)}
+.k-dart_hit{background:rgba(251,191,36,.24);color:#fde047}
+.k-respawn{background:rgba(56,189,248,.22);color:#7dd3fc}
 .k-match_end{background:rgba(255,255,255,.14);color:#fff}
 </style>
 </head>
@@ -1081,7 +1155,7 @@ canvas{width:100%;height:auto;background:#0a1017;border:1px solid var(--line2);b
 <div class="wrap">
   <header>
     <div>
-      <div class="kicker">RMUC 2027 V8 Realistic Physics &amp; Gold Economy · Real 2.5D CAD Replay</div>
+      <div class="kicker" id="kicker">RMUC 2027 V8 Realistic Physics &amp; Gold Economy · Real 2.5D CAD Replay</div>
       <h1 id="title"></h1>
       <small id="meta" class="mono"></small>
     </div>
@@ -1109,6 +1183,8 @@ canvas{width:100%;height:auto;background:#0a1017;border:1px solid var(--line2);b
         </select>
       </div>
       <div class="btn-group">
+        <span id="dartBadgeB" class="pill" style="display:none"></span>
+        <span id="dartBadgeR" class="pill" style="display:none"></span>
         <span id="commsBadge" class="pill"></span>
         <span id="cmdBadge" class="pill"></span>
         <span id="accBadge" class="pill"></span>
@@ -1139,12 +1215,15 @@ canvas{width:100%;height:auto;background:#0a1017;border:1px solid var(--line2);b
           <span class="lg"><span class="dot" style="border:2px solid #ff9b73;background:transparent"></span>进攻姿态</span>
           <span class="lg"><span class="dot" style="border:2px solid #5ce1b8;background:transparent"></span>防御姿态</span>
           <span class="lg"><span class="dot" style="border:2px solid #ffd166;background:transparent"></span>台阶/吊射点/开花</span>
+          <span class="lg v9-only" style="display:none"><span class="dot" style="border:2px dashed #fbbf24;background:rgba(255,190,60,.14)"></span>R57装配禁区</span>
+          <span class="lg v9-only" style="display:none"><span class="dot" style="border:2px solid #f8fafc;background:transparent"></span>无敌护盾</span>
+          <span class="lg v9-only" style="display:none"><span class="dot" style="border:2px solid #38bdf8;background:transparent"></span>复活读条</span>
         </div>
       </section>
 
       <section>
         <div class="sec-head">
-          <h2>V8 金币经济与重装装配进度（蓝 vs 红）</h2>
+          <h2 id="econTitle">V8 金币经济与重装装配进度（蓝 vs 红）</h2>
           <small class="mono" id="econSub"></small>
         </div>
         <div class="econ-grid" id="econGrid"></div>
@@ -1185,6 +1264,7 @@ canvas{width:100%;height:auto;background:#0a1017;border:1px solid var(--line2);b
             <button data-f="queue">队列</button>
             <button data-f="combat">击毁/建筑</button>
             <button data-f="v8">重装/符/开花</button>
+            <button data-f="v9" id="v9FilterBtn" style="display:none">飞镖/复活</button>
           </div>
         </div>
         <div class="events" id="events"></div>
@@ -1218,8 +1298,17 @@ function shortRobotName(rid) {
 }
 
 // Header & static metadata
+if (DATA.v9_realistic) {
+  $('kicker').textContent = 'RMUC 2027 V9 Human-Operator & Complete Rulebook · Real 2.5D CAD Replay';
+  $('econTitle').textContent = 'V9 金币经济 · 重装装配 · 效用AI（蓝 vs 红）';
+  $('v9FilterBtn').style.display = '';
+  document.querySelectorAll('.v9-only').forEach(el => { el.style.display = ''; });
+}
 $('title').textContent = DATA.title;
-$('meta').textContent = `模型: ${DATA.model_name} · 对手: ${DATA.opponent_label} · 预设: ${DATA.preset_zh} (${DATA.preset}) · 种子: ${DATA.seed} · 帧数: ${frames.length}`;
+const archMeta = (DATA.v9_realistic && DATA.archetypes)
+  ? ` · AI: 蓝[${DATA.archetypes.blue}]/红[${DATA.archetypes.red}]`
+  : '';
+$('meta').textContent = `模型: ${DATA.model_name} · 对手: ${DATA.opponent_label} · 预设: ${DATA.preset_zh} (${DATA.preset})${archMeta} · 种子: ${DATA.seed} · 帧数: ${frames.length}`;
 $('dur').textContent = `/ ${fmtClock(DATA.duration_s)} (${DATA.duration_s.toFixed(1)}s)`;
 $('seek').max = Math.max(0, frames.length - 1);
 
@@ -1230,14 +1319,16 @@ wb.innerHTML = `<b>🏆 ${win.winner_label} · ${win.tier}</b><small>${win.reaso
 
 // Event tick marks on timeline
 const KIND_COLOR = {
-  queue_switch: '#4ee6b8', kill: '#ff6b6b', outpost_down: '#ff8c2b',
-  heavy_level_up: '#4ea8ff', heavy_combat: '#38bdf8', small_rune: '#c084fc',
-  large_rune: '#e879f9', base_bloom: '#ffd166', base_down: '#ef4444', match_end: '#ffffff'
+  queue_switch: '#4ee6b8', kill: '#ff6b6b', respawn: '#38bdf8', dart_hit: '#fbbf24',
+  outpost_down: '#ff8c2b', heavy_level_up: '#4ea8ff', heavy_combat: '#38bdf8',
+  small_rune: '#c084fc', large_rune: '#e879f9', base_bloom: '#ffd166',
+  base_down: '#ef4444', match_end: '#ffffff'
 };
 const KIND_ZH = {
-  queue_switch: '队列', kill: '阵亡', outpost_down: '前哨毁',
-  heavy_level_up: '装配升级', heavy_combat: '重装战斗', small_rune: '小符',
-  large_rune: '大符', base_bloom: '基地开花', base_down: '基地毁', match_end: '终局'
+  queue_switch: '队列', kill: '阵亡', respawn: '复活', dart_hit: '飞镖致盲',
+  outpost_down: '前哨毁', heavy_level_up: '装配升级', heavy_combat: '重装战斗',
+  small_rune: '小符', large_rune: '大符', base_bloom: '基地开花',
+  base_down: '基地毁', match_end: '终局'
 };
 const ticksEl = $('ticks');
 const maxIdx = Math.max(1, frames.length - 1);
@@ -1256,8 +1347,9 @@ let activeFilter = 'all';
 function matchFilter(kind) {
   if (activeFilter === 'all') return true;
   if (activeFilter === 'queue') return kind === 'queue_switch' || kind === 'match_end';
-  if (activeFilter === 'combat') return kind === 'kill' || kind === 'outpost_down' || kind === 'base_down' || kind === 'match_end';
+  if (activeFilter === 'combat') return kind === 'kill' || kind === 'respawn' || kind === 'dart_hit' || kind === 'outpost_down' || kind === 'base_down' || kind === 'match_end';
   if (activeFilter === 'v8') return kind === 'heavy_level_up' || kind === 'heavy_combat' || kind === 'small_rune' || kind === 'large_rune' || kind === 'base_bloom';
+  if (activeFilter === 'v9') return kind === 'dart_hit' || kind === 'respawn';
   return true;
 }
 
@@ -1431,6 +1523,37 @@ function drawMap(fi) {
   ctx.textAlign = 'center';
   ctx.fillText(cbOwner === 1 ? '中央·蓝控' : (cbOwner === -1 ? '中央·红控' : '中央高地'), cbx, cby + 36);
   ctx.restore();
+
+  // V9 R57 Assembly Restricted Zones (r=1.15m)
+  if (GEO.assembly_zones && GEO.assembly_zones.enabled) {
+    const arx = GEO.assembly_zones.radius_m * SX;
+    const ary = GEO.assembly_zones.radius_m * SY;
+    for (const [team, lbl, tint] of [
+      ['blue', '蓝R57装配禁区', 'rgba(96,178,255,0.72)'],
+      ['red', '红R57装配禁区', 'rgba(255,120,115,0.72)'],
+    ]) {
+      const pt = GEO.assembly_zones[team];
+      if (!pt) continue;
+      const [ax, ay] = toPx(pt[0], pt[1]);
+      ctx.save();
+      ctx.fillStyle = 'rgba(251,191,36,0.08)';
+      ctx.beginPath(); ctx.ellipse(ax, ay, arx, ary, 0, 0, Math.PI * 2); ctx.fill();
+      ctx.strokeStyle = 'rgba(251,191,36,0.82)';
+      ctx.lineWidth = 1.8;
+      ctx.setLineDash([6, 4]);
+      ctx.beginPath(); ctx.ellipse(ax, ay, arx, ary, 0, 0, Math.PI * 2); ctx.stroke();
+      ctx.strokeStyle = tint;
+      ctx.lineWidth = 1.2;
+      ctx.setLineDash([3, 5]);
+      ctx.beginPath(); ctx.ellipse(ax, ay, Math.max(4, arx - 3), Math.max(4, ary - 3), 0, 0, Math.PI * 2); ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.font = '700 10px sans-serif';
+      ctx.fillStyle = '#fcd34d';
+      ctx.textAlign = 'center';
+      ctx.fillText(lbl, ax, ay + ary + 12);
+      ctx.restore();
+    }
+  }
 
   // Heavy lob spots B1-B3 / R1-R3
   for (const [team, prefix, col] of [['blue', 'B', '#8cc8ff'], ['red', 'R', '#ff9c9c']]) {
@@ -1686,6 +1809,32 @@ function drawMap(fi) {
     ctx.lineWidth = isSentry ? 2.2 : 1.6;
     ctx.beginPath(); ctx.arc(px, py, rad, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
 
+    // V9 Invulnerability white shield ring
+    if (r.alive && r.invuln) {
+      ctx.strokeStyle = 'rgba(248,250,252,0.95)';
+      ctx.lineWidth = 2.4;
+      ctx.beginPath(); ctx.arc(px, py, rad + 3.5, 0, Math.PI * 2); ctx.stroke();
+    }
+    // V9 Weakened dashed gray ring
+    if (r.alive && r.weak) {
+      ctx.strokeStyle = 'rgba(148,163,184,0.9)';
+      ctx.lineWidth = 1.8;
+      ctx.setLineDash([3, 3]);
+      ctx.beginPath(); ctx.arc(px, py, rad + 6, 0, Math.PI * 2); ctx.stroke();
+      ctx.setLineDash([]);
+    }
+    // V9 Dead non-sentry respawn progress arc
+    if (!r.alive && !isSentry && r.resp_p > 0) {
+      ctx.strokeStyle = 'rgba(71,85,105,0.75)';
+      ctx.lineWidth = 2.2;
+      ctx.beginPath(); ctx.arc(px, py, rad + 5, 0, Math.PI * 2); ctx.stroke();
+      ctx.strokeStyle = '#38bdf8';
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.arc(px, py, rad + 5, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * Math.min(1, r.resp_p));
+      ctx.stroke();
+    }
+
     if (!r.alive) {
       ctx.strokeStyle = '#cbd5e1'; ctx.lineWidth = 1.8;
       ctx.beginPath(); ctx.moveTo(px - 4, py - 4); ctx.lineTo(px + 4, py + 4); ctx.moveTo(px + 4, py - 4); ctx.lineTo(px - 4, py + 4); ctx.stroke();
@@ -1707,9 +1856,55 @@ function drawMap(fi) {
       .replace('blue_', '蓝').replace('red_', '红')
       .replace('sentry', '哨').replace('hero_engineer', '重')
       .replace('standard_2', '步2').replace('standard', '步1');
+    const baseTag = isHeavy ? `${shortTag}L${r.lvl}` : shortTag;
     ctx.font = '700 11.5px sans-serif';
     ctx.fillStyle = r.alive ? '#ecf5ff' : '#8595a6';
-    ctx.fillText(isHeavy ? `${shortTag}L${r.lvl}` : shortTag, px + rad + 5, py + 4);
+    ctx.fillText(baseTag, px + rad + 5, py + 4);
+    if (r.alive && r.weak) {
+      const tw = ctx.measureText(baseTag).width;
+      ctx.fillStyle = '#94a3b8';
+      ctx.fillText(' [虚]', px + rad + 5 + tw, py + 4);
+    } else if (!r.alive && !isSentry && r.resp_p > 0) {
+      const tw = ctx.measureText(baseTag).width;
+      ctx.fillStyle = '#7dd3fc';
+      ctx.fillText(` ${Math.round(r.resp_p * 100)}%`, px + rad + 5 + tw, py + 4);
+    }
+    ctx.restore();
+  }
+
+  // V9 Live Dart Blindness top-of-map alert pills
+  const dt = f.dart;
+  if (dt && (dt.b_blind > 0 || dt.r_blind > 0)) {
+    const pills = [];
+    if (dt.b_blind > 0) pills.push({ txt: `⚡ 蓝方致盲 ${dt.b_blind.toFixed(1)}s`, bg: 'rgba(20,38,64,0.92)', bd: '#60a5fa' });
+    if (dt.r_blind > 0) pills.push({ txt: `⚡ 红方致盲 ${dt.r_blind.toFixed(1)}s`, bg: 'rgba(64,22,28,0.92)', bd: '#f87171' });
+    ctx.save();
+    ctx.font = '700 13px sans-serif';
+    const gap = 10;
+    const widths = pills.map(p => ctx.measureText(p.txt).width + 24);
+    const totalW = widths.reduce((a, b) => a + b, 0) + gap * (pills.length - 1);
+    let xCur = (W - totalW) * 0.5;
+    pills.forEach((p, idx) => {
+      const pw = widths[idx], ph = 26, y0 = 10, r0 = 13;
+      ctx.beginPath();
+      ctx.moveTo(xCur + r0, y0);
+      ctx.lineTo(xCur + pw - r0, y0);
+      ctx.quadraticCurveTo(xCur + pw, y0, xCur + pw, y0 + r0);
+      ctx.quadraticCurveTo(xCur + pw, y0 + ph, xCur + pw - r0, y0 + ph);
+      ctx.lineTo(xCur + r0, y0 + ph);
+      ctx.quadraticCurveTo(xCur, y0 + ph, xCur, y0 + r0);
+      ctx.quadraticCurveTo(xCur, y0, xCur + r0, y0);
+      ctx.closePath();
+      ctx.fillStyle = p.bg;
+      ctx.fill();
+      ctx.strokeStyle = p.bd;
+      ctx.lineWidth = 1.8;
+      ctx.stroke();
+      ctx.fillStyle = '#fde047';
+      ctx.textAlign = 'center';
+      ctx.fillText(p.txt, xCur + pw * 0.5, y0 + 17.5);
+      xCur += pw + gap;
+    });
     ctx.restore();
   }
 }
@@ -1721,6 +1916,32 @@ function renderHUD(fi) {
   $('frameCounter').textContent = `帧 ${fi + 1}/${frames.length} · ${f.t.toFixed(1)}s`;
 
   // Badges
+  const dart = f.dart || { b_blind: 0, r_blind: 0, b_hits: 0, r_hits: 0 };
+  const dbB = $('dartBadgeB');
+  const dbR = $('dartBadgeR');
+  if (dart.b_blind > 0) {
+    dbB.style.display = '';
+    dbB.textContent = `⚡ 蓝方致盲 ${dart.b_blind.toFixed(1)}s (受镖${dart.b_hits})`;
+    dbB.className = 'pill dart';
+  } else if (DATA.v9_realistic && dart.b_hits > 0) {
+    dbB.style.display = '';
+    dbB.textContent = `🎯 蓝受镖 ×${dart.b_hits}`;
+    dbB.className = 'pill blue';
+  } else {
+    dbB.style.display = 'none';
+  }
+  if (dart.r_blind > 0) {
+    dbR.style.display = '';
+    dbR.textContent = `⚡ 红方致盲 ${dart.r_blind.toFixed(1)}s (受镖${dart.r_hits})`;
+    dbR.className = 'pill dart';
+  } else if (DATA.v9_realistic && dart.r_hits > 0) {
+    dbR.style.display = '';
+    dbR.textContent = `🎯 红受镖 ×${dart.r_hits}`;
+    dbR.className = 'pill red';
+  } else {
+    dbR.style.display = 'none';
+  }
+
   const cb = $('commsBadge');
   cb.textContent = f.comms ? '📡 雷达通信: 在线' : '📵 雷达通信: 断联 (6.5m本地)';
   cb.className = 'pill ' + (f.comms ? 'ok' : 'warn');
@@ -1755,11 +1976,14 @@ function renderHUD(fi) {
   const teamEconCard = (side, name, g, ge, p10, defB, b17, b42, lidx, sn, he) => {
     const [pTxt, pCls] = phaseLabel(he.phase);
     const lobTag = GEO.lob_enabled[side] ? ` · 吊射${side === 'blue' ? 'B' : 'R'}${lidx + 1}` : ' · 前线';
+    const archTag = (DATA.v9_realistic && DATA.archetypes && DATA.archetypes[side])
+      ? `<span class="tag" style="margin-left:4px;color:var(--mint)">AI:${DATA.archetypes[side]}</span>`
+      : '';
     const segs = [1, 2, 3, 4].map(k => `<div class="asm-seg ${he.lvl >= k ? (side === 'blue' ? 'on-b' : 'on-r') : ''}"></div>`).join('');
     return `<div class="team-card ${side}">
       <div class="row">
         <b style="color:var(--${side})">${name}</b>
-        <span class="tag ${pCls}">L${he.lvl} · ${pTxt}${lobTag}</span>
+        <span><span class="tag ${pCls}">L${he.lvl} · ${pTxt}${lobTag}</span>${archTag}</span>
       </div>
       <div class="asm-bar">${segs}</div>
       <div class="kv-grid">
@@ -1843,23 +2067,34 @@ function renderHUD(fi) {
     const isB = rid.startsWith('blue');
     const pct = Math.max(0, Math.min(100, r.hp / Math.max(1, r.mhp) * 100));
     let badge = '';
-    if (!r.alive) badge = '<span class="tag" style="color:var(--red)">阵亡</span>';
-    else if (r.posture) {
-      const pcls = r.posture === 'ATTACK' ? 'atk' : (r.posture === 'DEFENSE' ? 'def' : 'mov');
-      badge = `<span class="tag ${pcls}">${r.posture}</span>`;
-    } else if (r.phase) {
-      const pcls = r.phase === 'COMBAT' ? 'combat' : (r.phase === 'MOUNTING' ? 'mount' : 'mine');
-      badge = `<span class="tag ${pcls}">L${r.lvl} ${r.phase}</span>`;
+    if (!r.alive) {
+      badge = r.resp_p > 0
+        ? `<span class="tag resp">复活 ${Math.round(r.resp_p * 100)}%</span>`
+        : '<span class="tag" style="color:var(--red)">阵亡</span>';
+    } else {
+      const tags = [];
+      if (r.posture) {
+        const pcls = r.posture === 'ATTACK' ? 'atk' : (r.posture === 'DEFENSE' ? 'def' : 'mov');
+        tags.push(`<span class="tag ${pcls}">${r.posture}</span>`);
+      } else if (r.phase) {
+        const pcls = r.phase === 'COMBAT' ? 'combat' : (r.phase === 'MOUNTING' ? 'mount' : 'mine');
+        tags.push(`<span class="tag ${pcls}">L${r.lvl} ${r.phase}</span>`);
+      }
+      if (r.invuln) tags.push('<span class="tag invuln">🛡无敌</span>');
+      if (r.weak) tags.push('<span class="tag weak">[虚]</span>');
+      badge = tags.join(' ');
     }
     const extra = r.heat !== undefined
       ? `弹药 ${r.ammo}/${r.mammo} · 热 ${r.heat.toFixed(0)}`
       : `弹药 ${r.ammo}/${r.mammo} · z=${r.z.toFixed(1)}m`;
+    const barCls = (!r.alive && r.resp_p > 0) ? 'bar-c' : (isB ? 'bar-b' : 'bar-r');
+    const barPct = (!r.alive && r.resp_p > 0) ? Math.min(100, r.resp_p * 100) : pct;
     return `<div class="unit-card ${r.alive ? '' : 'dead'}">
       <div class="unit-top">
         <b style="color:var(--${isB ? 'blue' : 'red'})">${ZH.robot[rid] || rid}</b>
-        ${badge}
+        <span>${badge}</span>
       </div>
-      <div class="bar-bg"><div class="bar-fg ${isB ? 'bar-b' : 'bar-r'}" style="width:${pct.toFixed(1)}%"></div></div>
+      <div class="bar-bg"><div class="bar-fg ${barCls}" style="width:${barPct.toFixed(1)}%"></div></div>
       <div class="unit-meta mono"><span>${r.hp.toFixed(0)}/${r.mhp.toFixed(0)}</span><span>${extra}</span></div>
     </div>`;
   }).join('');
@@ -1949,7 +2184,7 @@ render();
 
 def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Render a self-contained RMUC 2027 V8 realistic 2.5D CAD interactive HTML replay."
+        description="Render a self-contained RMUC 2027 V8/V9 realistic 2.5D CAD interactive HTML replay."
     )
     parser.add_argument(
         "--model",
@@ -2010,6 +2245,11 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         default=None,
         help="Optional header title shown in the replay page",
     )
+    parser.add_argument(
+        "--v9-realistic",
+        action="store_true",
+        help="Enable full V9 realistic human-operator & complete rulebook simulation",
+    )
     return parser.parse_args(argv)
 
 
@@ -2025,6 +2265,7 @@ def main(argv: Optional[List[str]] = None) -> None:
         seed=args.seed,
         max_steps=args.max_steps,
         title=args.title,
+        v9_realistic=args.v9_realistic,
     )
     safe_title = payload["title"].replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
     safe_json = (
@@ -2040,8 +2281,9 @@ def main(argv: Optional[List[str]] = None) -> None:
     out_path.write_text(html, encoding="utf-8")
 
     win = payload["winner"]
+    ver_tag = "V9" if args.v9_realistic else "V8"
     print(
-        f"Exported V8 replay HTML -> {out_path} "
+        f"Exported {ver_tag} replay HTML -> {out_path} "
         f"({len(payload['frames'])} frames, {len(payload['events'])} events, "
         f"duration={payload['duration_s']:.1f}s, {win['winner_label']} [{win['tier']}], "
         f"cmd_acc={payload['cmd_acc']:.1%}, viol={payload['violations']}, "

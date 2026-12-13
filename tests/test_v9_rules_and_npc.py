@@ -1,0 +1,922 @@
+"""Comprehensive Gate 1 unit tests for RMUC 2027 V9 rules and Utility AI NPC controller."""
+from __future__ import annotations
+
+import math
+from typing import Dict, Tuple
+
+import numpy as np
+import pytest
+
+from rmuc2027_sim.env import (
+    HeroEngineerPhase,
+    MatchConfig,
+    RMUC2027SentryEnv,
+    SyntheticArena25D,
+    TacticalAction,
+    _arena_elevation,
+    _assembly_core_point,
+    _heavy_lob_spots,
+    _resource_station_point,
+    _semantic_anchor,
+    _snap_to_navigable,
+    load_default_arena,
+)
+from rmuc2027_sim.npc_controller import TEAM_ARCHETYPES
+
+
+@pytest.fixture(scope="module")
+def cad_arena():
+    """Load real RMUC 2027 2.5D CAD arena once per test module for fast Gate 1 execution."""
+    return load_default_arena()
+
+
+def test_v9_r57_unilateral_assembly_restricted_zone_symmetry(cad_arena) -> None:
+    """R57 unilateral Assembly Zone: own core legal, enemy core forbidden, safe central & shield valid."""
+    cfg = MatchConfig.v9_realistic(domain_randomization=False)
+    assert cfg.enable_assembly_restricted_zone is True
+    env = RMUC2027SentryEnv(arena=cad_arena, config=cfg, seed=901)
+    env.reset(seed=901)
+
+    blue_asm = _assembly_core_point(env.arena, "blue")
+    red_asm = _assembly_core_point(env.arena, "red")
+    r_asm = float(cfg.restricted_assembly_radius_m)
+
+    assert blue_asm[0] == pytest.approx(0.80, abs=0.15)
+    assert blue_asm[1] == pytest.approx(0.80, abs=0.15)
+    assert red_asm[0] == pytest.approx(-0.80, abs=0.15)
+    assert red_asm[1] == pytest.approx(2.45, abs=0.15)
+
+    # Blue allowed in Blue assembly core, FORBIDDEN in Red assembly core
+    assert env.is_in_restricted_zone("blue", 0.80, 0.80) is False
+    assert env.is_in_restricted_zone("blue", *blue_asm) is False
+    assert env.is_in_restricted_zone("blue", -0.80, 2.45) is True
+    assert env.is_in_restricted_zone("blue", *red_asm) is True
+
+    # Red allowed in Red assembly core, FORBIDDEN in Blue assembly core
+    assert env.is_in_restricted_zone("red", -0.80, 2.45) is False
+    assert env.is_in_restricted_zone("red", *red_asm) is False
+    assert env.is_in_restricted_zone("red", 0.80, 0.80) is True
+    assert env.is_in_restricted_zone("red", *blue_asm) is True
+
+    # _safe_central_point for both teams must be navigable and outside BOTH assembly zones
+    for team in ("blue", "red"):
+        safe_c = env._safe_central_point(team)
+        assert env.arena.is_navigable(*safe_c) is True
+        assert env.is_in_restricted_zone("blue", *safe_c) is False
+        assert env.is_in_restricted_zone("red", *safe_c) is False
+        assert math.hypot(safe_c[0] - blue_asm[0], safe_c[1] - blue_asm[1]) >= r_asm
+        assert math.hypot(safe_c[0] - red_asm[0], safe_c[1] - red_asm[1]) >= r_asm
+
+    # _apply_safety_shield pushes enemy assembly targets to safe navigable ground, leaves own core intact
+    for team, own_asm, enemy_asm, enemy_raw in (
+        ("blue", blue_asm, red_asm, (-0.80, 2.45)),
+        ("red", red_asm, blue_asm, (0.80, 0.80)),
+    ):
+        assert env._apply_safety_shield(team, *own_asm) == own_asm
+        for bad_pt in (enemy_asm, enemy_raw):
+            shielded = env._apply_safety_shield(team, *bad_pt)
+            assert env.is_in_restricted_zone(team, *shielded) is False
+            assert env.arena.is_navigable(*shielded) is True
+            assert math.hypot(shielded[0] - enemy_asm[0], shielded[1] - enemy_asm[1]) >= r_asm
+
+
+def test_v9_heavy_180s_single_trip_continuous_walk_and_20s_mount(cad_arena) -> None:
+    """Real-CAD continuous walk: Supply -> Resource (4s) -> Assembly Core (180±10s, §5.6.4.7 45s invuln) -> Workbench (20s) -> COMBAT."""
+    cfg = MatchConfig.v9_realistic(
+        domain_randomization=False,
+        dart_launch_probability_per_gate=0.0,
+    )
+    assert cfg.heavy_use_total_mining_target is True
+    assert cfg.heavy_single_trip_assembly is True
+    assert cfg.heavy_pickup_duration_s == pytest.approx(4.0)
+    assert cfg.heavy_mount_duration_s == pytest.approx(20.0)
+    assert cfg.heavy_assembly_invuln_per_level_s == pytest.approx(45.0)
+
+    env = RMUC2027SentryEnv(arena=cad_arena, config=cfg, seed=902)
+    env.reset(seed=902)
+
+    # Isolate both Heavy robots (disable all other units without altering V9 config flags)
+    for rid, r in env.robots.items():
+        if r.role != "hero_engineer":
+            r.alive = False
+            r.respawn_required_s = 1e9
+
+    walk_dist: Dict[str, float] = {"blue": 0.0, "red": 0.0}
+    prev_pos: Dict[str, Tuple[float, float]] = {}
+    prev_level: Dict[str, int] = {"blue": 0, "red": 0}
+    pickup_done_t: Dict[str, float] = {}
+    asm_start_t: Dict[str, float] = {}
+    saw_asm_invuln: Dict[str, bool] = {"blue": False, "red": False}
+    saw_asm_vuln_after_45s: Dict[str, bool] = {"blue": False, "red": False}
+    invuln_reset_count: Dict[str, int] = {"blue": 0, "red": 0}
+    l3_done_t: Dict[str, float] = {}
+    mount_start_t: Dict[str, float] = {}
+    saw_mount_frozen: Dict[str, bool] = {"blue": False, "red": False}
+    combat_t: Dict[str, float] = {}
+
+    asm_cores = {t: _assembly_core_point(env.arena, t) for t in ("blue", "red")}
+    workbenches = {t: _semantic_anchor(env.arena, "workbench", t) for t in ("blue", "red")}
+
+    for team in ("blue", "red"):
+        target_t = env.heavy_mining_target_total_s[team]
+        assert 170.0 <= target_t <= 190.0
+        he = env.robots[f"{team}_hero_engineer"]
+        assert he.phase == HeroEngineerPhase.MINING
+        assert he.mining_shuttle_leg == "pickup"
+        # §5.6.4.8 Heavy invulnerable in own supply at start
+        assert env._is_robot_invulnerable(he) is True
+        prev_pos[team] = (he.x, he.y)
+        env._plan_waypoints(he, _resource_station_point(env.arena, team))
+
+    dt = 0.04
+    max_substeps = int(round(250.0 / dt))
+    for _ in range(max_substeps):
+        env._physics_substep(dt)
+        t = env.match_time_s
+        for team in ("blue", "red"):
+            he = env.robots[f"{team}_hero_engineer"]
+            px, py = prev_pos[team]
+            walk_dist[team] += math.hypot(he.x - px, he.y - py)
+            prev_pos[team] = (he.x, he.y)
+
+            if team not in pickup_done_t and he.mining_shuttle_leg == "deliver":
+                assert he.carrying_energy_unit is True
+                pickup_done_t[team] = t
+
+            if team not in asm_start_t and he.assembly_exchange_start_s is not None:
+                asm_start_t[team] = float(he.assembly_exchange_start_s)
+
+            # §5.6.4.7 45s/level invulnerability lifecycle at Central Assembly Core
+            if he.phase == HeroEngineerPhase.MINING and he.mining_shuttle_leg == "deliver":
+                ax, ay = asm_cores[team]
+                at_core = math.hypot(he.x - ax, he.y - ay) <= 1.6
+                if he.assembly_level > prev_level[team]:
+                    # Timer must reset to 0.0 on level-up and restore invulnerability
+                    assert he.assembly_invuln_used_s == pytest.approx(0.0, abs=1e-6)
+                    if at_core:
+                        assert env._is_robot_invulnerable(he) is True
+                        invuln_reset_count[team] += 1
+                    prev_level[team] = he.assembly_level
+                elif at_core and he.assembly_exchange_start_s is not None:
+                    if 0.0 < he.assembly_invuln_used_s < 45.0:
+                        assert env._is_robot_invulnerable(he) is True
+                        saw_asm_invuln[team] = True
+                    elif he.assembly_invuln_used_s >= 45.0:
+                        assert env._is_robot_invulnerable(he) is False
+                        saw_asm_vuln_after_45s[team] = True
+
+            if team not in l3_done_t and he.phase == HeroEngineerPhase.MOUNTING_BARREL:
+                assert he.assembly_level == 3
+                assert he.launcher_unlocked is True
+                assert he.carrying_energy_unit is False
+                assert he.max_hp == pytest.approx(600.0)
+                l3_done_t[team] = t
+
+            if he.phase == HeroEngineerPhase.MOUNTING_BARREL and he.mounting_progress_s > 0.0:
+                wx, wy = workbenches[team]
+                assert math.hypot(he.x - wx, he.y - wy) < 1.2
+                if team not in mount_start_t:
+                    mount_start_t[team] = t
+                if he.vx == 0.0 and he.vy == 0.0:
+                    saw_mount_frozen[team] = True
+
+            if team not in combat_t and he.phase == HeroEngineerPhase.COMBAT:
+                combat_t[team] = t
+
+        if len(combat_t) == 2:
+            break
+
+    assert env.restricted_zone_violations == 0
+    for team in ("blue", "red"):
+        target_t = env.heavy_mining_target_total_s[team]
+        assert team in pickup_done_t, f"{team} heavy never finished Resource Station pickup"
+        assert pickup_done_t[team] >= 3.9, f"{team} pickup finished too fast: {pickup_done_t[team]:.2f}s"
+        assert team in asm_start_t, f"{team} heavy never reached Central Assembly Core"
+        assert walk_dist[team] > 20.0, f"{team} heavy did not continuously walk: {walk_dist[team]:.2f}m"
+
+        # §5.6.4.7 invulnerability verified across multiple levels
+        assert saw_asm_invuln[team] is True
+        assert saw_asm_vuln_after_45s[team] is True
+        assert invuln_reset_count[team] >= 2, f"{team} expected >=2 level-up invuln resets, got {invuln_reset_count[team]}"
+
+        # End-to-end L3 completion within target_total_s ± 3s (180±10s window)
+        assert team in l3_done_t, f"{team} heavy never completed L3"
+        assert abs(l3_done_t[team] - target_t) <= 3.0, (
+            f"{team} L3 finished at {l3_done_t[team]:.2f}s vs target {target_t:.2f}s"
+        )
+
+        # 20s Workbench mount -> COMBAT
+        assert team in mount_start_t, f"{team} heavy never reached Workbench"
+        assert saw_mount_frozen[team] is True
+        assert team in combat_t, f"{team} heavy never entered COMBAT"
+        mount_dur = combat_t[team] - mount_start_t[team]
+        assert abs(mount_dur - 20.0) <= 1.0, f"{team} mount duration {mount_dur:.2f}s != 20.0s"
+        assert env.robots[f"{team}_hero_engineer"].phase == HeroEngineerPhase.COMBAT
+
+
+def test_v9_section_532_non_sentry_respawn_weakened_and_invuln() -> None:
+    """§5.3.2: 1x & 4x respawn formula round(10 + t/10), 10% HP + weakened + 30s/10s invuln, Sentry still terminates."""
+    cfg = MatchConfig.v9_realistic(
+        domain_randomization=False,
+        dart_launch_probability_per_gate=0.0,
+    )
+    assert cfg.enable_teammate_respawn is True
+
+    for team in ("blue", "red"):
+        enemy = "red" if team == "blue" else "blue"
+        env = RMUC2027SentryEnv(arena=SyntheticArena25D(), config=cfg, seed=903)
+        env.reset(seed=903)
+
+        # 1) Normal 1x respawn countdown: round(10 + 100/10) = 20s (away from supply, base_hp=10000)
+        std = env.robots[f"{team}_standard"]
+        std.x, std.y = 14.0, 3.0  # > 6m from supply, base, outpost
+        env.match_time_s = 100.0
+        std.alive = False
+        std.hp = 0.0
+        env._begin_non_sentry_respawn(std)
+        assert std.respawn_required_s == pytest.approx(20.0)
+
+        env._update_teammate_respawn(19.0)
+        assert std.alive is False
+        assert std.respawn_progress_s == pytest.approx(19.0)
+
+        env._update_teammate_respawn(1.0)
+        assert std.alive is True
+        assert std.hp == pytest.approx(0.10 * std.max_hp)
+        assert std.weakened is True
+        assert std.needs_supply_heal is True
+        assert std.respawn_invuln_remaining_s == pytest.approx(30.0)
+        assert std.respawn_count == 1
+        assert env._is_robot_invulnerable(std) is True
+
+        # Weakened robot CANNOT fire, and respawn invulnerability blocks incoming damage
+        for rid, r in env.robots.items():
+            if rid not in (std.robot_id, f"{enemy}_standard"):
+                r.alive = False
+                r.respawn_required_s = 1e9
+        en_std = env.robots[f"{enemy}_standard"]
+        std.x, std.y, std.z = 13.0, 3.0, 0.0
+        std.waypoints = []
+        std.target_xy = (13.0, 3.0)
+        std.ammo = 100
+        std.heat = 0.0
+        std.fire_cooldown_s = 0.0
+        en_std.x, en_std.y, en_std.z = 15.0, 3.0, 0.0
+        en_std.waypoints = []
+        en_std.target_xy = (15.0, 3.0)
+        en_std.ammo = 100
+        en_std.heat = 0.0
+        en_std.fire_cooldown_s = 0.0
+        en_std.weakened = False
+        hp_after_respawn = std.hp
+        for _ in range(15):
+            std.fire_cooldown_s = 0.0
+            en_std.fire_cooldown_s = 0.0
+            env._physics_substep(0.04)
+            assert std.fire_block_reason == "weakened"
+        assert std.ammo == 100, f"{team} weakened robot should not consume ammo / fire"
+        assert std.hp == pytest.approx(hp_after_respawn), f"{team} invulnerable robot should take 0 damage"
+
+        # 2) Clearing weakened at own supply caps remaining invuln to max(0, 10 - elapsed)
+        # Case A: elapsed < 10s (elapsed=4.5s -> remaining capped to 5.5s)
+        std.x, std.y = 14.0, 3.0
+        std.weakened = True
+        std.respawn_invuln_remaining_s = 30.0
+        std.respawn_invuln_elapsed_s = 0.0
+        env._update_teammate_respawn(4.0)
+        assert std.weakened is True
+        assert std.respawn_invuln_elapsed_s == pytest.approx(4.0)
+        assert std.respawn_invuln_remaining_s == pytest.approx(26.0)
+
+        sx, sy = env.landmarks[team]["supply"]
+        std.x, std.y = sx, sy
+        env._update_teammate_respawn(0.5)
+        assert std.weakened is False
+        assert std.respawn_invuln_elapsed_s == pytest.approx(4.5)
+        assert std.respawn_invuln_remaining_s == pytest.approx(5.5)
+        assert env._is_robot_invulnerable(std) is True
+
+        env._update_teammate_respawn(5.6)
+        assert std.respawn_invuln_remaining_s == pytest.approx(0.0)
+        assert env._is_robot_invulnerable(std) is False
+
+        # Case B: elapsed >= 10s (elapsed=12.5s -> remaining immediately capped to 0.0s)
+        std2 = env.robots[f"{team}_standard_2"]
+        std2.alive = True
+        std2.hp = 0.10 * std2.max_hp
+        std2.weakened = True
+        std2.respawn_invuln_remaining_s = 30.0
+        std2.respawn_invuln_elapsed_s = 0.0
+        std2.x, std2.y = 14.0, 3.0
+        env._update_teammate_respawn(12.0)
+        assert std2.weakened is True
+        assert std2.respawn_invuln_remaining_s == pytest.approx(18.0)
+        std2.x, std2.y = sx, sy
+        env._update_teammate_respawn(0.5)
+        assert std2.weakened is False
+        assert std2.respawn_invuln_remaining_s == pytest.approx(0.0)
+        assert env._is_robot_invulnerable(std2) is False
+
+        # 3) Accelerated 4x respawn Mode A: Heavy dead inside own supply (base_hp=10000)
+        he = env.robots[f"{team}_hero_engineer"]
+        env.blue_base_hp = 10000.0
+        env.red_base_hp = 10000.0
+        env.match_time_s = 100.0  # round(10 + 100/10) = 20s -> 5.0s at 4x
+        he.x, he.y = sx, sy
+        he.alive = False
+        he.hp = 0.0
+        he.respawn_required_s = 0.0
+        env._begin_non_sentry_respawn(he)
+        assert he.respawn_required_s == pytest.approx(20.0)
+        env._update_teammate_respawn(4.5)
+        assert he.alive is False
+        assert he.respawn_progress_s == pytest.approx(18.0)
+        env._update_teammate_respawn(0.5)
+        assert he.alive is True
+        assert he.hp == pytest.approx(0.10 * he.max_hp)
+        assert he.weakened is True
+        assert he.respawn_invuln_remaining_s == pytest.approx(30.0)
+
+        # 4) Accelerated 4x respawn Mode B: Infantry dead away from supply with own base_hp < 4000
+        env.match_time_s = 250.0  # round(10 + 250/10) = 35s -> 8.75s at 4x
+        if team == "blue":
+            env.blue_base_hp = 3900.0
+        else:
+            env.red_base_hp = 3900.0
+        std.x, std.y = 14.0, 3.0  # far from supply
+        std.alive = False
+        std.hp = 0.0
+        env._begin_non_sentry_respawn(std)
+        assert std.respawn_required_s == pytest.approx(35.0)
+        env._update_teammate_respawn(8.5)  # 34.0 < 35.0
+        assert std.alive is False
+        env._update_teammate_respawn(0.3)  # 35.2 >= 35.0
+        assert std.alive is True
+        assert std.hp == pytest.approx(0.10 * std.max_hp)
+        assert std.weakened is True
+        assert std.respawn_invuln_remaining_s == pytest.approx(30.0)
+
+        # 5) Sentry death NEVER respawns and ALWAYS terminates the match
+        env.reset(seed=903)
+        sentry = env.robots[f"{team}_sentry"]
+        sentry.alive = False
+        sentry.hp = 0.0
+        env._begin_non_sentry_respawn(sentry)
+        env._update_teammate_respawn(100.0)
+        assert sentry.alive is False
+        assert sentry.respawn_required_s == pytest.approx(0.0)
+        assert sentry.respawn_progress_s == pytest.approx(0.0)
+        assert sentry.respawn_count == 0
+        assert env._check_terminated() is True
+
+
+def _count_stationary_hits(
+    env: RMUC2027SentryEnv,
+    shooter_id: str,
+    target_id: str,
+    *,
+    blinded: bool,
+    n_shots: int = 200,
+    rng_seed: int = 4242,
+) -> int:
+    """Measure deterministic stationary hit count through `_physics_substep` at 2.0m flat LOS."""
+    for rid, r in env.robots.items():
+        if rid not in (shooter_id, target_id):
+            r.alive = False
+            r.respawn_required_s = 1e9
+
+    shooter = env.robots[shooter_id]
+    target = env.robots[target_id]
+    shooter.alive = True
+    target.alive = True
+    if shooter.role == "hero_engineer":
+        shooter.phase = HeroEngineerPhase.COMBAT
+    shooter.weakened = False
+    target.weakened = False
+    shooter.respawn_invuln_remaining_s = 0.0
+    target.respawn_invuln_remaining_s = 0.0
+    env._robot_rngs[shooter_id] = np.random.default_rng(rng_seed)
+    if shooter.role == "sentry":
+        env._target_lock_rngs[shooter_id] = np.random.default_rng(rng_seed + 1)
+        shooter.locked_target_id = target_id
+
+    hits = 0
+    for _ in range(n_shots):
+        shooter.x, shooter.y, shooter.z = 13.0, 3.0, 0.0
+        shooter.vx = shooter.vy = shooter.prev_vx = shooter.prev_vy = 0.0
+        shooter.irregular_motion_score = 0.0
+        shooter.waypoints = []
+        shooter.target_xy = (13.0, 3.0)
+        shooter.fire_cooldown_s = 0.0
+        shooter.heat = 0.0
+        shooter.ammo = 100
+
+        target.x, target.y, target.z = 15.0, 3.0, 0.0
+        target.vx = target.vy = target.prev_vx = target.prev_vy = 0.0
+        target.irregular_motion_score = 0.0
+        target.waypoints = []
+        target.target_xy = (15.0, 3.0)
+        target.hp = 10000.0
+        target.max_hp = 10000.0
+        target.ammo = 0
+
+        env.team_dart_blind_remaining_s[shooter.team] = 10.0 if blinded else 0.0
+        env._physics_substep(0.04)
+        if target.hp < 10000.0:
+            hits += 1
+    return hits
+
+
+def test_v9_section_573_dart_blindness_debuff_both_teams() -> None:
+    """§5.7.3: Fixed/outpost 10/5/3/2s + 30s buff disable, random_moving stack+20% shock+bloom+suppression, 0.35x & >=3s NPC cadence, Sentry unimpaired."""
+    cfg = MatchConfig.v9_realistic(
+        domain_randomization=False,
+        dart_launch_probability_per_gate=0.0,
+    )
+    assert cfg.enable_dart_blindness is True
+    assert cfg.dart_blindness_hit_prob_mult == pytest.approx(0.35)
+
+    for shooter, victim in (("blue", "red"), ("red", "blue")):
+        env = RMUC2027SentryEnv(arena=SyntheticArena25D(), config=cfg, seed=904)
+        env.reset(seed=904)
+
+        # 1) Fixed / outpost hits: 10s / 5s / 3s / 2s blindness + 30s outpost/base buff disable
+        outpost_hp_before = env.red_outpost_hp if victim == "red" else env.blue_outpost_hp
+        ev1 = env.trigger_dart_hit(shooter, "outpost")
+        assert ev1["target_kind"] == "outpost"
+        assert ev1["blind_s"] == pytest.approx(10.0)
+        assert env.team_dart_blind_remaining_s[victim] == pytest.approx(10.0)
+        assert env.team_outpost_buff_disabled_s[victim] == pytest.approx(30.0)
+        outpost_hp_after = env.red_outpost_hp if victim == "red" else env.blue_outpost_hp
+        assert outpost_hp_after == pytest.approx(outpost_hp_before - 200.0)
+
+        env._update_dart_system(10.0)
+        assert env.team_dart_blind_remaining_s[victim] == pytest.approx(0.0)
+
+        # Break victim outpost full control so base hits land directly on base
+        env.position_full_control[f"{victim}_outpost_pos"] = False
+
+        ev2 = env.trigger_dart_hit(shooter, "base_fixed")
+        assert ev2["target_kind"] == "base_fixed"
+        assert ev2["blind_s"] == pytest.approx(5.0)
+        assert env.team_dart_blind_remaining_s[victim] == pytest.approx(5.0)
+        assert env.team_base_buff_disabled_s[victim] == pytest.approx(30.0)
+
+        env._update_dart_system(5.0)
+        ev3 = env.trigger_dart_hit(shooter, "base_random_fixed")
+        assert ev3["blind_s"] == pytest.approx(3.0)
+        assert env.team_dart_blind_remaining_s[victim] == pytest.approx(3.0)
+        assert env.team_base_buff_disabled_s[victim] == pytest.approx(30.0)
+        assert env.team_dart_buff_suppressed_s[victim] == pytest.approx(3.0)
+
+        env._update_dart_system(3.0)
+        ev4 = env.trigger_dart_hit(shooter, "base_fixed")
+        assert ev4["blind_s"] == pytest.approx(2.0)
+        assert env.team_dart_blind_remaining_s[victim] == pytest.approx(2.0)
+        assert env.team_base_buff_disabled_s[victim] == pytest.approx(30.0)
+
+        # 2) base_random_moving: stacks +10s blindness, 20% max HP shock, base_armor_open, temp rune suppression
+        env.reset(seed=904)
+        env.position_full_control[f"{victim}_outpost_pos"] = False
+        # Move victim heavy out of supply so it is NOT invulnerable to dart HP shock
+        victim_he = env.robots[f"{victim}_hero_engineer"]
+        victim_he.x, victim_he.y = 14.0, 3.0
+        victim_std = env.robots[f"{victim}_standard"]
+        victim_std.x, victim_std.y = 13.0, 3.0
+
+        # Activate small & large rune buffs on victim
+        env.rune_buff_remaining_s[victim] = 40.0
+        env.large_rune_buff_remaining_s[victim] = 40.0
+        env.large_rune_def_buff[victim] = 0.25
+        env.large_rune_cool_mult[victim] = 2.0
+        _, dmg_mult_before, cool_before = env._robot_combat_modifiers(victim_std)
+        assert dmg_mult_before == pytest.approx(0.75)
+        assert cool_before == pytest.approx(victim_std.cooling_per_s * 2.0)
+
+        pre_hps = {
+            rid: r.hp
+            for rid, r in env.robots.items()
+            if r.team == victim and r.alive
+        }
+        env.team_dart_blind_remaining_s[victim] = 4.0  # pre-existing blindness to test stacking
+        ev_mv = env.trigger_dart_hit(shooter, "base_random_moving")
+        assert ev_mv["target_kind"] == "base_random_moving"
+        assert ev_mv["blind_s"] == pytest.approx(10.0)
+        assert ev_mv["hp_shock_ratio"] == pytest.approx(0.20)
+        assert env.team_dart_blind_remaining_s[victim] == pytest.approx(14.0)
+        assert env.base_armor_open[victim] is True
+        assert env.team_dart_buff_suppressed_s[victim] == pytest.approx(14.0)
+
+        for rid, hp0 in pre_hps.items():
+            r = env.robots[rid]
+            assert r.hp == pytest.approx(hp0 - 0.20 * r.max_hp), (
+                f"{rid} did not suffer 20% max HP dart shock"
+            )
+
+        # Rune buffs suppressed during dart_buff_suppressed_s, restored once suppression expires
+        _, dmg_mult_during, cool_during = env._robot_combat_modifiers(victim_std)
+        assert dmg_mult_during == pytest.approx(1.0)
+        assert cool_during == pytest.approx(victim_std.cooling_per_s)
+        env._update_dart_system(14.5)
+        assert env.team_dart_buff_suppressed_s[victim] == pytest.approx(0.0)
+        _, dmg_mult_after, cool_after = env._robot_combat_modifiers(victim_std)
+        assert dmg_mult_after == pytest.approx(0.75)
+        assert cool_after == pytest.approx(victim_std.cooling_per_s * 2.0)
+
+        # 3) Accuracy drop (0.35x) on blinded Infantry & Heavy, while Sentry is unimpaired
+        for role_suffix in ("standard", "hero_engineer"):
+            env.reset(seed=905)
+            clear_hits = _count_stationary_hits(
+                env, f"{victim}_{role_suffix}", f"{shooter}_standard", blinded=False
+            )
+            env.reset(seed=905)
+            blind_hits = _count_stationary_hits(
+                env, f"{victim}_{role_suffix}", f"{shooter}_standard", blinded=True
+            )
+            assert 130 <= clear_hits <= 170, f"{victim}_{role_suffix} clear hits={clear_hits}"
+            assert 35 <= blind_hits <= 70, f"{victim}_{role_suffix} blind hits={blind_hits}"
+            assert abs((blind_hits / clear_hits) - 0.35) < 0.12
+
+        # Sentry firing & sensor vision are NOT impaired by dart blindness
+        env.reset(seed=905)
+        sentry_clear = _count_stationary_hits(
+            env, f"{victim}_sentry", f"{shooter}_standard", blinded=False
+        )
+        env.reset(seed=905)
+        sentry_blind = _count_stationary_hits(
+            env, f"{victim}_sentry", f"{shooter}_standard", blinded=True
+        )
+        assert sentry_blind == sentry_clear
+        env.team_dart_blind_remaining_s[victim] = 10.0
+        v_sentry = env.robots[f"{victim}_sentry"]
+        e_std = env.robots[f"{shooter}_standard"]
+        assert env._has_sensor_vision(v_sentry, e_std) is True
+        assert env._select_combat_target(v_sentry) is e_std
+
+        # 4) Blinded Infantry & Heavy switch to >= 3.0s semi-auto cadence in SquadNPCController
+        env.reset(seed=906)
+        env.match_time_s = 50.0
+        env.team_dart_blind_remaining_s[victim] = 10.0
+        ctrl = env.npc_controllers[victim]
+        lm_v = env.landmarks[victim]
+        supply_xy = ctrl._safe_point(env, *lm_v["supply"])
+
+        v_std = env.robots[f"{victim}_standard"]
+        v_std.x, v_std.y = lm_v["central_highland"]
+        v_std.hp = v_std.max_hp
+        t0_inf = ctrl.select_infantry_target(env, slot=1)
+        assert ctrl.get_intent_state(v_std.robot_id)["intent"] == "dart_blinded"
+        assert math.hypot(t0_inf[0] - supply_xy[0], t0_inf[1] - supply_xy[1]) > 1.0
+
+        # Drop HP < 55% so next big-map command would redirect to supply; must hold for < 3.0s
+        v_std.hp = 0.30 * v_std.max_hp
+        for dt_hold in (0.5, 1.5, 2.5):
+            env.match_time_s = 50.0 + dt_hold
+            assert ctrl.select_infantry_target(env, slot=1) == t0_inf
+        env.match_time_s = 53.0
+        t1_inf = ctrl.select_infantry_target(env, slot=1)
+        assert t1_inf != t0_inf
+        assert math.hypot(t1_inf[0] - supply_xy[0], t1_inf[1] - supply_xy[1]) < 0.5
+
+        # Same >= 3.0s cadence verification for Heavy in COMBAT
+        v_he = env.robots[f"{victim}_hero_engineer"]
+        v_he.phase = HeroEngineerPhase.COMBAT
+        v_he.x, v_he.y = lm_v["central_highland"]
+        v_he.hp = v_he.max_hp
+        env.match_time_s = 60.0
+        t0_he = ctrl.select_heavy_combat_target(env)
+        assert ctrl.get_intent_state(v_he.robot_id)["intent"] == "dart_blinded"
+        assert math.hypot(t0_he[0] - supply_xy[0], t0_he[1] - supply_xy[1]) > 1.0
+
+        v_he.hp = 0.30 * v_he.max_hp
+        for dt_hold in (0.5, 1.5, 2.5):
+            env.match_time_s = 60.0 + dt_hold
+            assert ctrl.select_heavy_combat_target(env) == t0_he
+        env.match_time_s = 63.0
+        t1_he = ctrl.select_heavy_combat_target(env)
+        assert t1_he != t0_he
+        assert math.hypot(t1_he[0] - supply_xy[0], t1_he[1] - supply_xy[1]) < 0.5
+
+
+def test_v9_npc_no_unjustified_fortress_camping_on_lob_damage(cad_arena) -> None:
+    """Base HP drop (<90%) + lost outpost_pos alone NEVER causes fortress camping; real threat within 5m or progress>0 DOES."""
+    cfg = MatchConfig.v9_realistic(
+        domain_randomization=False,
+        radar_comms_probability=1.0,
+        dart_launch_probability_per_gate=0.0,
+    )
+
+    for team in ("blue", "red"):
+        enemy = "red" if team == "blue" else "blue"
+        env = RMUC2027SentryEnv(arena=cad_arena, config=cfg, seed=907)
+        env.reset(seed=907)
+        env.match_time_s = 120.0
+        env.team_has_radar_comms[team] = True
+        env.team_dart_blind_remaining_s[team] = 0.0
+
+        # Drop own base HP to 7000 (< 90%) and flip own_outpost_pos to enemy, fortress_attack_progress_s = 0
+        if team == "blue":
+            env.blue_base_hp = 7000.0
+        else:
+            env.red_base_hp = 7000.0
+        env.base_min_hp[team] = 7000.0
+        env.position_owner[f"{team}_outpost_pos"] = enemy
+        env.position_full_control[f"{team}_outpost_pos"] = False
+        env.position_owner[f"{team}_base_pos"] = team
+        env.fortress_attack_progress_s[team] = 0.0
+
+        # Place ALL enemy robots far away (> 12m from own fortress) at enemy base
+        fx, fy = env.landmarks[team]["fortress"]
+        ebx, eby = env.landmarks[enemy]["base"]
+        assert math.hypot(ebx - fx, eby - fy) > 12.0
+        for rid, r in env.robots.items():
+            if r.team == enemy:
+                r.alive = True
+                r.x, r.y = ebx, eby
+                r.locked_target_id = None
+
+        # Place own infantry at safe central point, full HP & ammo
+        cx, cy = env._safe_central_point(team)
+        for suffix in ("standard", "standard_2"):
+            r = env.robots[f"{team}_{suffix}"]
+            r.alive = True
+            r.x, r.y = cx, cy
+            r.hp = r.max_hp
+            r.ammo = 150
+            r.weakened = False
+            r.needs_supply_heal = False
+
+        ctrl = env.npc_controllers[team]
+        ctrl.select_infantry_target(env, slot=1)
+        ctrl.select_infantry_target(env, slot=2)
+        assert ctrl.get_intent_state(f"{team}_standard")["intent"] != "defend_fortress"
+        assert ctrl.get_intent_state(f"{team}_standard_2")["intent"] != "defend_fortress"
+
+        # Trigger A: Move an enemy robot within 5m of own fortress -> Infantry responds with defend_fortress
+        side_x = 1.0 if team == "blue" else -1.0
+        near_x, near_y = _snap_to_navigable(env.arena, fx - 3.5 * side_x, fy)
+        assert math.hypot(near_x - fx, near_y - fy) <= 5.0
+        en_std = env.robots[f"{enemy}_standard"]
+        en_std.x, en_std.y = near_x, near_y
+        env.match_time_s += 6.0  # past commitment period & refresh perception
+        ctrl.select_infantry_target(env, slot=1)
+        ctrl.select_infantry_target(env, slot=2)
+        assert "defend_fortress" in (
+            ctrl.get_intent_state(f"{team}_standard")["intent"],
+            ctrl.get_intent_state(f"{team}_standard_2")["intent"],
+        )
+
+        # Trigger B: Move enemy back far away (>12m), set fortress_attack_progress_s = 1.0 -> defends fortress
+        en_std.x, en_std.y = ebx, eby
+        env.fortress_attack_progress_s[team] = 0.0
+        env.match_time_s += 6.0
+        ctrl.select_infantry_target(env, slot=1)
+        ctrl.select_infantry_target(env, slot=2)
+        assert ctrl.get_intent_state(f"{team}_standard")["intent"] != "defend_fortress"
+        assert ctrl.get_intent_state(f"{team}_standard_2")["intent"] != "defend_fortress"
+
+        env.fortress_attack_progress_s[team] = 1.0
+        env.match_time_s += 6.0
+        ctrl.select_infantry_target(env, slot=1)
+        ctrl.select_infantry_target(env, slot=2)
+        assert "defend_fortress" in (
+            ctrl.get_intent_state(f"{team}_standard")["intent"],
+            ctrl.get_intent_state(f"{team}_standard_2")["intent"],
+        )
+
+
+def test_v9_npc_empty_ammo_heavy_exits_lob_spot(cad_arena) -> None:
+    """Heavy in COMBAT with lob enabled but 0 42mm, 100/100 cap exhausted, 0 gold MUST exit B1/B2/B3 (R1/R2/R3)."""
+    cfg = MatchConfig.v9_realistic(
+        domain_randomization=False,
+        heavy_lob_probability=1.0,
+        dart_launch_probability_per_gate=0.0,
+    )
+
+    for team in ("blue", "red"):
+        enemy = "red" if team == "blue" else "blue"
+        env = RMUC2027SentryEnv(arena=cad_arena, config=cfg, seed=908)
+        env.reset(seed=908)
+        env.match_time_s = 200.0
+        env.team_heavy_lob_enabled[team] = True
+        env.team_dart_blind_remaining_s[team] = 0.0
+        env.position_full_control[f"{enemy}_outpost_pos"] = False
+
+        # Keep allies at central highland (not on lob spots)
+        cx, cy = env._safe_central_point(team)
+        for suffix in ("standard", "standard_2", "sentry"):
+            env.robots[f"{team}_{suffix}"].x = cx
+            env.robots[f"{team}_{suffix}"].y = cy
+
+        he = env.robots[f"{team}_hero_engineer"]
+        he.phase = HeroEngineerPhase.COMBAT
+        he.hp = he.max_hp = 600.0
+        he.weakened = False
+        he.needs_supply_heal = False
+        he.ammo = 20
+        he.pending_remote_ammo = 0
+        env.team_42mm_bought[team] = 0
+        env.team_gold[team] = 500.0
+
+        ctrl = env.npc_controllers[team]
+        spots = _heavy_lob_spots(env.arena, team)
+
+        # Sanity check: with 42mm ammo available, lobbing heavy picks heavy_base_lob on a lob spot
+        lob_target = ctrl.select_heavy_combat_target(env)
+        assert ctrl.get_intent_state(he.robot_id)["intent"] == "heavy_base_lob"
+        assert any(math.hypot(lob_target[0] - sx, lob_target[1] - sy) < 0.2 for sx, sy in spots)
+
+        # Place heavy on the lob spot and exhaust all 42mm ammo, buy cap, and gold
+        he.x, he.y = lob_target
+        he.ammo = 0
+        he.pending_remote_ammo = 0
+        env.team_42mm_bought[team] = 100
+        env.team_gold[team] = 0.0
+        env.match_time_s += 5.0
+
+        new_target = ctrl.select_heavy_combat_target(env)
+        new_intent = ctrl.get_intent_state(he.robot_id)["intent"]
+        assert new_intent != "heavy_base_lob"
+        assert new_intent in {
+            "heavy_frontline",
+            "attack_enemy_fortress",
+            "defend_fortress",
+            "escort_ally",
+        }
+        assert all(
+            math.hypot(new_target[0] - sx, new_target[1] - sy) > 1.5
+            for sx, sy in spots
+        ), f"{team} empty-ammo heavy stayed near lob spot: {new_target}"
+
+
+def test_v9_npc_no_comms_zero_leak_and_archetype_determinism(cad_arena) -> None:
+    """Under radar_comms_probability=0.0, hidden enemies >12m behind obstacle leak 0 info; identical seeds are bit-identical."""
+    cfg_no_comms = MatchConfig.v9_realistic(
+        domain_randomization=False,
+        radar_comms_probability=0.0,
+        dart_launch_probability_per_gate=0.0,
+    )
+
+    def _run_hidden_enemy_probe(team: str, hidden_pos_variant: int) -> Tuple[Tuple[float, float], Tuple[float, float], Tuple[float, float], str, str, str]:
+        enemy = "red" if team == "blue" else "blue"
+        env = RMUC2027SentryEnv(arena=cad_arena, config=cfg_no_comms, seed=909)
+        env.reset(seed=909)
+        assert env.team_has_radar_comms["blue"] is False
+        assert env.team_has_radar_comms["red"] is False
+
+        env.match_time_s = 100.0
+        env.team_dart_blind_remaining_s[team] = 0.0
+        # Slight base HP drop so counter_heavy would strongly trigger if enemy heavy leaked
+        if team == "blue":
+            env.blue_base_hp = 8000.0
+        else:
+            env.red_base_hp = 8000.0
+
+        # Place ALL own robots on own fortress/outpost side, no sentry lock
+        own_fx, own_fy = env.landmarks[team]["fortress"]
+        own_fz = _arena_elevation(env.arena, own_fx, own_fy)
+        for suffix in ("sentry", "standard", "standard_2", "hero_engineer"):
+            r = env.robots[f"{team}_{suffix}"]
+            r.alive = True
+            r.x, r.y, r.z = own_fx, own_fy, own_fz
+            r.hp = r.max_hp
+            r.ammo = 150
+            r.weakened = False
+            r.needs_supply_heal = False
+            r.locked_target_id = None
+        env.robots[f"{team}_hero_engineer"].phase = HeroEngineerPhase.COMBAT
+
+        # Place ALL enemy robots >12m away behind the central obstacle at one of two distinct hidden locations
+        if hidden_pos_variant == 0:
+            ex, ey = env.landmarks[enemy]["fortress"]
+        else:
+            ex, ey = env.landmarks[enemy]["base"]
+        ez = _arena_elevation(env.arena, ex, ey)
+        for suffix in ("sentry", "standard", "standard_2", "hero_engineer"):
+            er = env.robots[f"{enemy}_{suffix}"]
+            er.alive = True
+            er.x, er.y, er.z = ex, ey, ez
+            er.hp = 0.25 * er.max_hp  # low HP bait if leaked
+            if suffix == "hero_engineer":
+                er.phase = HeroEngineerPhase.COMBAT
+
+        # Verify distance > 12m and zero 3D LOS for every ally-enemy pair
+        for a in env.robots.values():
+            if a.team != team:
+                continue
+            for e in env.robots.values():
+                if e.team != enemy:
+                    continue
+                assert math.hypot(a.x - e.x, a.y - e.y) > 12.0
+                assert env._has_sensor_vision(a, e) is False
+
+        ctrl = env.npc_controllers[team]
+        ctrl._refresh_squad_perception(env)
+        known, has_local = ctrl._known_enemies_for(env, env.robots[f"{team}_standard"])
+        assert known == []
+        assert has_local is False
+        assert ctrl.squad_focus_xy is None
+        assert ctrl.squad_focus_target_id is None
+
+        t1 = ctrl.select_infantry_target(env, slot=1)
+        t2 = ctrl.select_infantry_target(env, slot=2)
+        th = ctrl.select_heavy_combat_target(env)
+        i1 = ctrl.get_intent_state(f"{team}_standard")["intent"]
+        i2 = ctrl.get_intent_state(f"{team}_standard_2")["intent"]
+        ih = ctrl.get_intent_state(f"{team}_hero_engineer")["intent"]
+        assert i1 not in ("counter_heavy", "focus_fire")
+        assert i2 not in ("counter_heavy", "focus_fire")
+        return t1, t2, th, i1, i2, ih
+
+    # Zero-leak invariance: moving hidden enemies between two distinct hidden locations produces identical targets
+    for team in ("blue", "red"):
+        res_a = _run_hidden_enemy_probe(team, hidden_pos_variant=0)
+        res_b = _run_hidden_enemy_probe(team, hidden_pos_variant=1)
+        assert res_a == res_b, f"{team} NPC leaked hidden enemy position: {res_a} vs {res_b}"
+
+    # Archetype & step-by-step determinism under identical seeds
+    cfg_det = MatchConfig.v9_realistic(domain_randomization=False)
+    env_a = RMUC2027SentryEnv(arena=cad_arena, config=cfg_det, seed=9909)
+    env_b = RMUC2027SentryEnv(arena=cad_arena, config=cfg_det, seed=9909)
+    env_a.reset(seed=9909)
+    env_b.reset(seed=9909)
+
+    assert env_a.team_npc_archetype == env_b.team_npc_archetype
+    for team in ("blue", "red"):
+        assert env_a.team_npc_archetype[team] in TEAM_ARCHETYPES
+        assert env_a.npc_controllers[team].params == env_b.npc_controllers[team].params
+
+    non_sentry_ids = (
+        "blue_standard",
+        "blue_standard_2",
+        "blue_hero_engineer",
+        "red_standard",
+        "red_standard_2",
+        "red_hero_engineer",
+    )
+    for _ in range(15):
+        env_a.step(int(TacticalAction.CONTEST_CENTRAL_BUFF))
+        env_b.step(int(TacticalAction.CONTEST_CENTRAL_BUFF))
+        for rid in non_sentry_ids:
+            ra, rb = env_a.robots[rid], env_b.robots[rid]
+            team = ra.team
+            assert ra.target_xy == rb.target_xy
+            assert (ra.x, ra.y) == (rb.x, rb.y)
+            assert env_a.npc_controllers[team].get_intent_state(rid) == env_b.npc_controllers[team].get_intent_state(rid)
+
+    # Confirm the 5-archetype pool samples multiple distinct personalities across seeds
+    sampled = set()
+    syn_env = RMUC2027SentryEnv(arena=SyntheticArena25D(), config=cfg_det, seed=0)
+    for s in range(12):
+        syn_env.reset(seed=100 + s)
+        sampled.add(syn_env.team_npc_archetype["blue"])
+        sampled.add(syn_env.team_npc_archetype["red"])
+    assert sampled.issubset(set(TEAM_ARCHETYPES))
+    assert len(sampled) >= 3
+
+
+def test_v9_per_role_inter_robot_collision_and_mass_blocking(cad_arena) -> None:
+    """V9 enforces per-role collision radii (heavy 0.36m, sentry/infantry 0.28m) with tangential slide & mass blocking."""
+    cfg = MatchConfig.v9_realistic(domain_randomization=False, radar_comms_probability=1.0)
+    assert cfg.enable_robot_collision is True
+    env = RMUC2027SentryEnv(arena=cad_arena, config=cfg, seed=910)
+    env.reset(seed=910)
+
+    # 1) Role collision radii and masses
+    assert env._robot_collision_radius("hero_engineer") == pytest.approx(0.36)
+    assert env._robot_collision_radius("sentry") == pytest.approx(0.28)
+    assert env._robot_collision_radius("standard") == pytest.approx(0.28)
+    assert env._robot_collision_mass("hero_engineer") > env._robot_collision_mass("sentry") > env._robot_collision_mass("standard")
+
+    # 2) Mass-weighted depenetration separates overlapping Heavy & Infantry without wall/restricted penetration
+    he = env.robots["blue_hero_engineer"]
+    std = env.robots["blue_standard"]
+    he.phase = HeroEngineerPhase.COMBAT
+    he.x, he.y = 6.0, 2.0
+    std.x, std.y = 6.20, 2.0  # 0.20m apart < 0.36 + 0.28 = 0.64m
+    pre_he_x, pre_std_x = he.x, std.x
+    env._resolve_robot_collisions()
+    sep = math.hypot(he.x - std.x, he.y - std.y)
+    assert sep >= 0.64 - 1e-3, f"expected >=0.64m separation, got {sep}"
+    # Lighter infantry must be displaced more than heavier hero_engineer
+    assert abs(std.x - pre_std_x) > abs(he.x - pre_he_x) * 1.8
+
+    # 3) Tangential slide prevents head-on ghosting when Sentry walks directly toward stationary Heavy
+    sen = env.robots["blue_sentry"]
+    he.x, he.y = 6.0, 2.0
+    sen.x, sen.y = 5.36, 2.0  # right at contact boundary 0.64m
+    nx, ny = env._apply_tangential_collision_slide(sen, 5.50, 2.0)  # trying to move +0.14m straight into heavy
+    assert math.hypot(nx - he.x, ny - he.y) >= 0.64 - 1e-3
+    assert abs(ny - 2.0) > 0.01  # slipped tangentially around heavy instead of penetrating
+
+    # 4) Multi-step real-CAD closed-loop rollout keeps alive robots separated & zero restricted violations
+    env.reset(seed=911)
+    for _ in range(40):
+        env.step(int(TacticalAction.CONTEST_CENTRAL_BUFF))
+    assert env.restricted_zone_violations == 0
+    alive = [r for r in env.robots.values() if r.alive]
+    for i in range(len(alive)):
+        for j in range(i + 1, len(alive)):
+            d = math.hypot(alive[i].x - alive[j].x, alive[i].y - alive[j].y)
+            min_d = env._robot_collision_radius(alive[i].role) + env._robot_collision_radius(alive[j].role)
+            assert d >= min_d - 0.08, f"severe overlap between {alive[i].robot_id} and {alive[j].robot_id}: {d:.3f} < {min_d:.3f}"
