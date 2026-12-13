@@ -14,7 +14,7 @@ from pathlib import Path
 import threading
 from dataclasses import dataclass
 from functools import wraps
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Collection, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -70,6 +70,8 @@ def semantic_schema_metadata() -> Dict[str, Any]:
 
 def validate_semantic_schema(meta: Mapping[str, Any]) -> None:
     """Validate that checkpoint semantic schema matches current encoding order and width."""
+    if not isinstance(meta, Mapping):
+        raise ValueError(f"Semantic schema must be a mapping, got {type(meta).__name__}")
     expected = semantic_schema_metadata()
     for key in ("schema_version", "tactics", "priorities", "aggressions", "slot_dim", "pair_dim"):
         if meta.get(key) != expected[key]:
@@ -813,20 +815,106 @@ def save_semantic_queue_json(queue: SemanticQueue, path: str | Path) -> Path:
     return p
 
 
-def load_semantic_queue_json(path: str | Path) -> SemanticQueue:
+KNOWN_EVIDENCE_KEYS: frozenset[str] = frozenset(
+    {
+        "match.time_s",
+        "own_sentry.alive",
+        "own_sentry.hp_ratio",
+        "enemy_sentry.alive",
+        "enemy_sentry.hp_ratio",
+        "own_outpost.hp_ratio",
+        "enemy_outpost.destroyed",
+        "own_base.hp_ratio",
+        "enemy_base.hp_ratio",
+        "own_base.armor_open",
+        "enemy_base.armor_open",
+        "own_rune.activated",
+        "own_large_rune.active",
+        "enemy_large_rune.active",
+        "own_fortress.under_attack",
+        "enemy_heavy.combat",
+    }
+)
+
+_ALLOWED_QUEUE_JSON_KEYS: frozenset[str] = frozenset(
+    {
+        "schema_version",
+        "semantic_schema",
+        "queue_id",
+        "fallback",
+        "items",
+    }
+)
+
+
+def _collect_evidence_keys(node: Any, out: List[str]) -> None:
+    if not isinstance(node, dict):
+        return
+    op = node.get("op")
+    if op == "evidence" and isinstance(node.get("key"), str):
+        out.append(node["key"])
+    elif op in ("all", "any") and isinstance(node.get("children"), list):
+        for child in node["children"]:
+            _collect_evidence_keys(child, out)
+    elif op in ("held_for", "accumulated_for"):
+        _collect_evidence_keys(node.get("predicate"), out)
+
+
+def load_semantic_queue_json(
+    path: str | Path,
+    *,
+    allowed_evidence_keys: Optional[Collection[str]] = KNOWN_EVIDENCE_KEYS,
+) -> SemanticQueue:
     """Load and validate a custom pre-match SemanticQueue from a JSON file."""
     p = Path(path)
     data = json.loads(p.read_text(encoding="utf-8"))
     if not isinstance(data, dict):
         raise ValueError("Semantic queue JSON root must be an object.")
-    ver = data.get("schema_version")
-    if ver is not None and ver != SEMANTIC_SCHEMA_VERSION:
-        raise ValueError(f"Unsupported semantic queue schema_version {ver!r}, expected {SEMANTIC_SCHEMA_VERSION!r}")
-    queue_id = data.get("queue_id") or p.stem
-    items = data.get("items")
-    fallback = data.get("fallback", DEFAULT_FALLBACK_CONTEXT)
+    unknown_keys = sorted(set(data.keys()) - _ALLOWED_QUEUE_JSON_KEYS)
+    if unknown_keys:
+        raise ValueError(
+            f"Unknown top-level key(s) in semantic queue JSON: {unknown_keys}. "
+            f"Allowed keys: {sorted(_ALLOWED_QUEUE_JSON_KEYS)}"
+        )
+    if "items" not in data:
+        raise ValueError("Semantic queue JSON must include required top-level key 'items'.")
+    if "schema_version" in data:
+        ver = data["schema_version"]
+        if not isinstance(ver, str) or ver != SEMANTIC_SCHEMA_VERSION:
+            raise ValueError(
+                f"Unsupported semantic queue schema_version {ver!r}, expected {SEMANTIC_SCHEMA_VERSION!r}"
+            )
+    if "semantic_schema" in data:
+        validate_semantic_schema(data["semantic_schema"])
+    if "queue_id" in data:
+        raw_qid = data["queue_id"]
+        if not isinstance(raw_qid, str) or not raw_qid.strip():
+            raise ValueError(
+                f"Semantic queue JSON 'queue_id' must be a non-empty string, got {raw_qid!r}"
+            )
+        queue_id = raw_qid
+    else:
+        queue_id = p.stem
+        if not queue_id:
+            raise ValueError("Semantic queue JSON missing 'queue_id' and file stem is empty.")
+    items = data["items"]
+    fallback = data["fallback"] if "fallback" in data else DEFAULT_FALLBACK_CONTEXT
     q = SemanticQueue()
-    q.replace(str(queue_id), items, fallback, expected_revision=0)
+    q.replace(queue_id, items, fallback, expected_revision=0)
+    if allowed_evidence_keys is not None:
+        allowed_set = frozenset(allowed_evidence_keys)
+        bad_keys: List[str] = []
+        for item in q.items:
+            keys: List[str] = []
+            _collect_evidence_keys(item["complete_when"], keys)
+            for k in keys:
+                if k not in allowed_set:
+                    bad_keys.append(k)
+        if bad_keys:
+            raise ValueError(
+                f"Unknown evidence key(s) in semantic queue JSON: {sorted(set(bad_keys))}. "
+                f"Allowed keys: {sorted(allowed_set)}"
+            )
     return q
 
 

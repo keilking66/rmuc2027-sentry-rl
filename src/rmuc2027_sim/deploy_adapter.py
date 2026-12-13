@@ -9,9 +9,11 @@ hard safety shield.
 
 from __future__ import annotations
 
+import json
 import math
 from pathlib import Path
-from typing import Any, Dict, Optional, Tuple, Union
+from typing import Any, Dict, Optional, Sequence, Tuple, Union
+import warnings
 
 import numpy as np
 import torch
@@ -22,21 +24,82 @@ from .env import (
     MatchConfig,
     TacticalAction,
     _arena_is_passable,
+    _assembly_core_point,
     _semantic_anchor,
     _snap_to_navigable,
     _tunnel_guard_target,
     load_default_arena,
 )
+from .map_25d import ArenaMap25D
 from .semantic_queue import (
+    DEFAULT_FALLBACK_CONTEXT,
     SEMANTIC_OBS_DIM,
     SEMANTIC_PAIR_OBS_DIM,
     encode_semantic_context,
     encode_semantic_pair,
+    semantic_schema_metadata,
+    validate_semantic_schema,
 )
 
 OBS_DIM = 99
 SEMANTIC_POLICY_OBS_DIM = OBS_DIM + SEMANTIC_PAIR_OBS_DIM  # 99 + 32 = 131
 NUM_ACTIONS = len(TacticalAction)
+
+_ENEMY_UNIT_INDICES: Tuple[int, ...] = (2, 3, 4)
+_NO_COMMS_MASK_OFFSETS: Tuple[int, ...] = (1, 2, 3, 5, 6, 7, 8, 9, 10)
+
+
+def _sanitize_offset(offset_norm: Sequence[float]) -> Tuple[float, float]:
+    """Sanitize non-finite (NaN/Inf) offsets to 0.0 and clip to [-1.0, 1.0]."""
+    dx_raw = float(offset_norm[0])
+    dy_raw = float(offset_norm[1])
+    dx_n = max(-1.0, min(1.0, dx_raw)) if math.isfinite(dx_raw) else 0.0
+    dy_n = max(-1.0, min(1.0, dy_raw)) if math.isfinite(dy_raw) else 0.0
+    return dx_n, dy_n
+
+
+def _extract_xy(ctx: Dict[str, Any], key: str) -> Optional[Tuple[float, float]]:
+    """Safely extract finite (x, y) coordinates from context dict; returns None if absent or None."""
+    val = ctx.get(key)
+    if val is None:
+        return None
+    if not isinstance(val, (tuple, list, np.ndarray)) or len(val) < 2:
+        raise ValueError(f"context[{key!r}] must be a 2-element (x, y) sequence or None, got {val!r}")
+    x, y = float(val[0]), float(val[1])
+    if not (math.isfinite(x) and math.isfinite(y)):
+        return None
+    return (x, y)
+
+
+def mask_obs_for_comms_dropout(
+    obs: Any,
+    enemy_in_local_vision: Optional[Sequence[bool]] = None,
+) -> np.ndarray:
+    """Apply RMUC 2027 Option A no-comms masking to a 99-dim or 131-dim observation.
+
+    Preserves allied unit channels and referee-broadcast enemy alive/HP channels
+    (unit block offsets +0 and +4) while zeroing out position, heat, ammo, visible,
+    and phase one-hot for enemy units (slots 2, 3, 4) outside local <=6.5 m LOS vision.
+    """
+    arr = np.asarray(obs, dtype=np.float32).copy()
+    if arr.ndim != 1 or arr.shape[0] < OBS_DIM:
+        raise ValueError(f"Expected 1D observation of length >= {OBS_DIM}, got shape {arr.shape}")
+    if enemy_in_local_vision is not None:
+        if len(enemy_in_local_vision) != len(_ENEMY_UNIT_INDICES):
+            raise ValueError(
+                f"enemy_in_local_vision must have length {len(_ENEMY_UNIT_INDICES)}, "
+                f"got {len(enemy_in_local_vision)}"
+            )
+        vis_flags = [bool(v) for v in enemy_in_local_vision]
+    else:
+        vis_flags = [bool(arr[44 + 11 * u + 7] > 0.5) for u in _ENEMY_UNIT_INDICES]
+
+    for u_idx, in_vis in zip(_ENEMY_UNIT_INDICES, vis_flags):
+        if not in_vis:
+            base_idx = 44 + 11 * u_idx
+            for off in _NO_COMMS_MASK_OFFSETS:
+                arr[base_idx + off] = 0.0
+    return arr
 
 
 class ActorCritic(nn.Module):
@@ -135,12 +198,28 @@ def export_hybrid_policy_torchscript(
     act_dim: int = NUM_ACTIONS,
     hidden: int = 128,
 ) -> Path:
-    """Export a HybridSemanticActorCritic checkpoint (.pt) to TorchScript."""
+    """Export a HybridSemanticActorCritic checkpoint (.pt) to TorchScript with embedded semantic_schema.json."""
+    if int(act_dim) != NUM_ACTIONS:
+        raise ValueError(f"Expected act_dim={NUM_ACTIONS}, got {act_dim}")
     ckpt = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
+    schema_doc: Dict[str, Any]
+    if isinstance(ckpt, dict) and "semantic_schema" in ckpt and ckpt["semantic_schema"] is not None:
+        validate_semantic_schema(ckpt["semantic_schema"])
+        schema_doc = dict(ckpt["semantic_schema"])
+    else:
+        schema_doc = semantic_schema_metadata()
     state_dict = ckpt["model"] if isinstance(ckpt, dict) and "model" in ckpt else ckpt
+    if not isinstance(state_dict, dict):
+        raise ValueError(f"Unsupported checkpoint format at {checkpoint_path}")
     if "net.0.weight" in state_dict:
         hidden = int(state_dict["net.0.weight"].shape[0])
         obs_dim = int(state_dict["net.0.weight"].shape[1])
+    if "actor.weight" in state_dict:
+        inferred_act = int(state_dict["actor.weight"].shape[0])
+        if inferred_act != int(act_dim):
+            raise ValueError(
+                f"Checkpoint act_dim={inferred_act} does not match expected NUM_ACTIONS={NUM_ACTIONS}"
+            )
     model = HybridSemanticActorCritic(obs_dim=obs_dim, act_dim=act_dim, hidden=hidden)
     model.load_state_dict(state_dict)
     model.eval()
@@ -149,7 +228,10 @@ def export_hybrid_policy_torchscript(
     scripted = torch.jit.trace(wrapper, example)
     out = Path(output_path)
     out.parent.mkdir(parents=True, exist_ok=True)
-    scripted.save(str(out))
+    extra_files = {
+        "semantic_schema.json": json.dumps(schema_doc, sort_keys=True).encode("utf-8"),
+    }
+    scripted.save(str(out), _extra_files=extra_files)
     return out
 
 
@@ -173,8 +255,23 @@ def export_policy_torchscript(
     hidden: int = 128,
 ) -> Path:
     """Export an ActorCritic checkpoint (.pt) to a standalone TorchScript file."""
+    if int(act_dim) != NUM_ACTIONS:
+        raise ValueError(f"Expected act_dim={NUM_ACTIONS}, got {act_dim}")
     ckpt = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
+    if isinstance(ckpt, dict) and "semantic_schema" in ckpt and ckpt["semantic_schema"] is not None:
+        validate_semantic_schema(ckpt["semantic_schema"])
     state_dict = ckpt["model"] if isinstance(ckpt, dict) and "model" in ckpt else ckpt
+    if not isinstance(state_dict, dict):
+        raise ValueError(f"Unsupported checkpoint format at {checkpoint_path}")
+    if "net.0.weight" in state_dict:
+        hidden = int(state_dict["net.0.weight"].shape[0])
+        obs_dim = int(state_dict["net.0.weight"].shape[1])
+    if "actor.weight" in state_dict:
+        inferred_act = int(state_dict["actor.weight"].shape[0])
+        if inferred_act != int(act_dim):
+            raise ValueError(
+                f"Checkpoint act_dim={inferred_act} does not match expected NUM_ACTIONS={NUM_ACTIONS}"
+            )
     model = ActorCritic(obs_dim=obs_dim, act_dim=act_dim, hidden=hidden)
     model.load_state_dict(state_dict)
     model.eval()
@@ -197,58 +294,191 @@ class SentryPolicyAdapter:
         team: str = "blue",
         arena: Optional[ArenaLike] = None,
         config: Optional[MatchConfig] = None,
-        obs_dim: int = OBS_DIM,
+        obs_dim: Optional[int] = None,
         hidden_dim: int = 128,
     ) -> None:
         if team not in ("blue", "red"):
             raise ValueError(f"team must be 'blue' or 'red', got {team!r}")
+        if obs_dim is not None and int(obs_dim) <= 0:
+            raise ValueError(f"obs_dim must be a positive int or None, got {obs_dim!r}")
         self.model_path = Path(model_path)
         self.team = team
-        self.arena: ArenaLike = arena if arena is not None else load_default_arena()
+        raw_arena: ArenaLike = arena if arena is not None else load_default_arena()
         self.config: MatchConfig = config if config is not None else MatchConfig()
-        self.obs_dim = int(obs_dim)
-        self.is_torchscript = False
-        self.is_hybrid = False
-        self.model: nn.Module = self._load_model(self.model_path, obs_dim=self.obs_dim, hidden_dim=hidden_dim)
+        if (
+            self.config.enforce_central_obstacle_los_height
+            and isinstance(raw_arena, ArenaMap25D)
+        ):
+            self.arena: ArenaLike = raw_arena.with_central_obstacle_los_height(
+                self.config.central_obstacle_min_los_height_m
+            )
+        else:
+            self.arena = raw_arena
+        self.obs_dim: int = int(obs_dim) if obs_dim is not None else OBS_DIM
+        self.is_torchscript: bool = False
+        self.is_hybrid: bool = False
+        self.semantic_schema: Optional[Dict[str, Any]] = None
+        self.model: nn.Module = self._load_model(
+            self.model_path,
+            obs_dim=int(obs_dim) if obs_dim is not None else None,
+            hidden_dim=hidden_dim,
+        )
 
-    def _load_model(self, path: Path, obs_dim: int, hidden_dim: int) -> nn.Module:
+    def _load_model(self, path: Path, obs_dim: Optional[int], hidden_dim: int) -> nn.Module:
         if not path.exists():
             raise FileNotFoundError(f"Model file not found: {path}")
-        # Try TorchScript first
+
+        # Try TorchScript first; once loaded as TorchScript, NEVER fall through to torch.load.
+        extra_files: Dict[str, Any] = {"semantic_schema.json": ""}
+        ts_mod: Optional[torch.jit.ScriptModule] = None
         try:
-            ts_mod = torch.jit.load(str(path), map_location="cpu")
-            ts_mod.eval()
-            self.is_torchscript = True
-            with torch.inference_mode():
-                probe = ts_mod(torch.zeros((1, obs_dim), dtype=torch.float32))
-                self.is_hybrid = isinstance(probe, torch.Tensor) and probe.shape[-1] == NUM_ACTIONS + 2
-            return ts_mod
+            ts_mod = torch.jit.load(str(path), map_location="cpu", _extra_files=extra_files)
         except Exception:
-            pass
+            ts_mod = None
+
+        if ts_mod is not None:
+            ts_mod.eval()
+            raw_schema = extra_files.get("semantic_schema.json", "")
+            if isinstance(raw_schema, bytes):
+                raw_schema = raw_schema.decode("utf-8")
+            if raw_schema:
+                try:
+                    schema_doc = json.loads(raw_schema)
+                except Exception as exc:
+                    raise ValueError(
+                        f"Invalid semantic_schema.json in TorchScript archive {path}: {exc}"
+                    ) from exc
+                validate_semantic_schema(schema_doc)
+                self.semantic_schema = dict(schema_doc)
+
+            inferred_obs: Optional[int] = None
+            for pname, param in ts_mod.named_parameters():
+                if (
+                    pname in ("model.net.0.weight", "net.0.weight")
+                    or pname.endswith(".net.0.weight")
+                ) and param.ndim == 2:
+                    inferred_obs = int(param.shape[1])
+                    break
+
+            probe: Any = None
+            resolved_obs_dim: Optional[int] = None
+            if obs_dim is not None:
+                if inferred_obs is not None and inferred_obs != obs_dim:
+                    raise ValueError(
+                        f"TorchScript obs_dim={inferred_obs} does not match expected obs_dim={obs_dim}"
+                    )
+                try:
+                    with torch.inference_mode():
+                        probe = ts_mod(torch.zeros((1, obs_dim), dtype=torch.float32))
+                except Exception as exc:
+                    raise ValueError(
+                        f"TorchScript model at {path} failed probe with obs_dim={obs_dim}: {exc}"
+                    ) from exc
+                resolved_obs_dim = int(obs_dim)
+            else:
+                candidates: Tuple[int, ...] = (
+                    (inferred_obs,)
+                    if inferred_obs is not None
+                    else (SEMANTIC_POLICY_OBS_DIM, OBS_DIM, OBS_DIM + SEMANTIC_OBS_DIM)
+                )
+                last_exc: Optional[Exception] = None
+                for cand_dim in candidates:
+                    try:
+                        with torch.inference_mode():
+                            probe = ts_mod(torch.zeros((1, cand_dim), dtype=torch.float32))
+                        resolved_obs_dim = int(cand_dim)
+                        break
+                    except Exception as exc:
+                        last_exc = exc
+                if resolved_obs_dim is None or probe is None:
+                    raise ValueError(
+                        f"Could not auto-detect obs_dim for TorchScript model at {path}: {last_exc}"
+                    ) from last_exc
+
+            if isinstance(probe, tuple):
+                if not probe or not isinstance(probe[0], torch.Tensor):
+                    raise ValueError(f"Unsupported TorchScript tuple output from {path}")
+                act_dim_out = int(probe[0].shape[-1])
+                if act_dim_out != NUM_ACTIONS:
+                    raise ValueError(
+                        f"TorchScript act_dim={act_dim_out} does not match expected NUM_ACTIONS={NUM_ACTIONS}"
+                    )
+                self.is_hybrid = len(probe) == 3
+            elif isinstance(probe, torch.Tensor):
+                out_dim = int(probe.shape[-1])
+                if out_dim == NUM_ACTIONS + 2:
+                    self.is_hybrid = True
+                elif out_dim == NUM_ACTIONS:
+                    self.is_hybrid = False
+                else:
+                    raise ValueError(
+                        f"TorchScript output dim={out_dim} does not match expected "
+                        f"NUM_ACTIONS={NUM_ACTIONS} or hybrid {NUM_ACTIONS + 2}"
+                    )
+            else:
+                raise ValueError(f"Unsupported TorchScript output type: {type(probe).__name__}")
+
+            self.obs_dim = resolved_obs_dim
+            self.is_torchscript = True
+            if self.semantic_schema is None and self.obs_dim > OBS_DIM:
+                warnings.warn(
+                    f"TorchScript semantic model {path.name} has no embedded semantic_schema.json; "
+                    "loading in backward-compatible legacy mode.",
+                    UserWarning,
+                    stacklevel=3,
+                )
+            return ts_mod
 
         ckpt = torch.load(path, map_location="cpu", weights_only=True)
+        if isinstance(ckpt, dict) and "semantic_schema" in ckpt and ckpt["semantic_schema"] is not None:
+            validate_semantic_schema(ckpt["semantic_schema"])
+            self.semantic_schema = dict(ckpt["semantic_schema"])
         state_dict = ckpt["model"] if isinstance(ckpt, dict) and "model" in ckpt else ckpt
         if not isinstance(state_dict, dict):
             raise ValueError(f"Unsupported checkpoint format at {path}")
-        # Infer hidden dim from state_dict if present
+
+        inferred_obs_pt: Optional[int] = None
         if "net.0.weight" in state_dict:
             hidden_dim = int(state_dict["net.0.weight"].shape[0])
-            inferred_obs = int(state_dict["net.0.weight"].shape[1])
-            if inferred_obs != obs_dim:
-                raise ValueError(f"Checkpoint obs_dim={inferred_obs} does not match expected obs_dim={obs_dim}")
+            inferred_obs_pt = int(state_dict["net.0.weight"].shape[1])
+
+        if obs_dim is None:
+            if inferred_obs_pt is not None:
+                resolved_obs_dim = inferred_obs_pt
+            elif isinstance(ckpt, dict) and isinstance(ckpt.get("obs_dim"), int):
+                resolved_obs_dim = int(ckpt["obs_dim"])
+            else:
+                raise ValueError(f"Could not auto-detect obs_dim from checkpoint at {path}")
+        else:
+            resolved_obs_dim = int(obs_dim)
+            if inferred_obs_pt is not None and inferred_obs_pt != resolved_obs_dim:
+                raise ValueError(
+                    f"Checkpoint obs_dim={inferred_obs_pt} does not match expected obs_dim={resolved_obs_dim}"
+                )
+
+        if "actor.weight" in state_dict:
+            inferred_act = int(state_dict["actor.weight"].shape[0])
+            if inferred_act != NUM_ACTIONS:
+                raise ValueError(
+                    f"Checkpoint act_dim={inferred_act} does not match expected NUM_ACTIONS={NUM_ACTIONS}"
+                )
+
         if "offset_head.weight" in state_dict:
-            model: nn.Module = HybridSemanticActorCritic(obs_dim=obs_dim, act_dim=NUM_ACTIONS, hidden=hidden_dim)
+            model: nn.Module = HybridSemanticActorCritic(
+                obs_dim=resolved_obs_dim, act_dim=NUM_ACTIONS, hidden=hidden_dim
+            )
             self.is_hybrid = True
         else:
-            model = ActorCritic(obs_dim=obs_dim, act_dim=NUM_ACTIONS, hidden=hidden_dim)
+            model = ActorCritic(obs_dim=resolved_obs_dim, act_dim=NUM_ACTIONS, hidden=hidden_dim)
             self.is_hybrid = False
         model.load_state_dict(state_dict)
         model.eval()
+        self.obs_dim = resolved_obs_dim
         self.is_torchscript = False
         return model
 
     def validate_obs(self, obs: Any) -> np.ndarray:
-        """Validate that obs is a finite 1D float32 vector of length obs_dim (99)."""
+        """Validate that obs is a finite 1D float32 vector of length obs_dim."""
         arr = np.asarray(obs, dtype=np.float32)
         if arr.ndim != 1 or arr.shape[0] != self.obs_dim:
             raise ValueError(f"Expected 1D observation of shape ({self.obs_dim},), got {arr.shape}")
@@ -256,8 +486,17 @@ class SentryPolicyAdapter:
             raise ValueError("Observation contains NaN or Inf values")
         return arr
 
+    def _safe_central_point(self) -> Tuple[float, float]:
+        """Central Highland contesting anchor guaranteed outside both R57 Assembly Restricted Zones."""
+        if self.config.enable_assembly_restricted_zone and isinstance(self.arena, ArenaMap25D):
+            cy = 0.5 * (self.arena.y_min + self.arena.y_max)
+            if self.team == "blue":
+                return _snap_to_navigable(self.arena, 2.20, 2.40)
+            return _snap_to_navigable(self.arena, -2.20, 2.0 * cy - 2.40)
+        return _semantic_anchor(self.arena, "central_highland", self.team)
+
     def is_in_restricted_zone(self, x: float, y: float) -> bool:
-        """Check R56 (enemy base), R57 (enemy supply/assembly), and R64 (dart launch)."""
+        """Check R56 (enemy base), R57 (enemy supply/workbench/assembly), and R64 (dart launch)."""
         eb_x, eb_y = _semantic_anchor(self.arena, "enemy_base", self.team)
         if math.hypot(x - eb_x, y - eb_y) < self.config.restricted_base_radius_m:
             return True
@@ -271,6 +510,11 @@ class SentryPolicyAdapter:
             dx, dy = _semantic_anchor(self.arena, d_name, self.team)
             if math.hypot(x - dx, y - dy) < self.config.restricted_dart_radius_m:
                 return True
+        if self.config.enable_assembly_restricted_zone:
+            other = "red" if self.team == "blue" else "blue"
+            ax, ay = _assembly_core_point(self.arena, other)
+            if math.hypot(x - ax, y - ay) < self.config.restricted_assembly_radius_m:
+                return True
         return False
 
     def apply_safety_shield(self, tx: float, ty: float) -> Tuple[float, float, bool]:
@@ -278,7 +522,7 @@ class SentryPolicyAdapter:
         if not self.is_in_restricted_zone(tx, ty):
             return float(tx), float(ty), False
 
-        cx, cy = _semantic_anchor(self.arena, "central_highland", self.team)
+        cx, cy = self._safe_central_point()
         dx, dy = cx - tx, cy - ty
         dist = math.hypot(dx, dy)
         if dist < 1e-6:
@@ -324,12 +568,14 @@ class SentryPolicyAdapter:
         """Map TacticalAction (0..10) to a ROS2/Nav2-friendly command dict with safety shield."""
         act = TacticalAction(int(action_id))
         ctx = context or {}
+        dx_n, dy_n = _sanitize_offset(offset_norm)
 
         if act == TacticalAction.SWITCH_POSTURE_ATTACK:
             return {
                 "tactical_action": act.name,
                 "action_id": int(act),
                 "goal_xy_m": None,
+                "offset_norm": [dx_n, dy_n],
                 "posture": "attack",
                 "safety_shield_applied": False,
             }
@@ -338,6 +584,7 @@ class SentryPolicyAdapter:
                 "tactical_action": act.name,
                 "action_id": int(act),
                 "goal_xy_m": None,
+                "offset_norm": [dx_n, dy_n],
                 "posture": "defense",
                 "safety_shield_applied": False,
             }
@@ -346,26 +593,36 @@ class SentryPolicyAdapter:
                 "tactical_action": act.name,
                 "action_id": int(act),
                 "goal_xy_m": None,
+                "offset_norm": [dx_n, dy_n],
                 "posture": "move",
                 "safety_shield_applied": False,
             }
 
+        other = "red" if self.team == "blue" else "blue"
+        pre_shielded = False
+
         if act == TacticalAction.CONTEST_CENTRAL_BUFF:
-            raw = _semantic_anchor(self.arena, "central_highland", self.team)
+            raw = self._safe_central_point()
         elif act == TacticalAction.ESCORT_MINING_ROUTE:
-            raw = tuple(ctx["ally_he_xy"]) if "ally_he_xy" in ctx else _semantic_anchor(self.arena, "supply", self.team)
+            ally_he_xy = _extract_xy(ctx, "ally_he_xy")
+            raw = ally_he_xy if ally_he_xy is not None else _semantic_anchor(self.arena, "supply", self.team)
         elif act == TacticalAction.HARASS_ENEMY_MINER:
-            raw = (
-                tuple(ctx["enemy_he_xy"])
-                if "enemy_he_xy" in ctx
-                else _semantic_anchor(self.arena, "enemy_outpost", self.team)
-            )
+            enemy_he_xy = _extract_xy(ctx, "enemy_he_xy")
+            if enemy_he_xy is not None:
+                if self.is_in_restricted_zone(enemy_he_xy[0], enemy_he_xy[1]):
+                    raw = _semantic_anchor(self.arena, "resource_pickup", other)
+                    pre_shielded = True
+                else:
+                    raw = enemy_he_xy
+            else:
+                raw = _semantic_anchor(self.arena, "resource_pickup", other)
         elif act == TacticalAction.HOLD_TUNNEL_CHOKE:
             raw = _tunnel_guard_target(self.arena, self.team)
         elif act == TacticalAction.SUPPORT_ALLY:
+            ally_std_xy = _extract_xy(ctx, "ally_std_xy")
             raw = (
-                tuple(ctx["ally_std_xy"])
-                if "ally_std_xy" in ctx
+                ally_std_xy
+                if ally_std_xy is not None
                 else _semantic_anchor(self.arena, "central_highland", self.team)
             )
         elif act == TacticalAction.RETREAT_TO_SUPPLY:
@@ -375,15 +632,25 @@ class SentryPolicyAdapter:
         else:
             raw = _semantic_anchor(self.arena, "base", self.team)
 
-        dx_n, dy_n = float(offset_norm[0]), float(offset_norm[1])
+        # Parity with env._resolve_tactical_target + env._apply_sentry_action:
+        # 1) Shield raw target first
+        sx, sy, shielded1 = self.apply_safety_shield(float(raw[0]), float(raw[1]))
+        shielded = pre_shielded or shielded1
+
+        # 2) Apply clipped offset & snap to navigable (including zero-offset impassable snap), then re-shield
         if abs(dx_n) > 1e-6 or abs(dy_n) > 1e-6:
             sign = 1.0 if self.team == "blue" else -1.0
             max_m = max(0.0, float(self.config.semantic_offset_max_m))
-            cand_x = float(raw[0]) + sign * max(-1.0, min(1.0, dx_n)) * max_m
-            cand_y = float(raw[1]) + sign * max(-1.0, min(1.0, dy_n)) * max_m
-            raw = _snap_to_navigable(self.arena, cand_x, cand_y)
+            cand_x = sx + sign * dx_n * max_m
+            cand_y = sy + sign * dy_n * max_m
+            snapped = _snap_to_navigable(self.arena, cand_x, cand_y)
+            sx, sy, shielded2 = self.apply_safety_shield(float(snapped[0]), float(snapped[1]))
+            shielded = shielded or shielded2
+        elif not _arena_is_passable(self.arena, sx, sy):
+            snapped = _snap_to_navigable(self.arena, sx, sy)
+            sx, sy, shielded2 = self.apply_safety_shield(float(snapped[0]), float(snapped[1]))
+            shielded = shielded or shielded2
 
-        sx, sy, shielded = self.apply_safety_shield(float(raw[0]), float(raw[1]))
         return {
             "tactical_action": act.name,
             "action_id": int(act),
@@ -409,15 +676,18 @@ class SentryPolicyAdapter:
         base = np.asarray(base_obs_99, dtype=np.float32)
         if base.ndim != 1 or base.shape[0] != OBS_DIM:
             raise ValueError(f"Expected 1D base observation of shape ({OBS_DIM},), got {base.shape}")
+        eff_semantic_context = (
+            dict(DEFAULT_FALLBACK_CONTEXT) if semantic_context is None else semantic_context
+        )
         if self.obs_dim == SEMANTIC_POLICY_OBS_DIM:
-            full_obs = np.concatenate([base, encode_semantic_pair(semantic_context, next_semantic_context)])
+            full_obs = np.concatenate([base, encode_semantic_pair(eff_semantic_context, next_semantic_context)])
         elif self.obs_dim == OBS_DIM + SEMANTIC_OBS_DIM:
-            full_obs = np.concatenate([base, encode_semantic_context(semantic_context)])
+            full_obs = np.concatenate([base, encode_semantic_context(eff_semantic_context)])
         elif self.obs_dim == OBS_DIM:
             full_obs = base
         else:
             raise ValueError(f"Unsupported adapter obs_dim={self.obs_dim} for semantic context inference")
         cmd = self.infer(full_obs, context=context)
-        cmd["semantic_context"] = semantic_context
+        cmd["semantic_context"] = eff_semantic_context
         cmd["next_semantic_context"] = next_semantic_context
         return cmd
