@@ -487,26 +487,24 @@ def run_v8_replay(
         orig_substep(dt)
         t_now = round(float(env.match_time_s), 2)
 
-        # 1) Outpost hits & destruction
+        # 1) Authoritative combat & dart hit events emitted directly by RMUC2027SentryEnv
+        for ev in getattr(env, "last_substep_hit_events", ()):
+            kind = str(ev.get("kind", "robot"))
+            ray_team = kind if kind in ("lob", "outpost", "base", "dart") else str(ev.get("team", "blue"))
+            _record_hit(
+                str(ev.get("shooter_id", "")),
+                str(ev.get("target_id", "")),
+                ray_team,
+                ev["from"],
+                ev["to"],
+                float(ev.get("dmg", 0.0)),
+            )
+
+        # 2) Outpost & Base destruction milestones
         for target_team, pre_ohp, cur_ohp in (
             ("blue", pre_outpost_b, float(env.blue_outpost_hp)),
             ("red", pre_outpost_r, float(env.red_outpost_hp)),
         ):
-            odmg = pre_ohp - cur_ohp
-            if odmg > 0.5:
-                ox, oy = _objective_physical_center(env.arena, "outpost", target_team)
-                atk_team = "red" if target_team == "blue" else "blue"
-                shooter_id: Optional[str] = None
-                best_d = 5.6
-                for sid, sr in env.robots.items():
-                    if sr.team == atk_team and sr.alive:
-                        d = math.hypot(sr.x - ox, sr.y - oy)
-                        if d <= best_d:
-                            best_d = d
-                            shooter_id = sid
-                if shooter_id is not None:
-                    sr = env.robots[shooter_id]
-                    _record_hit(shooter_id, f"{target_team}_outpost", "outpost", (sr.x, sr.y), (ox, oy), odmg)
             if pre_ohp > 0.0 and cur_ohp <= 0.0:
                 t_zh = "蓝方" if target_team == "blue" else "红方"
                 step_events_acc.append(
@@ -519,33 +517,10 @@ def run_v8_replay(
                     }
                 )
 
-        # 2) Base hits (42mm lob vs close-range base hit) & base destruction
         for target_team, pre_bhp, cur_bhp in (
             ("blue", pre_base_b, float(env.blue_base_hp)),
             ("red", pre_base_r, float(env.red_base_hp)),
         ):
-            bdmg = pre_bhp - cur_bhp
-            if bdmg > 0.5:
-                bx_t, by_t = _objective_physical_center(env.arena, "base", target_team)
-                atk_team = "red" if target_team == "blue" else "blue"
-                atk_he_id = f"{atk_team}_hero_engineer"
-                atk_he = env.robots[atk_he_id]
-                did_lob_fire = (
-                    pre_can_lob[atk_team]
-                    and pre_he_cd[atk_team] <= 0.0
-                    and atk_he.fire_cooldown_s >= atk_he.fire_interval_s - 1e-6
-                )
-                if did_lob_fire:
-                    _record_hit(atk_he_id, f"{target_team}_base", "lob", (atk_he.x, atk_he.y), (bx_t, by_t), bdmg)
-                else:
-                    shooter_id = min(
-                        (sid for sid, sr in env.robots.items() if sr.team == atk_team and sr.alive),
-                        key=lambda sid: math.hypot(env.robots[sid].x - bx_t, env.robots[sid].y - by_t),
-                        default=None,
-                    )
-                    if shooter_id is not None:
-                        sr = env.robots[shooter_id]
-                        _record_hit(shooter_id, f"{target_team}_base", "base", (sr.x, sr.y), (bx_t, by_t), bdmg)
             if pre_bhp > 0.0 and cur_bhp <= 0.0:
                 t_zh = "蓝方" if target_team == "blue" else "红方"
                 step_events_acc.append(
@@ -558,21 +533,8 @@ def run_v8_replay(
                     }
                 )
 
-        # 3) Robot-to-robot hits & kills
+        # 3) Robot kills & respawns
         for rid, r in env.robots.items():
-            dmg = pre_hp[rid] - float(r.hp)
-            if dmg > 0.5:
-                shooter_id = None
-                best_d = 6.6
-                for sid, sr in env.robots.items():
-                    if sr.team != r.team and sr.alive:
-                        d = math.hypot(sr.x - r.x, sr.y - r.y)
-                        if d <= best_d and env._has_robot_los(sr, r):
-                            best_d = d
-                            shooter_id = sid
-                if shooter_id is not None:
-                    sr = env.robots[shooter_id]
-                    _record_hit(shooter_id, rid, sr.team, (sr.x, sr.y), (r.x, r.y), dmg)
             if pre_alive[rid] and not r.alive:
                 step_events_acc.append(
                     {
@@ -1463,16 +1425,18 @@ function drawRays(hits, alpha) {
     const [x0, y0] = toPx(h.from[0], h.from[1]);
     const [x1, y1] = toPx(h.to[0], h.to[1]);
     const isLob = h.team === 'lob';
+    const isDart = h.team === 'dart';
     let col = '#67e8f9', lw = 2.6;
     if (h.team === 'red') { col = '#ff8577'; lw = 2.6; }
     else if (h.team === 'outpost') { col = '#fbbf24'; lw = 3.2; }
     else if (h.team === 'base') { col = '#f59e0b'; lw = 3.5; }
     else if (isLob) { col = '#ff7b00'; lw = 5.5; }
+    else if (isDart) { col = '#e16eff'; lw = 4.5; }
 
-    if (isLob) {
+    if (isLob || isDart) {
       ctx.save();
-      ctx.strokeStyle = 'rgba(255,140,43,0.35)';
-      ctx.lineWidth = 11;
+      ctx.strokeStyle = isDart ? 'rgba(225,110,255,0.35)' : 'rgba(255,140,43,0.35)';
+      ctx.lineWidth = 10;
       ctx.beginPath(); ctx.moveTo(x0, y0); ctx.lineTo(x1, y1); ctx.stroke();
       ctx.restore();
     }
@@ -1482,13 +1446,13 @@ function drawRays(hits, alpha) {
 
     // Impact ring
     ctx.fillStyle = col;
-    ctx.beginPath(); ctx.arc(x1, y1, isLob ? 6 : 3.5, 0, Math.PI * 2); ctx.fill();
+    ctx.beginPath(); ctx.arc(x1, y1, (isLob || isDart) ? 6 : 3.5, 0, Math.PI * 2); ctx.fill();
 
     if (alpha >= 0.8) {
       const mx = (x0 + x1) * 0.5, my = (y0 + y1) * 0.5;
-      ctx.font = isLob ? '700 12px monospace' : '700 11px monospace';
-      ctx.fillStyle = isLob ? '#ffd166' : '#fff3c4';
-      const txt = isLob ? `42mm吊射 -${Math.round(h.dmg)}` : `-${Math.round(h.dmg)}`;
+      ctx.font = (isLob || isDart) ? '700 12px monospace' : '700 11px monospace';
+      ctx.fillStyle = isDart ? '#f5c2ff' : (isLob ? '#ffd166' : '#fff3c4');
+      const txt = isDart ? `飞镖 -${Math.round(h.dmg)}` : (isLob ? `42mm吊射 -${Math.round(h.dmg)}` : `-${Math.round(h.dmg)}`);
       ctx.fillText(txt, mx + 5, my - 5);
     }
   }

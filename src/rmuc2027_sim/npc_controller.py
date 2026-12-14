@@ -1005,29 +1005,30 @@ class SquadNPCController:
 
         # 6) Squad Coordinated Focus-Fire (Principle 4)
         if (not out_of_ammo) and (self.squad_focus_xy is not None) and (t <= self.squad_focus_until_s):
-            fx, fy = self.squad_focus_xy
-            dist_f = math.hypot(fx - r.x, fy - r.y)
-            if dist_f <= 13.5 and not env.is_in_restricted_zone(self.team, fx, fy):
-                u_ff = 0.54 + 0.22 * self.params.push_bias + blind_bonus
-                if self.archetype == "opportunist_counter":
-                    u_ff += 0.14
-                if dist_f <= 7.5:
-                    u_ff += 0.10
-                ft = env.robots.get(self.squad_focus_target_id) if self.squad_focus_target_id else None
-                if ft is not None and ft.alive and (ft.hp / max(1.0, ft.max_hp)) < 0.50:
-                    u_ff += 0.12
-                dx = r.x - fx
-                dy = r.y - fy
-                dn = math.hypot(dx, dy)
-                flank_sign = float(self.params.flank_pref if slot == 1 else -self.params.flank_pref)
-                if dn > 1e-3:
-                    ux, uy = dx / dn, dy / dn
-                    # Stand ~3.2m away with lateral crossfire offset so allies never pile on one pixel
-                    tx = fx + ux * 3.2 - uy * 1.15 * flank_sign
-                    ty = fy + uy * 3.2 + ux * 1.15 * flank_sign
-                else:
-                    tx, ty = fx, fy + 1.5 * flank_sign
-                options["focus_fire"] = (u_ff, "squad_focus_fire", self._safe_point(env, tx, ty))
+            ft = env.robots.get(self.squad_focus_target_id) if self.squad_focus_target_id else None
+            if ft is not None and ft.alive:
+                fx, fy = self.squad_focus_xy
+                dist_f = math.hypot(fx - r.x, fy - r.y)
+                if dist_f <= 13.5 and not env.is_in_restricted_zone(self.team, fx, fy):
+                    u_ff = 0.54 + 0.22 * self.params.push_bias + blind_bonus
+                    if self.archetype == "opportunist_counter":
+                        u_ff += 0.14
+                    if dist_f <= 7.5:
+                        u_ff += 0.10
+                    if (ft.hp / max(1.0, ft.max_hp)) < 0.50:
+                        u_ff += 0.12
+                    dx = r.x - fx
+                    dy = r.y - fy
+                    dn = math.hypot(dx, dy)
+                    flank_sign = float(self.params.flank_pref if slot == 1 else -self.params.flank_pref)
+                    if dn > 1e-3:
+                        ux, uy = dx / dn, dy / dn
+                        # Stand ~3.2m away with lateral crossfire offset so allies never pile on one pixel
+                        tx = fx + ux * 3.2 - uy * 1.15 * flank_sign
+                        ty = fy + uy * 3.2 + ux * 1.15 * flank_sign
+                    else:
+                        tx, ty = fx, fy + 1.5 * flank_sign
+                    options["focus_fire"] = (u_ff, "squad_focus_fire", self._safe_point(env, tx, ty))
 
         # 7) Escort Ally Heavy / Active Screening Patrol (ONLY when Heavy is near mid/central, NEVER trailing past own fortress/workbench)
         ally_he = env.robots.get(f"{self.team}_hero_engineer")

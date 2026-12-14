@@ -389,6 +389,61 @@ class ArenaMap25D:
         cache[key] = view
         return view
 
+    def with_tunnels_blocked(self) -> "ArenaMap25D":
+        """Return a cached ArenaMap25D view with all six CAD tunnels masked out of nav_blocked."""
+        cached = self.__dict__.get("_tunnels_blocked_view")
+        if cached is not None:
+            return cached
+        new_nav = self.nav_blocked.copy()
+        xs_grid = self.x_min + (np.arange(self.cols) + 0.5) * self.resolution_m
+        ys_grid = self.y_min + (np.arange(self.rows) + 0.5) * self.resolution_m
+        for xmin, xmax, ymin, ymax in TUNNEL_BOUNDS:
+            mask = ((xs_grid >= xmin) & (xs_grid <= xmax))[None, :] & ((ys_grid >= ymin) & (ys_grid <= ymax))[:, None]
+            new_nav |= mask
+        view = ArenaMap25D(
+            x_min=self.x_min,
+            x_max=self.x_max,
+            y_min=self.y_min,
+            y_max=self.y_max,
+            resolution_m=self.resolution_m,
+            body_half_extent_m=self.body_half_extent_m,
+            floor_z_m=self.floor_z_m,
+            height_m=self.height_m,
+            occupancy_raw=self.occupancy_raw,
+            nav_blocked=new_nav,
+            metadata={**dict(self.metadata), "tunnels_blocked": True},
+        )
+        self.__dict__["_tunnels_blocked_view"] = view
+        return view
+
+    def with_stairs_blocked(self) -> "ArenaMap25D":
+        """Return a cached ArenaMap25D view with all 1-step, 2-step, and 3-step stairs masked out."""
+        cached = self.__dict__.get("_stairs_blocked_view")
+        if cached is not None:
+            return cached
+        new_nav = self.nav_blocked.copy()
+        xs_grid = self.x_min + (np.arange(self.cols) + 0.5) * self.resolution_m
+        ys_grid = self.y_min + (np.arange(self.rows) + 0.5) * self.resolution_m
+        for bounds_group in (CENTRAL_STAIRS_BOUNDS, ONE_STEP_STAIRS_BOUNDS, HEAVY_STAIRS_BOUNDS):
+            for xmin, xmax, ymin, ymax in bounds_group:
+                mask = ((xs_grid >= xmin) & (xs_grid <= xmax))[None, :] & ((ys_grid >= ymin) & (ys_grid <= ymax))[:, None]
+                new_nav |= mask
+        view = ArenaMap25D(
+            x_min=self.x_min,
+            x_max=self.x_max,
+            y_min=self.y_min,
+            y_max=self.y_max,
+            resolution_m=self.resolution_m,
+            body_half_extent_m=self.body_half_extent_m,
+            floor_z_m=self.floor_z_m,
+            height_m=self.height_m,
+            occupancy_raw=self.occupancy_raw,
+            nav_blocked=new_nav,
+            metadata={**dict(self.metadata), "stairs_blocked": True},
+        )
+        self.__dict__["_stairs_blocked_view"] = view
+        return view
+
     def with_central_stairs_nav(self) -> "ArenaMap25D":
         """Return a cached ArenaMap25D view with the two fortress-front 2-step stairs passable."""
         cached = self.__dict__.get("_central_stairs_nav_view")

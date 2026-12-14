@@ -504,76 +504,38 @@ def render_demo(
         }
         orig_substep(dt)
         hits = []
-        # Track outpost hits (all roles within [d_min, 5.5m])
+        # Consume authoritative hit events emitted directly by RMUC2027SentryEnv (no nearest-robot guessing!)
+        for ev in getattr(env, "last_substep_hit_events", ()):
+            kind = str(ev.get("kind", "robot"))
+            ev_team = str(ev.get("team", "blue"))
+            ray_team = (
+                "lob"
+                if kind == "lob"
+                else ("dart" if kind == "dart" else ("outpost" if kind in ("outpost", "base") else ev_team))
+            )
+            hits.append(
+                {
+                    "from": ev["from"],
+                    "to": ev["to"],
+                    "team": ray_team,
+                    "dmg": float(ev.get("dmg", 0.0)),
+                    "shooter_id": ev.get("shooter_id", ""),
+                    "kind": kind,
+                }
+            )
         for target_team, pre_ohp, cur_ohp in (
             ("blue", pre_outpost_b, env.blue_outpost_hp),
             ("red", pre_outpost_r, env.red_outpost_hp),
         ):
-            odmg = pre_ohp - cur_ohp
-            if odmg > 0.5:
-                ox, oy = _objective_physical_center(env.arena, "outpost", target_team)
-                atk_team = "red" if target_team == "blue" else "blue"
-                shooter = None
-                best_d = 5.6
-                for sid, sr in env.robots.items():
-                    if sr.team == atk_team and sr.alive:
-                        d = math.hypot(sr.x - ox, sr.y - oy)
-                        if d <= best_d:
-                            best_d = d
-                            shooter = sr
-                if shooter is not None:
-                    hits.append({"from": (shooter.x, shooter.y), "to": (ox, oy), "team": "outpost", "dmg": round(odmg, 1)})
-                if pre_ohp > 0.0 and cur_ohp <= 0.0:
-                    event_log.append((env.match_time_s, f"击毁：{'蓝方' if target_team == 'blue' else '红方'}前哨站被摧毁！"))
-        # Track base hits (42mm heavy lobbing or close-range attack)
+            if pre_ohp > 0.0 and cur_ohp <= 0.0:
+                event_log.append((env.match_time_s, f"击毁：{'蓝方' if target_team == 'blue' else '红方'}前哨站被摧毁！"))
         for target_team, pre_bhp, cur_bhp in (
             ("blue", pre_base_b, env.blue_base_hp),
             ("red", pre_base_r, env.red_base_hp),
         ):
-            bdmg = pre_bhp - cur_bhp
-            if bdmg > 0.5:
-                bx_t, by_t = _objective_physical_center(env.arena, "base", target_team)
-                atk_team = "red" if target_team == "blue" else "blue"
-                atk_he = env.robots[f"{atk_team}_hero_engineer"]
-                did_lob_fire = (
-                    pre_can_lob[atk_team]
-                    and pre_he_cd[atk_team] <= 0.0
-                    and atk_he.fire_cooldown_s >= atk_he.fire_interval_s - 1e-6
-                )
-                if did_lob_fire:
-                    hits.append({"from": (atk_he.x, atk_he.y), "to": (bx_t, by_t), "team": "lob", "dmg": round(bdmg, 1)})
-                else:
-                    shooter = min(
-                        (sr for sr in env.robots.values() if sr.team == atk_team and sr.alive),
-                        key=lambda sr: math.hypot(sr.x - bx_t, sr.y - by_t),
-                        default=None,
-                    )
-                    if shooter is not None:
-                        hits.append({"from": (shooter.x, shooter.y), "to": (bx_t, by_t), "team": "outpost", "dmg": round(bdmg, 1)})
             if pre_bhp > 0.0 and cur_bhp <= 0.0:
                 event_log.append((env.match_time_s, f"击毁：{'蓝方' if target_team == 'blue' else '红方'}基地被摧毁！"))
         for rid, r in env.robots.items():
-            dmg = pre_hp[rid] - r.hp
-            if dmg > 0.5:
-                # Attribute hit line from nearest alive opposing shooter with LOS & <=6.5m
-                shooter_id = None
-                best_d = 6.6
-                for sid, sr in env.robots.items():
-                    if sr.team != r.team and sr.alive:
-                        d = math.hypot(sr.x - r.x, sr.y - r.y)
-                        if d <= best_d and env._has_robot_los(sr, r):
-                            best_d = d
-                            shooter_id = sid
-                if shooter_id is not None:
-                    sr = env.robots[shooter_id]
-                    hits.append(
-                        {
-                            "from": (sr.x, sr.y),
-                            "to": (r.x, r.y),
-                            "team": sr.team,
-                            "dmg": round(dmg, 1),
-                        }
-                    )
             if pre_hp[rid] > 0.0 and not r.alive:
                 label = rid.replace("blue_", "蓝").replace("red_", "红").replace("sentry", "哨兵").replace("hero_engineer", "重装").replace("standard_2", "2号步兵").replace("standard", "1号步兵")
                 event_log.append((env.match_time_s, f"击毁：{label} 阵亡"))
@@ -945,23 +907,30 @@ def render_demo(
                 lbl_s = f"{f_lbl}{'(开花!)' if b_open else ''}"
                 mdraw.text((fx - 26, fy + 16), lbl_s, fill=(255, 215, 90) if b_open else f_col, font=f_small)
 
-        # Hit rays (persist 5 frames for visibility)
+        # Hit rays (persist 5-8 frames for visibility; authoritative from env.last_substep_hit_events)
         for h in fr["hits"]:
-            active_rays.append((6 if h["team"] == "lob" else 5, h))
+            active_rays.append((8 if h["team"] == "dart" else (6 if h["team"] == "lob" else 5), h))
         next_rays = []
         for ttl, h in active_rays:
             p0 = to_map_px(*h["from"])
             p1 = to_map_px(*h["to"])
-            if h["team"] == "lob":
+            if h["team"] == "dart":
+                rcol = (225, 110, 255)
+            elif h["team"] == "lob":
                 rcol = (255, 155, 40)
             elif h["team"] == "outpost":
                 rcol = (255, 200, 70)
             else:
                 rcol = (120, 220, 255) if h["team"] == "blue" else (255, 145, 120)
-            mdraw.line([p0, p1], fill=rcol, width=4 if h["team"] == "lob" else 3)
+            mdraw.line([p0, p1], fill=rcol, width=4 if h["team"] in ("lob", "dart") else 3)
             mx, my = (p0[0] + p1[0]) // 2, (p0[1] + p1[1]) // 2
-            lbl_dmg = f"吊射-{h['dmg']:.0f}" if h["team"] == "lob" else f"-{h['dmg']:.0f}"
-            mdraw.text((mx + 4, my - 12), lbl_dmg, fill=(255, 230, 120), font=f_small)
+            if h["team"] == "dart":
+                lbl_dmg = f"飞镖-{h['dmg']:.0f}"
+            elif h["team"] == "lob":
+                lbl_dmg = f"吊射-{h['dmg']:.0f}"
+            else:
+                lbl_dmg = f"-{h['dmg']:.0f}"
+            mdraw.text((mx + 4, my - 12), lbl_dmg, fill=(245, 190, 255) if h["team"] == "dart" else (255, 230, 120), font=f_small)
             if ttl > 1:
                 next_rays.append((ttl - 1, h))
         active_rays = next_rays

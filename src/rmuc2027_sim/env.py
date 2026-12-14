@@ -496,6 +496,8 @@ class MatchConfig:
     sentry_step_limit_m: float = 0.06
     red_sentry_step_limit_m: float = 0.40
     red_sentry_step_probability: float = 0.50
+    sentry_block_all_stairs: bool = False
+    red_sentry_forbid_tunnels_when_climbing: bool = False
     non_sentry_step_limit_m: Optional[float] = None
     enable_central_stairs_nav: bool = False
     central_stairs_speed_mult: float = 0.75
@@ -559,6 +561,7 @@ class MatchConfig:
     heavy_lob_hit_bonus: float = 0.10
     heavy_stairs_speed_mult: float = 0.55
     base_closed_flat_hit_mult: float = 0.35
+    require_base_open_for_flat_attack: bool = False
 
     # V8 Bidirectional Fortress Capture & Base Armor Opening (§5.6.4.9)
     enable_fortress_mechanics: bool = False
@@ -601,6 +604,7 @@ class MatchConfig:
     obs_noise_std: float = 0.0
     # V9 win-aligned reward shaping (prevents long-match alignment/respawn-churn reward hacking)
     v9_win_reward_shaping: bool = False
+    v9_aggressive_combat_reward: bool = False
 
     @classmethod
     def v8_realistic(cls, **overrides: Any) -> "MatchConfig":
@@ -646,7 +650,7 @@ class MatchConfig:
             restricted_assembly_radius_m=1.15,
             enable_teammate_respawn=True,
             enable_sentry_respawn=True,
-            sentry_death_penalty=2.0,
+            sentry_death_penalty=1.0,
             enable_dart_blindness=True,
             dart_blindness_hit_prob_mult=0.35,
             dart_launch_probability_per_gate=0.80,
@@ -654,13 +658,21 @@ class MatchConfig:
             enable_robot_collision=True,
             enable_central_stairs_nav=True,
             enable_terrain_leap_buffs=True,
-            sentry_step_limit_m=0.23,
+            # Our sentry cannot climb ANY stairs (tunnels + continuous ramps only).
+            # Enemy sentry: 10% teams can climb stairs (1-step & 2-step) but CANNOT use tunnels;
+            # remaining 90% can ONLY use tunnels and CANNOT climb any stairs.
+            sentry_step_limit_m=0.06,
             red_sentry_step_limit_m=0.23,
+            red_sentry_step_probability=0.10,
+            sentry_block_all_stairs=True,
+            red_sentry_forbid_tunnels_when_climbing=True,
             non_sentry_step_limit_m=None,
+            require_base_open_for_flat_attack=True,
             v9_win_reward_shaping=True,
+            v9_aggressive_combat_reward=True,
             semantic_alignment_bonus=0.025,
             semantic_misalignment_penalty=0.04,
-            semantic_low_hp_override_ratio=0.35,
+            semantic_low_hp_override_ratio=0.22,
         )
         if (
             "heavy_pickup_duration_s" in overrides
@@ -815,12 +827,33 @@ class RMUC2027SentryEnv:
             if (self.config.enable_heavy_base_lob and isinstance(self.arena, ArenaMap25D))
             else self.arena
         )
+        # Specialized sentry nav arenas enforcing mutually exclusive chassis terrain rules:
+        # - Non-stair-climbing sentries (our sentry + 90% enemy): all stairs blocked, tunnels open.
+        # - Stair-climbing enemy sentries (10%): 1-step & 2-step stairs open, all tunnels blocked.
+        self._sentry_no_stairs_arena: ArenaLike = (
+            self.arena.with_stairs_blocked()
+            if (self.config.sentry_block_all_stairs and isinstance(self.arena, ArenaMap25D))
+            else self.arena
+        )
+        self._sentry_no_tunnels_arena: ArenaLike = (
+            self.arena.with_tunnels_blocked()
+            if (self.config.red_sentry_forbid_tunnels_when_climbing and isinstance(self.arena, ArenaMap25D))
+            else self.arena
+        )
         # Per-team nav arenas that mask out enemy R57 Assembly Restricted Zone so A* naturally
         # routes around it instead of deadlocking at the restricted zone boundary.
         self._team_nav_arena: Dict[str, ArenaLike] = {"blue": self.arena, "red": self.arena}
         self._team_heavy_nav_arena: Dict[str, ArenaLike] = {
             "blue": self._heavy_nav_arena,
             "red": self._heavy_nav_arena,
+        }
+        self._team_sentry_no_stairs_nav_arena: Dict[str, ArenaLike] = {
+            "blue": self._sentry_no_stairs_arena,
+            "red": self._sentry_no_stairs_arena,
+        }
+        self._team_sentry_no_tunnels_nav_arena: Dict[str, ArenaLike] = {
+            "blue": self._sentry_no_tunnels_arena,
+            "red": self._sentry_no_tunnels_arena,
         }
         if self.config.enable_assembly_restricted_zone and isinstance(self.arena, ArenaMap25D):
             r_mask = float(self.config.restricted_assembly_radius_m) + 0.08
@@ -832,6 +865,19 @@ class RMUC2027SentryEnv:
                     self._team_heavy_nav_arena[team] = self._heavy_nav_arena.with_restricted_circle(
                         ax, ay, r_mask
                     )
+                if isinstance(self._sentry_no_stairs_arena, ArenaMap25D):
+                    self._team_sentry_no_stairs_nav_arena[team] = self._sentry_no_stairs_arena.with_restricted_circle(
+                        ax, ay, r_mask
+                    )
+                if isinstance(self._sentry_no_tunnels_arena, ArenaMap25D):
+                    self._team_sentry_no_tunnels_nav_arena[team] = self._sentry_no_tunnels_arena.with_restricted_circle(
+                        ax, ay, r_mask
+                    )
+        self.last_substep_hit_events: List[Dict[str, Any]] = []
+        self._step_ego_direct_dmg: float = 0.0
+        self._step_ego_direct_kills: int = 0
+        self._step_ego_attack_posture_dmg: float = 0.0
+        self._step_ego_def_turtle_s: float = 0.0
         self.opponent_policy = opponent_policy
         self._base_seed = int(seed)
 
@@ -1007,6 +1053,11 @@ class RMUC2027SentryEnv:
         self.team_17mm_bought = {"blue": 0, "red": 0}
         self.team_42mm_bought = {"blue": 0, "red": 0}
         self.sentry_free_ammo_claimed = {"blue": 0, "red": 0}
+        self.last_substep_hit_events = []
+        self._step_ego_direct_dmg = 0.0
+        self._step_ego_direct_kills = 0
+        self._step_ego_attack_posture_dmg = 0.0
+        self._step_ego_def_turtle_s = 0.0
         mining_time_rng = np.random.default_rng(np.random.SeedSequence([self._base_seed, 9229]))
         jitter = max(0.0, float(self.config.heavy_single_total_jitter_s))
         mean_t = float(self.config.heavy_single_total_mean_s)
@@ -1629,10 +1680,19 @@ class RMUC2027SentryEnv:
             ]
         return points
 
+    def _sentry_uses_stairs_mode(self, robot: RobotState) -> bool:
+        """Whether this robot is a stair-climbing enemy sentry (10% teams: stairs allowed, tunnels forbidden)."""
+        return bool(robot.role == "sentry" and robot.team == "red" and self.red_sentry_can_cross_steps)
+
     def _nav_arena_for_robot(self, robot: RobotState) -> ArenaLike:
-        """Return team-specific nav arena (masking enemy R57 Assembly Zone; Heavy gets 3-step stairs)."""
+        """Return team- and chassis-specific nav arena (R57 mask; Heavy 3-step stairs; Sentry stairs/tunnel exclusion)."""
         if robot.role == "hero_engineer" and self.config.enable_heavy_base_lob:
             return self._team_heavy_nav_arena.get(robot.team, self._heavy_nav_arena)
+        if robot.role == "sentry":
+            if self._sentry_uses_stairs_mode(robot) and self.config.red_sentry_forbid_tunnels_when_climbing:
+                return self._team_sentry_no_tunnels_nav_arena.get(robot.team, self._sentry_no_tunnels_arena)
+            if self.config.sentry_block_all_stairs:
+                return self._team_sentry_no_stairs_nav_arena.get(robot.team, self._sentry_no_stairs_arena)
         return self._team_nav_arena.get(robot.team, self.arena)
 
     def _recover_stalled_navigation(self, robot: RobotState, dt: float) -> None:
@@ -1729,11 +1789,17 @@ class RMUC2027SentryEnv:
     def _movement_clear(
         self, robot: RobotState, x: float, y: float, limit: Optional[float]
     ) -> bool:
-        nav_arena = (
-            self._heavy_nav_arena
-            if (robot.role == "hero_engineer" and self.config.enable_heavy_base_lob)
-            else self.arena
-        )
+        if robot.role == "hero_engineer" and self.config.enable_heavy_base_lob:
+            nav_arena = self._heavy_nav_arena
+        elif robot.role == "sentry":
+            if self._sentry_uses_stairs_mode(robot) and self.config.red_sentry_forbid_tunnels_when_climbing:
+                nav_arena = self._sentry_no_tunnels_arena
+            elif self.config.sentry_block_all_stairs:
+                nav_arena = self._sentry_no_stairs_arena
+            else:
+                nav_arena = self.arena
+        else:
+            nav_arena = self.arena
         if limit is None:
             return _arena_is_passable(nav_arena, x, y)
         assert isinstance(nav_arena, ArenaMap25D)
@@ -2092,6 +2158,10 @@ class RMUC2027SentryEnv:
         self._step_ego_buffed_dmg = 0.0
         self._step_ego_sentry_deaths = 0
         self._step_enemy_sentry_deaths = 0
+        self._step_ego_direct_dmg = 0.0
+        self._step_ego_direct_kills = 0
+        self._step_ego_attack_posture_dmg = 0.0
+        self._step_ego_def_turtle_s = 0.0
 
         for _ in range(n_substeps):
             self._physics_substep(self.config.physics_dt)
@@ -2144,15 +2214,32 @@ class RMUC2027SentryEnv:
             # Direct Sentry duel shaping + symmetric team HP (zero free-drift from respawning NPCs)
             ego_dmg_taken = max(0.0, start_ego_hp - ego.hp)
             enemy_sentry_dmg = max(0.0, start_enemy_sentry_hp - enemy_sentry.hp)
-            reward = (
-                0.025 * enemy_sentry_dmg
-                - 0.020 * ego_dmg_taken
-                + 0.008 * dmg_dealt
-                - 0.004 * dmg_taken
-                + 0.14 * ctrl_delta
-                + 0.12 * mining_delta
-                - self._step_supply_camp_penalty
-            )
+            if self.config.v9_aggressive_combat_reward:
+                # Combat-forward shaping under §5.3.2 free respawn: actively trading, attacking,
+                # and securing kills is strongly positive while blind feeding stays negative.
+                reward = (
+                    0.022 * self._step_ego_direct_dmg
+                    + 0.005 * self._step_ego_attack_posture_dmg
+                    + 2.5 * self._step_ego_direct_kills
+                    + 0.012 * enemy_sentry_dmg
+                    - 0.006 * ego_dmg_taken
+                    + 0.006 * dmg_dealt
+                    - 0.004 * dmg_taken
+                    + 0.14 * ctrl_delta
+                    + 0.12 * mining_delta
+                    - self._step_supply_camp_penalty
+                    - 0.015 * self._step_ego_def_turtle_s
+                )
+            else:
+                reward = (
+                    0.025 * enemy_sentry_dmg
+                    - 0.020 * ego_dmg_taken
+                    + 0.008 * dmg_dealt
+                    - 0.004 * dmg_taken
+                    + 0.14 * ctrl_delta
+                    + 0.12 * mining_delta
+                    - self._step_supply_camp_penalty
+                )
             if self.config.enable_sentry_respawn:
                 reward += float(self.config.sentry_death_penalty) * (
                     self._step_enemy_sentry_deaths - self._step_ego_sentry_deaths
@@ -3275,9 +3362,13 @@ class RMUC2027SentryEnv:
         """Check if a ground robot can flat-fire at enemy base within combat range & 3D LOS."""
         if not self.config.enable_fortress_mechanics or not shooter.alive:
             return False
+        if shooter.role == "hero_engineer" and shooter.phase != HeroEngineerPhase.COMBAT:
+            return False
         enemy_team = "red" if shooter.team == "blue" else "blue"
         enemy_base_hp = self.red_base_hp if shooter.team == "blue" else self.blue_base_hp
         if enemy_base_hp <= 0.0 or self.position_full_control.get(f"{enemy_team}_outpost_pos", True):
+            return False
+        if self.config.require_base_open_for_flat_attack and not self.base_armor_open.get(enemy_team, False):
             return False
         bx, by = _objective_physical_center(self.arena, "base", enemy_team)
         dist = math.hypot(bx - shooter.x, by - shooter.y)
@@ -3419,16 +3510,47 @@ class RMUC2027SentryEnv:
         elif eff_kind != "outpost" and self.position_full_control.get(f"{victim}_outpost_pos", False) and victim_outpost_hp > 0.0:
             eff_kind = "outpost"
 
-        # Apply structural damage (200 nominal per dart)
+        # Apply structural damage (200 nominal per dart) & record authoritative hit event
+        dart_from = _semantic_anchor(self.arena, "dart_launch", shooter_team)
         if eff_kind == "outpost":
             if victim == "blue":
+                applied_dart = min(self.blue_outpost_hp, 200.0)
                 self.blue_outpost_hp = max(0.0, self.blue_outpost_hp - 200.0)
             else:
+                applied_dart = min(self.red_outpost_hp, 200.0)
                 self.red_outpost_hp = max(0.0, self.red_outpost_hp - 200.0)
             self.team_outpost_buff_disabled_s[victim] = 30.0
+            if applied_dart > 0.0:
+                tx, ty = _objective_physical_center(self.arena, "outpost", victim)
+                self.last_substep_hit_events.append(
+                    {
+                        "kind": "dart",
+                        "shooter_id": f"{shooter_team}_dart",
+                        "target_id": f"{victim}_outpost",
+                        "team": shooter_team,
+                        "from": (float(dart_from[0]), float(dart_from[1])),
+                        "to": (float(tx), float(ty)),
+                        "dmg": round(float(applied_dart), 1),
+                        "target_kind": eff_kind,
+                    }
+                )
         else:
-            self.apply_base_damage(victim, 200.0)
+            applied_dart = self.apply_base_damage(victim, 200.0)
             self.team_base_buff_disabled_s[victim] = 30.0
+            if applied_dart > 0.0:
+                tx, ty = _objective_physical_center(self.arena, "base", victim)
+                self.last_substep_hit_events.append(
+                    {
+                        "kind": "dart",
+                        "shooter_id": f"{shooter_team}_dart",
+                        "target_id": f"{victim}_base",
+                        "team": shooter_team,
+                        "from": (float(dart_from[0]), float(dart_from[1])),
+                        "to": (float(tx), float(ty)),
+                        "dmg": round(float(applied_dart), 1),
+                        "target_kind": eff_kind,
+                    }
+                )
 
         self.team_dart_hits_taken[victim] = self.team_dart_hits_taken.get(victim, 0) + 1
         hit_idx = self.team_dart_hits_taken[victim]
@@ -3597,9 +3719,24 @@ class RMUC2027SentryEnv:
                         ux, uy = 1.0, 0.0
                     inv_mb = 1.0 / self._robot_collision_mass(rb.role)
                     inv_sum = inv_ma + inv_mb
-                    # Freeze mounting heavy at workbench (infinite effective mass while mounting)
-                    a_frozen = (ra.role == "hero_engineer" and ra.phase == HeroEngineerPhase.MOUNTING_BARREL)
-                    b_frozen = (rb.role == "hero_engineer" and rb.phase == HeroEngineerPhase.MOUNTING_BARREL)
+                    # Freeze mounting heavy at workbench AND actively assembling heavy at central core
+                    # (prevents teammates/enemies from nudging the invulnerable assembling heavy off its pad)
+                    def _is_heavy_pinned(rob: RobotState) -> bool:
+                        if rob.role != "hero_engineer":
+                            return False
+                        if rob.phase == HeroEngineerPhase.MOUNTING_BARREL:
+                            return True
+                        if (
+                            self.config.heavy_single_trip_assembly
+                            and rob.phase == HeroEngineerPhase.MINING
+                            and rob.mining_shuttle_leg == "deliver"
+                        ):
+                            ax_c, ay_c = _assembly_core_point(self.arena, rob.team)
+                            return math.hypot(rob.x - ax_c, rob.y - ay_c) <= 1.6
+                        return False
+
+                    a_frozen = _is_heavy_pinned(ra)
+                    b_frozen = _is_heavy_pinned(rb)
                     if a_frozen and not b_frozen:
                         wa, wb = 0.0, 1.0
                     elif b_frozen and not a_frozen:
@@ -3640,6 +3777,7 @@ class RMUC2027SentryEnv:
 
     def _physics_substep(self, dt: float) -> None:
         self.match_time_s += dt
+        self.last_substep_hit_events.clear()
         cad_arena = self.arena if isinstance(self.arena, ArenaMap25D) else None
         ordinary_step_limit = self.config.sentry_step_limit_m
         enable_lob = self.config.enable_heavy_base_lob
@@ -3670,6 +3808,18 @@ class RMUC2027SentryEnv:
             if r.role == "sentry":
                 r.posture_cooldown_s = max(0.0, r.posture_cooldown_s - dt)
                 r.posture_time_s[r.posture] += dt
+                if (
+                    self.config.v9_aggressive_combat_reward
+                    and rid == "blue_sentry"
+                    and r.posture == SentryPosture.DEFENSE
+                    and r.hp >= 0.60 * r.max_hp
+                ):
+                    # Discourage turtling in DEFENSE posture while healthy near enemies
+                    for e_id in self._robot_order:
+                        er = self.robots[e_id]
+                        if er.team == "red" and er.alive and math.hypot(er.x - r.x, er.y - r.y) <= self.config.sentry_target_range_m:
+                            self._step_ego_def_turtle_s += dt
+                            break
                 if r.reinforced_remaining_s[r.posture] > 0.0:
                     r.reinforced_remaining_s[r.posture] = max(
                         0.0, r.reinforced_remaining_s[r.posture] - dt
@@ -3972,7 +4122,24 @@ class RMUC2027SentryEnv:
                             if enable_gold:
                                 def_b = max(def_b, self.team_assembly_def_buff.get(enemy_team, 0.0))
                             dmg *= max(0.0, 1.0 - def_b)
-                            self.apply_outpost_damage(enemy_team, dmg)
+                            applied_out = self.apply_outpost_damage(enemy_team, dmg)
+                            if applied_out > 0.0:
+                                ox_t, oy_t = _objective_physical_center(self.arena, "outpost", enemy_team)
+                                self.last_substep_hit_events.append(
+                                    {
+                                        "kind": "outpost",
+                                        "shooter_id": rid,
+                                        "target_id": f"{enemy_team}_outpost",
+                                        "team": shooter.team,
+                                        "from": (float(shooter.x), float(shooter.y)),
+                                        "to": (float(ox_t), float(oy_t)),
+                                        "dmg": round(float(applied_out), 1),
+                                    }
+                                )
+                                if rid == "blue_sentry":
+                                    self._step_ego_direct_dmg += applied_out
+                                    if shooter.posture == SentryPosture.ATTACK:
+                                        self._step_ego_attack_posture_dmg += applied_out
                 elif target is None and self.can_heavy_lob_enemy_base(shooter):
                     rng = self._robot_rngs[rid]
                     enemy_team = "red" if shooter.team == "blue" else "blue"
@@ -3981,7 +4148,20 @@ class RMUC2027SentryEnv:
                         shooter.heat += shot_heat
                         shooter.fire_cooldown_s = shooter.fire_interval_s
                         if rng.random() < hit_prob:
-                            self.apply_base_damage(enemy_team, shooter.damage_per_shot * shooter_atk_mult)
+                            applied_lob = self.apply_base_damage(enemy_team, shooter.damage_per_shot * shooter_atk_mult)
+                            if applied_lob > 0.0:
+                                bx_t, by_t = _objective_physical_center(self.arena, "base", enemy_team)
+                                self.last_substep_hit_events.append(
+                                    {
+                                        "kind": "lob",
+                                        "shooter_id": rid,
+                                        "target_id": f"{enemy_team}_base",
+                                        "team": shooter.team,
+                                        "from": (float(shooter.x), float(shooter.y)),
+                                        "to": (float(bx_t), float(by_t)),
+                                        "dmg": round(float(applied_lob), 1),
+                                    }
+                                )
                 elif target is None and self.can_flat_attack_enemy_base(shooter):
                     rng = self._robot_rngs[rid]
                     enemy_team = "red" if shooter.team == "blue" else "blue"
@@ -3991,7 +4171,24 @@ class RMUC2027SentryEnv:
                         shooter.heat += shot_heat
                         shooter.fire_cooldown_s = shooter.fire_interval_s
                         if rng.random() < hit_prob:
-                            self.apply_base_damage(enemy_team, shooter.damage_per_shot * shooter_atk_mult)
+                            applied_base = self.apply_base_damage(enemy_team, shooter.damage_per_shot * shooter_atk_mult)
+                            if applied_base > 0.0:
+                                bx_t, by_t = _objective_physical_center(self.arena, "base", enemy_team)
+                                self.last_substep_hit_events.append(
+                                    {
+                                        "kind": "base",
+                                        "shooter_id": rid,
+                                        "target_id": f"{enemy_team}_base",
+                                        "team": shooter.team,
+                                        "from": (float(shooter.x), float(shooter.y)),
+                                        "to": (float(bx_t), float(by_t)),
+                                        "dmg": round(float(applied_base), 1),
+                                    }
+                                )
+                                if rid == "blue_sentry":
+                                    self._step_ego_direct_dmg += applied_base
+                                    if shooter.posture == SentryPosture.ATTACK:
+                                        self._step_ego_attack_posture_dmg += applied_base
                 continue
 
             rng = self._robot_rngs[rid]
@@ -4041,13 +4238,29 @@ class RMUC2027SentryEnv:
                 if dmg > 0.0:
                     target.hp = max(0.0, target.hp - dmg)
                     target.last_damaged_time_s = self.match_time_s
-                    if (
-                        enable_terrain_leap
-                        and shooter.robot_id == "blue_sentry"
-                        and (shooter.terrain_leap_def_remaining_s > 0.0 or shooter.terrain_leap_cool_remaining_s > 0.0)
-                    ):
-                        self._step_ego_buffed_dmg += dmg
+                    self.last_substep_hit_events.append(
+                        {
+                            "kind": "robot",
+                            "shooter_id": rid,
+                            "target_id": target.robot_id,
+                            "team": shooter.team,
+                            "from": (float(shooter.x), float(shooter.y)),
+                            "to": (float(target.x), float(target.y)),
+                            "dmg": round(float(dmg), 1),
+                        }
+                    )
+                    if shooter.robot_id == "blue_sentry":
+                        self._step_ego_direct_dmg += dmg
+                        if shooter.posture == SentryPosture.ATTACK:
+                            self._step_ego_attack_posture_dmg += dmg
+                        if (
+                            enable_terrain_leap
+                            and (shooter.terrain_leap_def_remaining_s > 0.0 or shooter.terrain_leap_cool_remaining_s > 0.0)
+                        ):
+                            self._step_ego_buffed_dmg += dmg
                     if target.hp <= 0.0:
+                        if shooter.robot_id == "blue_sentry":
+                            self._step_ego_direct_kills += 1
                         target.alive = False
                         target.locked_target_id = None
                         self._clear_terrain_leap_buffs(target)
@@ -4248,6 +4461,8 @@ class RMUC2027SentryEnv:
     def can_attack_enemy_outpost(self, shooter: RobotState) -> bool:
         """Check if `shooter` can legally hit enemy outpost (alive, d_min(pitch) <= dist <= 5.5m, 3D LOS)."""
         if not shooter.alive:
+            return False
+        if shooter.role == "hero_engineer" and shooter.phase != HeroEngineerPhase.COMBAT:
             return False
         enemy_team = "red" if shooter.team == "blue" else "blue"
         enemy_hp = self.red_outpost_hp if shooter.team == "blue" else self.blue_outpost_hp

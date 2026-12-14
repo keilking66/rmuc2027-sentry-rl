@@ -989,12 +989,17 @@ def test_v9_win_aligned_reward_shaping_dominates_alignment_and_preserves_v8(cad_
 
 
 def test_v9_central_highland_routes_via_fortress_2step_stairs_or_side_tunnels(cad_arena) -> None:
-    """V9 robots climb Central Highland ONLY via fortress-front 2-step stairs or side tunnels (never sheer cliffs)."""
-    from rmuc2027_sim.map_25d import ArenaMap25D, CENTRAL_STAIRS_BOUNDS
+    """V9 terrain rules: Infantry/Heavy climb stairs; our Sentry NEVER climbs stairs (tunnels only);
+    Enemy Sentry is 10% stairs-only (NO tunnels) / 90% tunnels-only (NO stairs)."""
+    from rmuc2027_sim.map_25d import ArenaMap25D, CENTRAL_STAIRS_BOUNDS, ONE_STEP_STAIRS_BOUNDS, TUNNEL_BOUNDS
 
     cfg = MatchConfig.v9_realistic(domain_randomization=False)
     assert cfg.enable_central_stairs_nav is True
-    assert cfg.sentry_step_limit_m == pytest.approx(0.23)
+    assert cfg.sentry_step_limit_m == pytest.approx(0.06)
+    assert cfg.red_sentry_step_limit_m == pytest.approx(0.23)
+    assert cfg.red_sentry_step_probability == pytest.approx(0.10)
+    assert cfg.sentry_block_all_stairs is True
+    assert cfg.red_sentry_forbid_tunnels_when_climbing is True
 
     env = RMUC2027SentryEnv(arena=cad_arena, config=cfg, seed=918)
     env.reset(seed=918)
@@ -1002,45 +1007,87 @@ def test_v9_central_highland_routes_via_fortress_2step_stairs_or_side_tunnels(ca
     assert env.arena.metadata.get("central_stairs_passable") is True
     assert env._heavy_nav_arena.metadata.get("central_stairs_passable") is True
     assert env._heavy_nav_arena.metadata.get("heavy_stairs_passable") is True
+    assert env._sentry_no_stairs_arena.metadata.get("stairs_blocked") is True
+    assert env._sentry_no_tunnels_arena.metadata.get("tunnels_blocked") is True
 
-    # 1) Both unrestricted (Heavy/Infantry) AND step-limited (Sentry) routes from Fortress & Spring
-    #    to Central Assembly Core must use the fortress-front 2-step stairs with ZERO sheer cliff jumps.
-    for lim in (None, cfg.sentry_step_limit_m):
-        for team, start_pts in (
-            ("blue", [(7.43, 1.62), _resource_station_point(env.arena, "blue")]),
-            ("red", [(-7.43, 1.62), _resource_station_point(env.arena, "red")]),
-        ):
-            goal = _assembly_core_point(env.arena, team)
-            for p0 in start_pts:
-                path = env.arena.astar_path(p0, goal, max_step_m=lim)
-                assert path is not None and len(path) >= 2
-                assert any(env.arena.is_on_central_stairs(x, y) for x, y in path), (
-                    f"{team} route (lim={lim}) {p0} -> {goal} did not use fortress-front 2-step stairs"
-                )
-                for i in range(1, len(path)):
-                    r0, c0 = env.arena.world_to_grid(*path[i - 1])
-                    r1, c1 = env.arena.world_to_grid(*path[i])
-                    assert abs(float(env.arena.height_m[r1, c1]) - float(env.arena.height_m[r0, c0])) <= 0.23 + 1e-6
-
-    # 2) Side tunnel mouths route cleanly onto Central Highland via the tunnels
-    for team, lm_key in (("blue", "tunnel_upper_right"), ("red", "tunnel_lower_left")):
-        mouth = env.landmarks[team][lm_key]
+    # 1) Unrestricted ground robots (Heavy/Infantry) use fortress-front 2-step stairs with ZERO sheer cliff jumps.
+    for team, start_pts in (
+        ("blue", [(7.43, 1.62), _resource_station_point(env.arena, "blue")]),
+        ("red", [(-7.43, 1.62), _resource_station_point(env.arena, "red")]),
+    ):
         goal = _assembly_core_point(env.arena, team)
-        for lim in (None, cfg.sentry_step_limit_m):
-            path = env.arena.astar_path(mouth, goal, max_step_m=lim)
+        for p0 in start_pts:
+            path = env.arena.astar_path(p0, goal, max_step_m=None)
             assert path is not None and len(path) >= 2
-            assert any(env.arena.is_in_tunnel(x, y) for x, y in path)
+            assert any(env.arena.is_on_central_stairs(x, y) for x, y in path), (
+                f"{team} infantry/heavy route {p0} -> {goal} did not use fortress-front 2-step stairs"
+            )
+            for i in range(1, len(path)):
+                r0, c0 = env.arena.world_to_grid(*path[i - 1])
+                r1, c1 = env.arena.world_to_grid(*path[i])
+                assert abs(float(env.arena.height_m[r1, c1]) - float(env.arena.height_m[r0, c0])) <= 0.23 + 1e-6
 
-    # 3) 1-step stairs directly in front of the Bumpy Road (起伏路段) are passable by ALL V9 robots
-    from rmuc2027_sim.map_25d import ONE_STEP_STAIRS_BOUNDS
+    # 2) Our Blue Sentry CANNOT climb ANY stairs (neither 1-step, 2-step, nor 3-step) and routes via tunnels/ramps.
+    bs = env.robots["blue_sentry"]
+    bs_nav = env._nav_arena_for_robot(bs)
+    assert isinstance(bs_nav, ArenaMap25D)
+    for p0, p1 in (((5.4, 1.62), (3.4, 1.62)), ((5.7, 5.8), (5.7, 8.0))):
+        path = bs_nav.astar_path(p0, p1, max_step_m=env._step_limit(bs))
+        assert path is not None and len(path) >= 2
+        assert not any(env.arena.is_on_central_stairs(x, y) for x, y in path)
+        assert not any(env.arena.is_on_one_step_stairs(x, y) for x, y in path)
+        assert not any(env.arena.is_on_heavy_stairs(x, y) for x, y in path)
+        assert any(env.arena.is_in_tunnel(x, y) for x, y in path)
+    # Physical movement check also blocks stepping onto Blue 2-step & 1-step stairs for Blue Sentry
+    bs.x, bs.y = 5.25, 1.62
+    assert env._movement_clear(bs, 4.95, 1.62, env._step_limit(bs)) is False
 
+    # 3) Enemy Red Sentry: 10% stair-climbing mode CAN climb 1-step & 2-step stairs, CANNOT enter ANY tunnel;
+    #    90% tunnel mode CAN use tunnels, CANNOT climb ANY stairs.
+    rs = env.robots["red_sentry"]
+    env.red_sentry_can_cross_steps = True
+    rs_stairs_nav = env._nav_arena_for_robot(rs)
+    assert isinstance(rs_stairs_nav, ArenaMap25D)
+    assert rs_stairs_nav.metadata.get("tunnels_blocked") is True
+    for p0, p1, check_fn in (
+        ((-5.4, 1.62), (-3.4, 1.62), env.arena.is_on_central_stairs),
+        ((-5.7, -2.5), (-5.7, -4.8), env.arena.is_on_one_step_stairs),
+        (env.landmarks["red"]["base"], env._safe_central_point("red"), env.arena.is_on_central_stairs),
+    ):
+        path = rs_stairs_nav.astar_path(p0, p1, max_step_m=env._step_limit(rs))
+        assert path is not None and len(path) >= 2
+        assert any(check_fn(x, y) for x, y in path)
+        assert not any(env.arena.is_in_tunnel(x, y) for x, y in path)
+    # Physical movement check blocks climbing Red Sentry from entering tunnel mouth
+    rs.x, rs.y = -4.55, -2.85
+    assert env._movement_clear(rs, -4.55, -3.20, env._step_limit(rs)) is False
+
+    # 90% mode: Red Sentry cannot climb stairs, uses tunnels instead
+    env.red_sentry_can_cross_steps = False
+    rs_tun_nav = env._nav_arena_for_robot(rs)
+    assert isinstance(rs_tun_nav, ArenaMap25D)
+    assert rs_tun_nav.metadata.get("stairs_blocked") is True
+    path_r_tun = rs_tun_nav.astar_path((-5.4, 1.62), (-3.4, 1.62), max_step_m=env._step_limit(rs))
+    assert path_r_tun is not None and len(path_r_tun) >= 2
+    assert not any(env.arena.is_on_central_stairs(x, y) for x, y in path_r_tun)
+    assert not any(env.arena.is_on_one_step_stairs(x, y) for x, y in path_r_tun)
+    assert any(env.arena.is_in_tunnel(x, y) for x, y in path_r_tun)
+
+    # Empirical 10% probability check over 400 seeds
+    climb_cnt = 0
+    for s in range(1000, 1400):
+        rng = np.random.default_rng(np.random.SeedSequence([s, 9197]))
+        if rng.random() < cfg.red_sentry_step_probability:
+            climb_cnt += 1
+    assert 20 <= climb_cnt <= 65, f"Expected ~10% climbing enemy sentries out of 400, got {climb_cnt}"
+
+    # 4) 1-step stairs directly in front of the Bumpy Road (起伏路段) remain passable for Infantry/Heavy
     for p0, p1 in (((5.7, 5.8), (5.7, 8.0)), ((-5.7, -2.5), (-5.7, -4.8))):
-        for lim in (None, cfg.sentry_step_limit_m):
-            path = env.arena.astar_path(p0, p1, max_step_m=lim)
-            assert path is not None and len(path) >= 2
-            assert any(env.arena.is_on_one_step_stairs(x, y) for x, y in path)
+        path = env.arena.astar_path(p0, p1, max_step_m=None)
+        assert path is not None and len(path) >= 2
+        assert any(env.arena.is_on_one_step_stairs(x, y) for x, y in path)
 
-    # 4) Team nav arenas mask out enemy R57 Assembly Zone so A* routes cleanly around it without stalling
+    # 5) Team nav arenas mask out enemy R57 Assembly Zone so A* routes cleanly around it without stalling
     for team, p0, p1 in (
         ("blue", (-2.05, 1.85), (11.80, 6.75)),
         ("red", (2.05, 1.40), (-11.80, -3.50)),
@@ -1051,14 +1098,91 @@ def test_v9_central_highland_routes_via_fortress_2step_stairs_or_side_tunnels(ca
         for wx, wy in path:
             assert env.is_in_restricted_zone(team, wx, wy) is False
 
-    # 5) Heavy still climbs 3-step stairs to B3/R3 while Sentry cannot
+    # 6) Heavy still climbs 3-step stairs to B3/R3 while Sentry cannot
     for team in ("blue", "red"):
         wb = _semantic_anchor(env.arena, "workbench", team)
         lob3 = _heavy_lob_spots(env._heavy_nav_arena, team)[2]
         assert env._heavy_nav_arena.astar_path(wb, lob3, max_step_m=None) is not None
-        assert env.arena.astar_path(wb, lob3, max_step_m=cfg.sentry_step_limit_m) is None
+        assert env.arena.astar_path(wb, lob3, max_step_m=cfg.red_sentry_step_limit_m) is None
     assert len(CENTRAL_STAIRS_BOUNDS) == 2
     assert len(ONE_STEP_STAIRS_BOUNDS) == 2
+    assert len(TUNNEL_BOUNDS) == 6
+
+
+def test_v9_heavy_no_fire_before_barrel_no_unbloomed_base_flat_attack_and_exact_hit_events(cad_arena) -> None:
+    """Verify: (1) Heavy NEVER fires before COMBAT; (2) Ground robots NEVER flat-attack unbloomed base;
+    (3) env.last_substep_hit_events emits exact shooter & dart sources with zero false attribution."""
+    from rmuc2027_sim.env import _objective_physical_center
+
+    cfg = MatchConfig.v9_realistic(
+        domain_randomization=False,
+        dart_launch_probability_per_gate=0.0,
+    )
+    assert cfg.require_base_open_for_flat_attack is True
+    assert cfg.v9_aggressive_combat_reward is True
+
+    env = RMUC2027SentryEnv(arena=cad_arena, config=cfg, seed=921)
+    env.reset(seed=921)
+
+    # 1) Heavy during MINING and MOUNTING_BARREL cannot shoot robots, outpost, or base even with ammo=50 & point-blank LOS
+    bhe = env.robots["blue_hero_engineer"]
+    rstd = env.robots["red_standard"]
+    bhe.ammo = 50
+    bhe.fire_cooldown_s = 0.0
+    env.position_full_control["red_outpost_pos"] = False
+    env.base_armor_open["red"] = True
+    bx_r, by_r = _objective_physical_center(env.arena, "base", "red")
+    ox_r, oy_r = _objective_physical_center(env.arena, "outpost", "red")
+    for non_combat_phase in (HeroEngineerPhase.MINING, HeroEngineerPhase.MOUNTING_BARREL):
+        bhe.phase = non_combat_phase
+        bhe.x, bhe.y = bx_r + 2.5, by_r
+        assert env.can_flat_attack_enemy_base(bhe) is False
+        assert env.can_heavy_lob_enemy_base(bhe) is False
+        bhe.x, bhe.y = ox_r + 3.0, oy_r
+        assert env.can_attack_enemy_outpost(bhe) is False
+        # Point-blank enemy robot test
+        rstd.x, rstd.y = bhe.x + 1.5, bhe.y
+        rstd.hp = 250.0
+        # Silence all other blue robots so only bhe could shoot
+        for rid, rob in env.robots.items():
+            if rid != "blue_hero_engineer" and rob.team == "blue":
+                rob.ammo = 0
+        ammo_before = bhe.ammo
+        for _ in range(10):
+            env._physics_substep(0.04)
+        assert bhe.ammo == ammo_before
+        assert not any(ev["shooter_id"] == "blue_hero_engineer" for ev in env.last_substep_hit_events)
+
+    # 2) Unbloomed base: infantry/sentry CANNOT flat-attack base even at 3.5m with outpost destroyed
+    env.reset(seed=921)
+    env.red_outpost_hp = 0.0
+    env.position_full_control["red_outpost_pos"] = False
+    env.base_armor_open["red"] = False
+    bstd = env.robots["blue_standard"]
+    bs = env.robots["blue_sentry"]
+    # Stand right next to Red base with clear LOS (<= 6.5m)
+    bstd.x, bstd.y, bstd.z = -8.2, 1.62, 0.0
+    bs.x, bs.y, bs.z = -8.5, 1.62, 0.0
+    assert env.can_flat_attack_enemy_base(bstd) is False
+    assert env.can_flat_attack_enemy_base(bs) is False
+
+    # Once Red base blooms (base_armor_open["red"] = True), flat attack IS legal within 6.5m + LOS
+    env.base_armor_open["red"] = True
+    assert env.can_flat_attack_enemy_base(bstd) is True
+    assert env.can_flat_attack_enemy_base(bs) is True
+
+    # 3) Dart hit emits exact 'dart' event from dart launch zone (never attributed to a distant infantry!)
+    env.base_armor_open["red"] = False
+    env.last_substep_hit_events.clear()
+    env.trigger_dart_hit("blue", "base_random_fixed")
+    assert len(env.last_substep_hit_events) == 1
+    dev = env.last_substep_hit_events[0]
+    assert dev["kind"] == "dart"
+    assert dev["shooter_id"] == "blue_dart"
+    assert dev["target_id"] == "red_base"
+    dart_launch = _semantic_anchor(env.arena, "dart_launch", "blue")
+    assert dev["from"] == pytest.approx(dart_launch, abs=1e-4)
+    assert dev["dmg"] == pytest.approx(200.0)
 
 
 def test_v9_section_5645_terrain_leap_buffs_upgrade_death_clear_and_ppo_reward(cad_arena) -> None:
