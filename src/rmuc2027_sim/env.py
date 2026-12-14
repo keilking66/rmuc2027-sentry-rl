@@ -497,6 +497,12 @@ class MatchConfig:
     non_sentry_step_limit_m: Optional[float] = None
     enable_central_stairs_nav: bool = False
     central_stairs_speed_mult: float = 0.75
+    # V9 §5.6.4.5 Terrain Leap Buffs (高地/公路/隧道跨越增益 + 双类型50%叠加升级 + PPO拿增益打架引导)
+    enable_terrain_leap_buffs: bool = False
+    terrain_leap_acquire_reward: float = 0.30
+    terrain_leap_upgrade_reward: float = 0.55
+    terrain_leap_acquire_reward_cooldown_s: float = 20.0
+    terrain_leap_combat_bonus_per_dmg: float = 0.008
 
     # Dual infantry & opening small power rune (RMUC 2027 V1.0.0 §5.6.3; enabled in V5)
     enable_second_infantry: bool = False
@@ -643,6 +649,7 @@ class MatchConfig:
             enable_utility_npc_ai=True,
             enable_robot_collision=True,
             enable_central_stairs_nav=True,
+            enable_terrain_leap_buffs=True,
             sentry_step_limit_m=0.23,
             red_sentry_step_limit_m=0.23,
             non_sentry_step_limit_m=None,
@@ -742,6 +749,19 @@ class RobotState:
     supply_heal_remaining: float = 120.0
     supply_cooldown_until_s: float = 0.0
     fire_block_reason: Optional[str] = None
+    # V9 §5.6.4.5 Terrain Leap Buffs (高地/公路/隧道跨越临时增益)
+    terrain_leap_def_buff: float = 0.0
+    terrain_leap_def_remaining_s: float = 0.0
+    terrain_leap_cool_mult: float = 1.0
+    terrain_leap_cool_remaining_s: float = 0.0
+    terrain_leap_active_kinds: List[str] = field(default_factory=list)
+    terrain_leap_highway_cd_until_s: float = -1e9
+    _leap_highland_low_t: float = -1e9
+    _leap_highway_low_t: float = -1e9
+    _leap_tunnel_start_t: float = -1e9
+    _leap_tunnel_start_xy: Tuple[float, float] = (0.0, 0.0)
+    _leap_tunnel_was_inside: bool = False
+    _leap_reward_cd_until_s: float = -1e9
     # Pending remote ammo delivery (RMUC 2027 §5.4.2: 6s delay)
     pending_remote_ammo: int = 0
     pending_remote_ammo_eta_s: float = -1.0
@@ -1008,6 +1028,9 @@ class RMUC2027SentryEnv:
         self.team_darts_remaining = {"blue": 4, "red": 4}
         self.team_dart_hits_taken = {"blue": 0, "red": 0}
         self.dart_events: List[Dict[str, Any]] = []
+        self.terrain_leap_events: List[Dict[str, Any]] = []
+        self._step_ego_terrain_buff_reward: float = 0.0
+        self._step_ego_buffed_dmg: float = 0.0
         self._dart_schedule: List[Dict[str, Any]] = []
         if self.config.enable_dart_blindness:
             dart_rng = np.random.default_rng(np.random.SeedSequence([self._base_seed, 9231]))
@@ -1663,7 +1686,13 @@ class RMUC2027SentryEnv:
             p0 = _snap_to_navigable(nav_arena, robot.x, robot.y)
             p1 = _snap_to_navigable(nav_arena, goal[0], goal[1])
             raw = nav_arena.astar_path(p0, p1, heuristic_weight=1.5)
-            route = self._compress_unrestricted_route(raw, nav_arena=nav_arena) if raw else None
+            if raw:
+                comp = self._compress_unrestricted_route(raw, nav_arena=nav_arena)
+                # Keep the immediate orthogonal escape step (raw[1]) so a robot tucked in a 1-cell
+                # corner alcove steps cleanly out before diagonal line-of-sight compression.
+                route = ([raw[1]] + comp) if (len(raw) > 2 and comp and comp[0] != raw[1]) else comp
+            else:
+                route = None
         robot.waypoints = list(route or [])
         if route:
             robot.planned_goal_xy = goal
@@ -2044,6 +2073,8 @@ class RMUC2027SentryEnv:
         interrupt = EventInterrupt.NONE
         substeps_executed = 0
         self._step_supply_camp_penalty = 0.0
+        self._step_ego_terrain_buff_reward = 0.0
+        self._step_ego_buffed_dmg = 0.0
 
         for _ in range(n_substeps):
             self._physics_substep(self.config.physics_dt)
@@ -2135,6 +2166,11 @@ class RMUC2027SentryEnv:
                 self.team_gold_earned["red"] - start_red_gold_earned
             )
             reward += 0.0005 * gold_earned_diff
+        if self.config.enable_terrain_leap_buffs:
+            # PPO guidance: bounded reward for acquiring terrain leap buffs (cooldown-capped)
+            # + bonus for dealing combat damage while holding an active terrain leap buff.
+            reward += self._step_ego_terrain_buff_reward
+            reward += float(self.config.terrain_leap_combat_bonus_per_dmg) * self._step_ego_buffed_dmg
 
         base_kill_terminal = (self.red_base_hp <= 0.0) != (self.blue_base_hp <= 0.0)
         if self.config.v9_win_reward_shaping:
@@ -2692,9 +2728,140 @@ class RMUC2027SentryEnv:
                 if math.hypot(robot.x - chx, robot.y - chy) < 2.2:
                     def_buff = max(def_buff, 0.25)
 
+        # Terrain Leap temporary buffs (§5.6.4.5: Highland 25%/30s, Highway 25%/5s, Tunnel-through 1.5x cool/120s,
+        # Tunnel-over 25%/30s, Dual-type upgrade -> 50% defense)
+        if self.config.enable_terrain_leap_buffs:
+            if robot.terrain_leap_def_remaining_s > 0.0 and robot.terrain_leap_def_buff > 0.0:
+                def_buff = max(def_buff, float(robot.terrain_leap_def_buff))
+            if robot.terrain_leap_cool_remaining_s > 0.0 and robot.terrain_leap_cool_mult > 1.0:
+                mult_cool = max(mult_cool, float(robot.terrain_leap_cool_mult))
+
         dmg_taken_mult = max(0.01, 1.0 - def_buff + vuln_buff)
         cooling_rate = max(robot.cooling_per_s * mult_cool, robot.cooling_per_s + add_cool) * posture_cool_penalty
         return atk_mult, dmg_taken_mult, cooling_rate
+
+    def _clear_terrain_leap_buffs(self, robot: RobotState) -> None:
+        """§5.6.4.5: All terrain leap temporary buffs are cleared immediately upon robot death."""
+        robot.terrain_leap_def_buff = 0.0
+        robot.terrain_leap_def_remaining_s = 0.0
+        robot.terrain_leap_cool_mult = 1.0
+        robot.terrain_leap_cool_remaining_s = 0.0
+        robot.terrain_leap_active_kinds.clear()
+        robot._leap_highland_low_t = -1e9
+        robot._leap_highway_low_t = -1e9
+        robot._leap_tunnel_start_t = -1e9
+        robot._leap_tunnel_was_inside = False
+
+    def _grant_terrain_leap_buff(self, robot: RobotState, kind: str) -> None:
+        """Apply RMUC 2027 §5.6.4.5 terrain leap buff & dual-type 50% defense upgrade."""
+        t = self.match_time_s
+        dur_map = {
+            "highland": 30.0,
+            "highway": 5.0,
+            "tunnel_over": 30.0,
+            "tunnel_through": 120.0,
+        }
+        init_dur = float(dur_map[kind])
+        if kind == "highway":
+            if t < robot.terrain_leap_highway_cd_until_s:
+                return
+            robot.terrain_leap_highway_cd_until_s = t + 15.0
+
+        # Refresh active list before checking dual-type upgrade
+        active_other = any(k != kind for k in robot.terrain_leap_active_kinds)
+        cur_held_rem = max(robot.terrain_leap_def_remaining_s, robot.terrain_leap_cool_remaining_s)
+        upgraded = False
+
+        if active_other:
+            robot.terrain_leap_def_buff = 0.50
+            robot.terrain_leap_def_remaining_s = max(cur_held_rem, init_dur)
+            if kind == "tunnel_through":
+                robot.terrain_leap_cool_mult = max(robot.terrain_leap_cool_mult, 1.5)
+                robot.terrain_leap_cool_remaining_s = max(robot.terrain_leap_cool_remaining_s, init_dur)
+            upgraded = True
+        else:
+            if kind == "tunnel_through":
+                robot.terrain_leap_cool_mult = max(robot.terrain_leap_cool_mult, 1.5)
+                robot.terrain_leap_cool_remaining_s = max(robot.terrain_leap_cool_remaining_s, init_dur)
+            else:
+                robot.terrain_leap_def_buff = max(robot.terrain_leap_def_buff, 0.25)
+                robot.terrain_leap_def_remaining_s = max(robot.terrain_leap_def_remaining_s, init_dur)
+
+        if kind not in robot.terrain_leap_active_kinds:
+            robot.terrain_leap_active_kinds.append(kind)
+
+        self.terrain_leap_events.append(
+            {
+                "t": round(float(t), 2),
+                "robot_id": robot.robot_id,
+                "team": robot.team,
+                "kind": kind,
+                "upgraded_50def": upgraded,
+                "def_buff": float(robot.terrain_leap_def_buff),
+                "cool_mult": float(robot.terrain_leap_cool_mult),
+            }
+        )
+        if robot.robot_id == "blue_sentry" and t >= robot._leap_reward_cd_until_s:
+            robot._leap_reward_cd_until_s = t + float(self.config.terrain_leap_acquire_reward_cooldown_s)
+            self._step_ego_terrain_buff_reward += float(
+                self.config.terrain_leap_upgrade_reward if upgraded else self.config.terrain_leap_acquire_reward
+            )
+
+    def _update_terrain_leap_buffs(
+        self, robot: RobotState, cad_arena: Optional[ArenaMap25D], dt: float
+    ) -> None:
+        """Decay timers and detect §5.6.4.5 Highland / Highway / Tunnel terrain crossings."""
+        if robot.terrain_leap_def_remaining_s > 0.0:
+            robot.terrain_leap_def_remaining_s = max(0.0, robot.terrain_leap_def_remaining_s - dt)
+            if robot.terrain_leap_def_remaining_s <= 0.0:
+                robot.terrain_leap_def_buff = 0.0
+                robot.terrain_leap_active_kinds = [
+                    k for k in robot.terrain_leap_active_kinds if k == "tunnel_through" and robot.terrain_leap_cool_remaining_s > 0.0
+                ]
+        if robot.terrain_leap_cool_remaining_s > 0.0:
+            robot.terrain_leap_cool_remaining_s = max(0.0, robot.terrain_leap_cool_remaining_s - dt)
+            if robot.terrain_leap_cool_remaining_s <= 0.0:
+                robot.terrain_leap_cool_mult = 1.0
+                robot.terrain_leap_active_kinds = [
+                    k for k in robot.terrain_leap_active_kinds if k != "tunnel_through" and robot.terrain_leap_def_remaining_s > 0.0
+                ]
+
+        if cad_arena is None or not robot.alive:
+            return
+        t = self.match_time_s
+        x, y, z = robot.x, robot.y, robot.z
+
+        # 1) Highland Leap (高地跨越: low floor -> Central Highland via fortress-front 2-step stairs within 5s)
+        if z <= 0.12 and 4.65 <= abs(x) <= 6.20 and 0.25 <= y <= 3.00:
+            robot._leap_highland_low_t = t
+        elif z >= 0.26 and abs(x) <= 4.10 and 0.20 <= y <= 3.10 and (t - robot._leap_highland_low_t) <= 5.0:
+            robot._leap_highland_low_t = -1e9
+            self._grant_terrain_leap_buff(robot, "highland")
+
+        # 2) Highway Leap (公路跨越: low floor -> 0.20m highway deck via 1-step stairs before bumpy road within 3s)
+        blue_low_hw = (z <= 0.08) and (5.00 <= x <= 6.50) and (5.60 <= y <= 7.05)
+        red_low_hw = (z <= 0.08) and (-6.50 <= x <= -5.00) and (-3.80 <= y <= -2.30)
+        blue_hi_hw = (z >= 0.18) and (5.00 <= x <= 6.60) and (7.05 <= y <= 8.20)
+        red_hi_hw = (z >= 0.18) and (-6.60 <= x <= -5.00) and (-4.90 <= y <= -3.80)
+        if blue_low_hw or red_low_hw:
+            robot._leap_highway_low_t = t
+        elif (blue_hi_hw or red_hi_hw) and (t - robot._leap_highway_low_t) <= 3.0:
+            robot._leap_highway_low_t = -1e9
+            self._grant_terrain_leap_buff(robot, "highway")
+
+        # 3) Tunnel Pass-Through (穿越隧道: enter -> inside -> exit other end within 3s -> 1.5x cooling 120s)
+        in_tun = (y >= 6.20 or y <= -3.00) and cad_arena.is_in_tunnel(x, y)
+        if in_tun:
+            if not robot._leap_tunnel_was_inside:
+                robot._leap_tunnel_was_inside = True
+                robot._leap_tunnel_start_t = t
+                robot._leap_tunnel_start_xy = (x, y)
+        elif robot._leap_tunnel_was_inside:
+            robot._leap_tunnel_was_inside = False
+            dt_tun = t - robot._leap_tunnel_start_t
+            dist_tun = math.hypot(x - robot._leap_tunnel_start_xy[0], y - robot._leap_tunnel_start_xy[1])
+            if dt_tun <= 3.0 and dist_tun >= 0.55:
+                self._grant_terrain_leap_buff(robot, "tunnel_through")
 
     def _consume_ammo(self, shooter: RobotState) -> bool:
         """Consume fortress reserve ammo first (17mm=1, 42mm=10) then own ammo. Returns True if fired."""
@@ -3429,7 +3596,8 @@ class RMUC2027SentryEnv:
         enable_fortress = self.config.enable_fortress_mechanics
         enable_large_rune = self.config.enable_large_rune
         enable_gold = self.config.enable_gold_economy
-        use_v8_buffs = enable_fortress or enable_large_rune or enable_lob or enable_gold
+        enable_terrain_leap = self.config.enable_terrain_leap_buffs
+        use_v8_buffs = enable_fortress or enable_large_rune or enable_lob or enable_gold or enable_terrain_leap
         lm = _build_arena_landmarks(self.arena)
         supply_by_team = {"blue": lm["blue"]["supply"], "red": lm["red"]["supply"]}
         workbench_by_team = {"blue": lm["blue"]["workbench"], "red": lm["red"]["workbench"]}
@@ -3480,7 +3648,7 @@ class RMUC2027SentryEnv:
                 speed_mult *= self.config.central_stairs_speed_mult
 
             # Cooling & fire cooldown
-            if enable_fortress or enable_large_rune:
+            if enable_fortress or enable_large_rune or enable_terrain_leap:
                 _, _, eff_cool_rate = self._robot_combat_modifiers(r)
                 r.heat = max(0.0, r.heat - eff_cool_rate * dt)
             else:
@@ -3493,6 +3661,7 @@ class RMUC2027SentryEnv:
                 if r.hp <= 0.0:
                     r.alive = False
                     r.locked_target_id = None
+                    self._clear_terrain_leap_buffs(r)
                     self._begin_non_sentry_respawn(r)
                     continue
             if r.weakened:
@@ -3551,7 +3720,8 @@ class RMUC2027SentryEnv:
                     ux_raw, uy_raw = dx / dist, dy / dist
                     ux, uy = ux_raw, uy_raw
                     # Soft anti-overlap separation for non-sentry allies so infantry never pile onto one pixel
-                    if self.config.fix_non_sentry_navigation and r.role != "sentry":
+                    # (pause soft separation while recovering from a narrow-passage stall so teammates can slip past).
+                    if self.config.fix_non_sentry_navigation and r.role != "sentry" and r.navigation_stall_s < 0.35:
                         sep_x, sep_y = 0.0, 0.0
                         for other_id, other_r in self.robots.items():
                             if other_id == rid or not other_r.alive:
@@ -3645,6 +3815,9 @@ class RMUC2027SentryEnv:
                     (x_before, y_before), (r.x, r.y), max_step_m=ordinary_step_limit
                 ):
                     r.fire_block_reason = "terrain_step"
+
+            if enable_terrain_leap:
+                self._update_terrain_leap_buffs(r, cad_arena, dt)
 
             if self.is_in_restricted_zone(r.team, r.x, r.y):
                 self.restricted_zone_violations += 1
@@ -3818,9 +3991,16 @@ class RMUC2027SentryEnv:
                 if dmg > 0.0:
                     target.hp = max(0.0, target.hp - dmg)
                     target.last_damaged_time_s = self.match_time_s
+                    if (
+                        enable_terrain_leap
+                        and shooter.robot_id == "blue_sentry"
+                        and (shooter.terrain_leap_def_remaining_s > 0.0 or shooter.terrain_leap_cool_remaining_s > 0.0)
+                    ):
+                        self._step_ego_buffed_dmg += dmg
                     if target.hp <= 0.0:
                         target.alive = False
                         target.locked_target_id = None
+                        self._clear_terrain_leap_buffs(target)
                         # Later shooters may kill a target after a sentry's turn.
                         # Clear stale locks in this same physics step, even at terminal.
                         for robot in self.robots.values():

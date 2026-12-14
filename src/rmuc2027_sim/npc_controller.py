@@ -311,12 +311,12 @@ class SquadNPCController:
         )
         open_base_cands = tuple(self._safe_point(env, px, py) for px, py in open_base_raw)
 
-        # 5) Heavy frontline macro spots
+        # 5) Heavy frontline macro spots (keep >=2.2m clear of own B1-B3/R1-R3 lob spots)
         heavy_front_raw = (
-            (chx, chy),
-            (chx + 1.55 * side_x, chy + 1.25 * fp),
-            (chx + 1.55 * side_x, chy - 1.25 * fp),
-            (chx - 1.65 * side_x, chy - 1.35 * fp),
+            (chx + 1.55 * side_x, chy + 0.35 * fp),
+            (chx + 1.55 * side_x, chy + 1.45 * fp),
+            (chx - 1.55 * side_x, chy + 1.35 * fp),
+            (chx, chy + 1.85 * fp),
         )
         heavy_front_cands = tuple(self._safe_point(env, px, py) for px, py in heavy_front_raw)
 
@@ -544,8 +544,8 @@ class SquadNPCController:
             (nav_replans - st.last_replans) >= 2 and dist_to_goal > 1.0
         )
         idle_too_long = (
-            ((t - st.anchor_t) >= self.IDLE_ROTATE_S)
-            and ((t - st.last_combat_or_capture_t) >= self.IDLE_ROTATE_S)
+            ((t - st.anchor_t) >= self.IDLE_ROTATE_S and (t - st.last_combat_or_capture_t) >= self.IDLE_ROTATE_S)
+            or ((t - st.anchor_t) >= 16.0 and st.intent in ("contest_central", "flank_support", "escort_heavy"))
         )
         if (stalled or idle_too_long) and (t - st.last_rotate_t) >= 2.0:
             st.candidate_idx = (st.candidate_idx + 1) % 12
@@ -802,6 +802,18 @@ class SquadNPCController:
 
         # --- Hard Interrupt 3: Low HP / needs_supply_heal -> retreat to supply until >= 85% HP ---
         needs_heal = bool(getattr(r, "needs_supply_heal", False))
+        # Anti-supply-stalemate: if already at own supply >= 10s with >=65% HP and not weakened
+        # (e.g. enemy poking supply edge prevents reaching 85%), re-enter battle immediately.
+        sx_sup, sy_sup = lm_team["supply"]
+        at_supply_long = (
+            math.hypot(r.x - sx_sup, r.y - sy_sup) <= 2.2
+            and st.anchor_t >= 0.0
+            and (t - st.anchor_t) >= 10.0
+            and hp_ratio >= 0.65
+        )
+        if at_supply_long:
+            needs_heal = False
+            r.needs_supply_heal = False
         en_fort_prog = float(getattr(env, "fortress_attack_progress_s", {}).get(self.enemy_team, 0.0))
         finishing_fortress = (
             enable_fortress
@@ -813,8 +825,8 @@ class SquadNPCController:
             )
             and (hp_ratio > 0.08)
         )
-        stay_healing = (st.intent == "retreat_supply") and (hp_ratio < 0.85 or needs_heal)
-        trigger_heal = needs_heal or ((hp_ratio < self.params.retreat_hp_ratio) and not finishing_fortress)
+        stay_healing = (st.intent == "retreat_supply") and (hp_ratio < 0.85 or needs_heal) and (not at_supply_long)
+        trigger_heal = (not at_supply_long) and (needs_heal or ((hp_ratio < self.params.retreat_hp_ratio) and not finishing_fortress))
         if stay_healing or trigger_heal:
             target = self._safe_point(env, *lm_team["supply"])
             reason = "needs_supply_heal" if needs_heal else ("recover_to_85pct" if (stay_healing and not trigger_heal) else "low_hp_retreat")

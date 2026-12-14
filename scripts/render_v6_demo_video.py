@@ -410,6 +410,8 @@ def render_demo(
                             else 0.0
                         ),
                         "invuln": bool(env._is_robot_invulnerable(r)),
+                        "leap_def": float(r.terrain_leap_def_buff) if r.terrain_leap_def_remaining_s > 0.0 else 0.0,
+                        "leap_cool": float(r.terrain_leap_cool_mult) if r.terrain_leap_cool_remaining_s > 0.0 else 1.0,
                     }
                     for rid, r in env.robots.items()
                 },
@@ -1004,6 +1006,17 @@ def render_demo(
             if v9_realistic and r["alive"] and r.get("weakened", False):
                 sw = int(mdraw.textlength(short, font=f_small))
                 mdraw.text((px + rad + 6 + sw, py - 9), "[虚]", fill=(165, 176, 190), font=f_small)
+            elif v9_realistic and r["alive"] and (r.get("leap_def", 0.0) > 0.0 or r.get("leap_cool", 1.0) > 1.0):
+                sw = int(mdraw.textlength(short, font=f_small))
+                ld = float(r.get("leap_def", 0.0))
+                lc = float(r.get("leap_cool", 1.0))
+                if ld >= 0.49:
+                    btxt, bcol = "[50%防]", (255, 214, 92)
+                elif ld > 0.0:
+                    btxt, bcol = "[25%防]", (112, 232, 200)
+                else:
+                    btxt, bcol = "[1.5冷]", (125, 211, 252)
+                mdraw.text((px + rad + 6 + sw, py - 9), btxt, fill=bcol, font=f_small)
 
         if v9_realistic and (fr["b_blind"] > 0.0 or fr["r_blind"] > 0.0):
             blind_pills: List[Tuple[str, Tuple[int, int, int], Tuple[int, int, int]]] = []

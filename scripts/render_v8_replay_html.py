@@ -744,6 +744,8 @@ def run_v8_replay(
                     else 0.0
                 ),
                 "invuln": bool(env._is_robot_invulnerable(r)),
+                "ldef": round(float(r.terrain_leap_def_buff), 2) if r.terrain_leap_def_remaining_s > 0.0 else 0.0,
+                "lcool": round(float(r.terrain_leap_cool_mult), 2) if r.terrain_leap_cool_remaining_s > 0.0 else 1.0,
             }
             if r.role == "sentry":
                 entry["posture"] = r.posture.name
@@ -1904,6 +1906,10 @@ function drawMap(fi) {
       ctx.setLineDash([3, 3]);
       ctx.beginPath(); ctx.arc(px, py, rad + 6, 0, Math.PI * 2); ctx.stroke();
       ctx.setLineDash([]);
+    } else if (r.alive && ((r.ldef || 0) > 0 || (r.lcool || 1) > 1)) {
+      ctx.strokeStyle = (r.ldef >= 0.49) ? '#fbbf24' : ((r.ldef > 0) ? '#4ee6b8' : '#7dd3fc');
+      ctx.lineWidth = 1.8;
+      ctx.beginPath(); ctx.arc(px, py, rad + 5.5, 0, Math.PI * 2); ctx.stroke();
     }
     // V9 Dead non-sentry respawn progress arc
     if (!r.alive && !isSentry && r.resp_p > 0) {

@@ -1041,3 +1041,85 @@ def test_v9_central_highland_routes_via_fortress_2step_stairs_or_side_tunnels(ca
         assert env.arena.astar_path(wb, lob3, max_step_m=cfg.sentry_step_limit_m) is None
     assert len(CENTRAL_STAIRS_BOUNDS) == 2
     assert len(ONE_STEP_STAIRS_BOUNDS) == 2
+
+
+def test_v9_section_5645_terrain_leap_buffs_upgrade_death_clear_and_ppo_reward(cad_arena) -> None:
+    """RMUC 2027 §5.6.4.5: Highland (25%/30s), Highway (25%/5s + 15s CD), Tunnel (1.5x cool/120s), dual 50% upgrade, death clear & PPO reward."""
+    cfg = MatchConfig.v9_realistic(
+        domain_randomization=False,
+        dart_launch_probability_per_gate=0.0,
+    )
+    assert cfg.enable_terrain_leap_buffs is True
+    assert cfg.terrain_leap_acquire_reward > 0.0
+    assert cfg.terrain_leap_combat_bonus_per_dmg > 0.0
+
+    env = RMUC2027SentryEnv(arena=cad_arena, config=cfg, seed=920)
+    env.reset(seed=920)
+    std = env.robots["blue_standard"]
+
+    # 1) Highland leap: floor outside Blue 2-step stairs -> Central Highland within 5s => 25% def for 30s
+    std.x, std.y, std.z = 5.40, 1.62, 0.0
+    env._update_terrain_leap_buffs(std, env.arena, 0.04)
+    env.match_time_s += 2.0
+    std.x, std.y, std.z = 3.50, 1.62, 0.30
+    env._update_terrain_leap_buffs(std, env.arena, 0.04)
+    assert std.terrain_leap_def_buff == pytest.approx(0.25)
+    assert 29.0 <= std.terrain_leap_def_remaining_s <= 30.0
+    _, dmg_mult_25, _ = env._robot_combat_modifiers(std)
+    assert dmg_mult_25 <= 0.75 + 1e-6
+
+    # 2) Dual-type upgrade: while holding Highland (25%/30s), cross tunnel -> 1.5x cool (120s) + UPGRADE to 50% def!
+    std.x, std.y, std.z = 4.55, 7.00, 0.20  # inside top tunnel
+    env._update_terrain_leap_buffs(std, env.arena, 0.04)
+    env.match_time_s += 1.0
+    std.x, std.y, std.z = 4.55, 7.80, 0.20  # exited other end (>=0.55m in <=3s)
+    env._update_terrain_leap_buffs(std, env.arena, 0.04)
+    assert std.terrain_leap_def_buff == pytest.approx(0.50)
+    assert std.terrain_leap_def_remaining_s >= 119.0  # max(cur_rem, 120s)
+    assert std.terrain_leap_cool_mult == pytest.approx(1.5)
+    assert std.terrain_leap_cool_remaining_s >= 119.0
+    _, dmg_mult_50, cool_rate = env._robot_combat_modifiers(std)
+    assert dmg_mult_50 <= 0.50 + 1e-6
+    assert cool_rate >= std.cooling_per_s * 1.5 - 1e-6
+
+    # 3) Death clears all terrain leap buffs immediately
+    env._clear_terrain_leap_buffs(std)
+    assert std.terrain_leap_def_buff == pytest.approx(0.0)
+    assert std.terrain_leap_def_remaining_s == pytest.approx(0.0)
+    assert std.terrain_leap_cool_mult == pytest.approx(1.0)
+    assert std.terrain_leap_cool_remaining_s == pytest.approx(0.0)
+    assert std.terrain_leap_active_kinds == []
+
+    # 4) Highway leap (1-step stairs before bumpy road) => 25% def for 5s + 15s cooldown blocks immediate re-trigger
+    std.x, std.y, std.z = 5.70, 6.40, 0.0
+    env._update_terrain_leap_buffs(std, env.arena, 0.04)
+    env.match_time_s += 1.0
+    std.x, std.y, std.z = 5.70, 7.30, 0.20
+    env._update_terrain_leap_buffs(std, env.arena, 0.04)
+    assert std.terrain_leap_def_buff == pytest.approx(0.25)
+    assert 4.5 <= std.terrain_leap_def_remaining_s <= 5.0
+    # Wait 6s (buff expires, still inside 15s CD) -> re-crossing must NOT grant highway buff
+    env.match_time_s += 6.0
+    env._update_terrain_leap_buffs(std, env.arena, 6.0)
+    assert std.terrain_leap_def_remaining_s == pytest.approx(0.0)
+    std.x, std.y, std.z = 5.70, 6.40, 0.0
+    env._update_terrain_leap_buffs(std, env.arena, 0.04)
+    env.match_time_s += 1.0
+    std.x, std.y, std.z = 5.70, 7.30, 0.20
+    env._update_terrain_leap_buffs(std, env.arena, 0.04)
+    assert std.terrain_leap_def_remaining_s == pytest.approx(0.0)
+
+    # 5) PPO reward shaping: Blue Sentry gets cooldown-capped acquire reward & combat-damage bonus with buff
+    sen = env.robots["blue_sentry"]
+    env._step_ego_terrain_buff_reward = 0.0
+    env._grant_terrain_leap_buff(sen, "highland")
+    assert env._step_ego_terrain_buff_reward == pytest.approx(cfg.terrain_leap_acquire_reward)
+    # Cooldown prevents farming reward immediately by re-triggering within 20s
+    prev_r = env._step_ego_terrain_buff_reward
+    env._grant_terrain_leap_buff(sen, "tunnel_through")
+    assert env._step_ego_terrain_buff_reward == pytest.approx(prev_r)
+    assert sen.terrain_leap_def_buff == pytest.approx(0.50)
+    # After 20s cooldown expires, dual upgrade reward applies cleanly
+    env.match_time_s += 21.0
+    env._grant_terrain_leap_buff(sen, "highland")
+    assert env._step_ego_terrain_buff_reward == pytest.approx(prev_r + cfg.terrain_leap_upgrade_reward)
