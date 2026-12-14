@@ -586,6 +586,8 @@ class MatchConfig:
     # Domain randomization (sim-to-real robustness)
     domain_randomization: bool = False
     obs_noise_std: float = 0.0
+    # V9 win-aligned reward shaping (prevents long-match alignment/respawn-churn reward hacking)
+    v9_win_reward_shaping: bool = False
 
     @classmethod
     def v8_realistic(cls, **overrides: Any) -> "MatchConfig":
@@ -632,6 +634,10 @@ class MatchConfig:
             dart_launch_probability_per_gate=0.80,
             enable_utility_npc_ai=True,
             enable_robot_collision=True,
+            v9_win_reward_shaping=True,
+            semantic_alignment_bonus=0.025,
+            semantic_misalignment_penalty=0.04,
+            semantic_low_hp_override_ratio=0.35,
         )
         v9_defaults.update(overrides)
         return cls.v8_realistic(**v9_defaults)
@@ -1946,7 +1952,9 @@ class RMUC2027SentryEnv:
         self._substep_residual = exact_substeps - n_substeps
 
         ego = self.robots["blue_sentry"]
+        enemy_sentry = self.robots["red_sentry"]
         start_ego_hp = ego.hp
+        start_enemy_sentry_hp = enemy_sentry.hp
         start_enemy_alive = {
             rid for rid, r in self.robots.items() if r.team == "red" and r.alive
         }
@@ -2018,13 +2026,26 @@ class RMUC2027SentryEnv:
             self.red_mining_score - start_red_mining
         )
 
-        reward = (
-            0.01 * dmg_dealt
-            - 0.008 * dmg_taken
-            + 0.14 * ctrl_delta
-            + 0.12 * mining_delta
-            - self._step_supply_camp_penalty
-        )
+        if self.config.v9_win_reward_shaping:
+            # Direct Sentry duel shaping + symmetric team HP (zero free-drift from respawning NPCs)
+            ego_dmg_taken = max(0.0, start_ego_hp - ego.hp)
+            enemy_sentry_dmg = max(0.0, start_enemy_sentry_hp - enemy_sentry.hp)
+            reward = (
+                0.025 * enemy_sentry_dmg
+                - 0.025 * ego_dmg_taken
+                + 0.004 * (dmg_dealt - dmg_taken)
+                + 0.14 * ctrl_delta
+                + 0.12 * mining_delta
+                - self._step_supply_camp_penalty
+            )
+        else:
+            reward = (
+                0.01 * dmg_dealt
+                - 0.008 * dmg_taken
+                + 0.14 * ctrl_delta
+                + 0.12 * mining_delta
+                - self._step_supply_camp_penalty
+            )
         if self.central_buff_owner == 1:
             reward += 0.03
         elif self.central_buff_owner == -1:
@@ -2050,19 +2071,37 @@ class RMUC2027SentryEnv:
             reward += 0.0005 * gold_earned_diff
 
         base_kill_terminal = (self.red_base_hp <= 0.0) != (self.blue_base_hp <= 0.0)
-        if terminated:
-            if not self.robots["red_sentry"].alive or self.red_base_hp <= 0.0:
-                reward += 5.0
-            elif not ego.alive or self.blue_base_hp <= 0.0:
-                reward -= 5.0
+        if self.config.v9_win_reward_shaping:
+            # Strong unified victory/defeat terminal reward (+/-20.0) aligned with official 3-tier winner
+            # so winning ALWAYS dominates stalling-and-losing under long V9 respawn matches.
+            if terminated or truncated:
+                b_a = ego.alive
+                r_a = enemy_sentry.alive
+                if b_a != r_a:
+                    reward += 20.0 if b_a else -20.0
+                elif base_kill_terminal:
+                    reward += 20.0 if self.red_base_hp <= 0.0 else -20.0
+                else:
+                    blue_total_score = self.blue_control_score + self.blue_mining_score
+                    red_total_score = self.red_control_score + self.red_mining_score
+                    if blue_total_score > red_total_score:
+                        reward += 20.0
+                    elif blue_total_score < red_total_score:
+                        reward -= 20.0
+        else:
+            if terminated:
+                if not self.robots["red_sentry"].alive or self.red_base_hp <= 0.0:
+                    reward += 5.0
+                elif not ego.alive or self.blue_base_hp <= 0.0:
+                    reward -= 5.0
 
-        if (terminated or truncated) and not base_kill_terminal:
-            blue_total_score = self.blue_control_score + self.blue_mining_score
-            red_total_score = self.red_control_score + self.red_mining_score
-            if blue_total_score > red_total_score:
-                reward += 5.0
-            elif blue_total_score < red_total_score:
-                reward -= 5.0
+            if (terminated or truncated) and not base_kill_terminal:
+                blue_total_score = self.blue_control_score + self.blue_mining_score
+                red_total_score = self.red_control_score + self.red_mining_score
+                if blue_total_score > red_total_score:
+                    reward += 5.0
+                elif blue_total_score < red_total_score:
+                    reward -= 5.0
 
         semantic_aligned: Optional[bool] = None
         offset_jitter: float = 0.0

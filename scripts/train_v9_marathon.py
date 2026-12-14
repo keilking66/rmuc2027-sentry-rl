@@ -1445,7 +1445,7 @@ def run_marathon(
             r2 = wait_for_guardrails("stage2")
             s2_envs = _select_parallel_track_envs(r2["mem_avail_gib"], max_envs)
             s2_steps = int(s2_steps_cfg)
-            s2_eval = 500_000
+            s2_eval = 250_000 if s2_steps <= 3_500_000 else 500_000
             frozen_args = [f"{n}={p}" for n, p in frozen_list]
             write_status("stage2_champion_league_running", {"s2_steps_each": s2_steps, "envs_each": s2_envs})
             print(
@@ -1551,7 +1551,7 @@ def run_marathon(
                     "--total-steps", str(r_steps),
                     "--num-envs", str(n_envs_r),
                     "--rollout-steps", "512",
-                    "--eval-every", "500000",
+                    "--eval-every", str(250_000 if r_steps <= 3_500_000 else 500_000),
                     "--lr-start", lr_s, "--lr-end", "1.0e-5",
                     "--ent-start", ent_s, "--ent-end", "0.004",
                     "--league-prob", str(lg_p), "--comms-prob", str(comms_p),

@@ -920,3 +920,32 @@ def test_v9_per_role_inter_robot_collision_and_mass_blocking(cad_arena) -> None:
             d = math.hypot(alive[i].x - alive[j].x, alive[i].y - alive[j].y)
             min_d = env._robot_collision_radius(alive[i].role) + env._robot_collision_radius(alive[j].role)
             assert d >= min_d - 0.08, f"severe overlap between {alive[i].robot_id} and {alive[j].robot_id}: {d:.3f} < {min_d:.3f}"
+
+
+def test_v9_win_aligned_reward_shaping_dominates_alignment_and_preserves_v8(cad_arena) -> None:
+    """V9 win-aligned reward gives +/-20 terminal dominance without altering V8/Legacy configs."""
+    cfg_v8 = MatchConfig.v8_realistic()
+    cfg_v9 = MatchConfig.v9_realistic()
+    assert cfg_v8.v9_win_reward_shaping is False
+    assert cfg_v8.semantic_alignment_bonus == pytest.approx(0.06)
+    assert cfg_v9.v9_win_reward_shaping is True
+    assert cfg_v9.semantic_alignment_bonus == pytest.approx(0.025)
+    assert cfg_v9.semantic_misalignment_penalty == pytest.approx(0.04)
+
+    # Verify terminal +20/-20 cleanly distinguishes win vs loss on V9
+    env_win = RMUC2027SentryEnv(arena=cad_arena, config=cfg_v9, seed=915)
+    env_win.reset(seed=915)
+    env_win.robots["red_sentry"].alive = False
+    env_win.robots["red_sentry"].hp = 0.0
+    _, r_win, term_w, _, _ = env_win.step(int(TacticalAction.CONTEST_CENTRAL_BUFF))
+    assert term_w is True
+    assert r_win >= 18.0
+
+    env_loss = RMUC2027SentryEnv(arena=cad_arena, config=cfg_v9, seed=915)
+    env_loss.reset(seed=915)
+    env_loss.robots["blue_sentry"].alive = False
+    env_loss.robots["blue_sentry"].hp = 0.0
+    _, r_loss, term_l, _, _ = env_loss.step(int(TacticalAction.CONTEST_CENTRAL_BUFF))
+    assert term_l is True
+    assert r_loss <= -18.0
+    assert (r_win - r_loss) >= 38.0
