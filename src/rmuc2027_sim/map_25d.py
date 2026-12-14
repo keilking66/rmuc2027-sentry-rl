@@ -61,6 +61,13 @@ CENTRAL_STAIRS_BOUNDS = (
     (3.65, 5.15, 0.67, 2.58),    # Blue fortress-front 2-step stairs
 )
 
+# 1-step stairways (200mm step) directly in front of the Bumpy Road (起伏路段) leading up
+# onto the 0.20m highway deck -> Central Highland ramp. Symmetric around (0.0, 1.6243434).
+ONE_STEP_STAIRS_BOUNDS = (
+    (-6.05, -5.55, -4.15, -3.45),  # Red 1-step stair before bumpy road
+    (5.55, 6.05, 6.70, 7.40),      # Blue 1-step stair before bumpy road
+)
+
 # Official RMUC 2027 competition rectangle (28.0 m x 15.0 m)
 DEFAULT_X_MIN = -14.0
 DEFAULT_X_MAX = 14.0
@@ -344,6 +351,43 @@ class ArenaMap25D:
             if ymin <= y <= ymax and xmin <= x <= xmax:
                 return True
         return False
+
+    def is_on_one_step_stairs(self, x: float, y: float) -> bool:
+        """Whether a robot center is on one of the two 1-step stairs in front of the bumpy road."""
+        for xmin, xmax, ymin, ymax in ONE_STEP_STAIRS_BOUNDS:
+            if ymin <= y <= ymax and xmin <= x <= xmax:
+                return True
+        return False
+
+    def with_restricted_circle(self, cx: float, cy: float, radius_m: float) -> "ArenaMap25D":
+        """Return a cached ArenaMap25D view with a circular restricted zone masked out of nav_blocked."""
+        key = (round(float(cx), 3), round(float(cy), 3), round(float(radius_m), 3))
+        cache = self.__dict__.setdefault("_restricted_circle_views", {})
+        cached = cache.get(key)
+        if cached is not None:
+            return cached
+        new_nav = self.nav_blocked.copy()
+        xs_grid = self.x_min + (np.arange(self.cols) + 0.5) * self.resolution_m
+        ys_grid = self.y_min + (np.arange(self.rows) + 0.5) * self.resolution_m
+        dx2 = (xs_grid - float(cx)) ** 2
+        dy2 = (ys_grid - float(cy)) ** 2
+        mask = (dy2[:, None] + dx2[None, :]) <= (float(radius_m) ** 2)
+        new_nav |= mask
+        view = ArenaMap25D(
+            x_min=self.x_min,
+            x_max=self.x_max,
+            y_min=self.y_min,
+            y_max=self.y_max,
+            resolution_m=self.resolution_m,
+            body_half_extent_m=self.body_half_extent_m,
+            floor_z_m=self.floor_z_m,
+            height_m=self.height_m,
+            occupancy_raw=self.occupancy_raw,
+            nav_blocked=new_nav,
+            metadata={**dict(self.metadata), "restricted_circle": key},
+        )
+        cache[key] = view
+        return view
 
     def with_central_stairs_nav(self) -> "ArenaMap25D":
         """Return a cached ArenaMap25D view with the two fortress-front 2-step stairs passable."""

@@ -55,7 +55,7 @@ from rmuc2027_sim.env import (
     _semantic_anchor,
     load_default_arena,
 )
-from rmuc2027_sim.map_25d import ArenaMap25D, CENTRAL_STAIRS_BOUNDS, HEAVY_STAIRS_BOUNDS, TUNNEL_BOUNDS
+from rmuc2027_sim.map_25d import ArenaMap25D, CENTRAL_STAIRS_BOUNDS, HEAVY_STAIRS_BOUNDS, ONE_STEP_STAIRS_BOUNDS, TUNNEL_BOUNDS
 from rmuc2027_sim.opponents import OPPONENT_STYLES, make_opponent
 from rmuc2027_sim.semantic_queue import PRESET_TACTIC_NAMES, build_preset_queue
 
@@ -940,6 +940,7 @@ def run_v8_replay(
         "tunnels": [[round(float(v), 3) for v in box] for box in TUNNEL_BOUNDS],
         "stairs": [[round(float(v), 3) for v in box] for box in HEAVY_STAIRS_BOUNDS],
         "central_stairs": [[round(float(v), 3) for v in box] for box in CENTRAL_STAIRS_BOUNDS],
+        "one_step_stairs": [[round(float(v), 3) for v in box] for box in ONE_STEP_STAIRS_BOUNDS],
         "lob_spots": {
             "blue": [[round(float(x), 3), round(float(y), 3)] for x, y in _heavy_lob_spots(arena, "blue")],
             "red": [[round(float(x), 3), round(float(y), 3)] for x, y in _heavy_lob_spots(arena, "red")],
@@ -1541,6 +1542,22 @@ function drawMap(fi) {
       ctx.fillStyle = '#86efac';
       ctx.textAlign = 'center';
       ctx.fillText(idx === 0 ? '红二级台阶' : '蓝二级台阶', midX, p0y - 4);
+    });
+  }
+  // 1-step stairs directly in front of the Bumpy Road (起伏路段)
+  if (GEO.one_step_stairs) {
+    GEO.one_step_stairs.forEach(([sx0, sx1, sy0, sy1], idx) => {
+      const [p0x, p0y] = toPx(sx0, sy1);
+      const [p1x, p1y] = toPx(sx1, sy0);
+      ctx.fillStyle = 'rgba(110,220,255,0.12)';
+      ctx.strokeStyle = 'rgba(110,220,255,0.82)';
+      ctx.lineWidth = 1.6;
+      ctx.fillRect(p0x, p0y, p1x - p0x, p1y - p0y);
+      ctx.strokeRect(p0x, p0y, p1x - p0x, p1y - p0y);
+      ctx.font = '700 10px sans-serif';
+      ctx.fillStyle = '#7dd3fc';
+      ctx.textAlign = 'center';
+      ctx.fillText(idx === 0 ? '红一级台阶' : '蓝一级台阶', (p0x + p1x) * 0.5, idx === 0 ? p1y + 11 : p0y - 4);
     });
   }
   ctx.restore();

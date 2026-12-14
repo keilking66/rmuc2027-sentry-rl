@@ -252,11 +252,13 @@ class SquadNPCController:
         fp = float(self.params.flank_pref)
 
         # 1) Central highland contest spots (within <=2.0m of central_highland so outpost_pos & central buff capture!)
+        # Keep contest_central spots >=1.2m clear of own Assembly Core so infantry never headbutt
+        # their own stationary Heavy robot during its 180s Central Assembly Exchange.
         central_raw = (
-            (chx, chy),
-            (chx + 1.35 * side_x, chy + 1.10 * fp),
-            (chx + 1.35 * side_x, chy - 1.10 * fp),
-            (chx - 1.15 * side_x, chy + 0.95 * fp),
+            (chx + 1.55 * side_x, chy + 0.10 * fp),
+            (chx + 1.45 * side_x, chy + 1.25 * fp),
+            (chx + 1.45 * side_x, chy - 1.25 * fp),
+            (chx - 1.35 * side_x, chy + 1.15 * fp),
         )
         central_cands = tuple(self._safe_point(env, px, py) for px, py in central_raw)
 
@@ -1055,7 +1057,11 @@ class SquadNPCController:
                 ox_off, oy_off = patrol_offsets[(st.candidate_idx + slot) % len(patrol_offsets)]
                 tx, ty = self._safe_point(env, ally_he.x + ox_off, ally_he.y + oy_off)
                 # Ensure escort target NEVER lands inside own fortress perimeter without credible threat
-                if (not credible_fortress) and math.hypot(tx - fx_own, ty - fy_own) <= 2.8:
+                # and NEVER snaps directly on top of own stationary Heavy robot (<1.05m).
+                if (
+                    ((not credible_fortress) and math.hypot(tx - fx_own, ty - fy_own) <= 2.8)
+                    or math.hypot(tx - ally_he.x, ty - ally_he.y) < 1.05
+                ):
                     tx, ty = cands["contest_central"][(st.candidate_idx + slot) % len(cands["contest_central"])]
                 reason_esc = "draw_aggro_no_ammo" if out_of_ammo else ("escort_heavy_miner" if he_mining else "escort_heavy")
                 options["escort_heavy"] = (u_esc, reason_esc, (tx, ty))
@@ -1075,6 +1081,28 @@ class SquadNPCController:
             u_cen += 0.12
         cen_cands = cands["contest_central"]
         target_cen = cen_cands[(st.candidate_idx + (slot - 1)) % len(cen_cands)]
+        # De-conflict against alive allies already parked on or targeting the exact same spot
+        other_std_id = f"{self.team}_standard_2" if slot == 1 else f"{self.team}_standard"
+        other_std = env.robots.get(other_std_id)
+        ally_sn = env.robots.get(f"{self.team}_sentry")
+        def _spot_crowded(px: float, py: float) -> bool:
+            if other_std is not None and other_std.alive:
+                if math.hypot(other_std.x - px, other_std.y - py) < 0.75 or math.hypot(
+                    other_std.target_xy[0] - px, other_std.target_xy[1] - py
+                ) < 0.70:
+                    return True
+            if ally_he is not None and ally_he.alive and math.hypot(ally_he.x - px, ally_he.y - py) < 0.90:
+                return True
+            if ally_sn is not None and ally_sn.alive and math.hypot(ally_sn.x - px, ally_sn.y - py) < 0.75:
+                return True
+            return False
+
+        if _spot_crowded(*target_cen):
+            for k in range(1, len(cen_cands)):
+                cand_xy = cen_cands[(st.candidate_idx + (slot - 1) + k) % len(cen_cands)]
+                if not _spot_crowded(*cand_xy):
+                    target_cen = cand_xy
+                    break
         if t < st.force_move_until_s and math.hypot(target_cen[0] - r.x, target_cen[1] - r.y) < 1.5:
             for k in range(1, len(cen_cands)):
                 cand_xy = cen_cands[(st.candidate_idx + (slot - 1) + k) % len(cen_cands)]

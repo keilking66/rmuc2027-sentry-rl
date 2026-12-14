@@ -1013,10 +1013,31 @@ def test_v9_central_highland_routes_via_fortress_2step_stairs_or_side_tunnels(ca
             assert path is not None and len(path) >= 2
             assert any(env.arena.is_in_tunnel(x, y) for x, y in path)
 
-    # 3) Heavy still climbs 3-step stairs to B3/R3 while Sentry cannot
+    # 3) 1-step stairs directly in front of the Bumpy Road (起伏路段) are passable by ALL V9 robots
+    from rmuc2027_sim.map_25d import ONE_STEP_STAIRS_BOUNDS
+
+    for p0, p1 in (((5.7, 5.8), (5.7, 8.0)), ((-5.7, -2.5), (-5.7, -4.8))):
+        for lim in (None, cfg.sentry_step_limit_m):
+            path = env.arena.astar_path(p0, p1, max_step_m=lim)
+            assert path is not None and len(path) >= 2
+            assert any(env.arena.is_on_one_step_stairs(x, y) for x, y in path)
+
+    # 4) Team nav arenas mask out enemy R57 Assembly Zone so A* routes cleanly around it without stalling
+    for team, p0, p1 in (
+        ("blue", (-2.05, 1.85), (11.80, 6.75)),
+        ("red", (2.05, 1.40), (-11.80, -3.50)),
+    ):
+        nav_a = env._team_nav_arena[team]
+        path = nav_a.astar_path(p0, p1, max_step_m=None)
+        assert path is not None and len(path) >= 2
+        for wx, wy in path:
+            assert env.is_in_restricted_zone(team, wx, wy) is False
+
+    # 5) Heavy still climbs 3-step stairs to B3/R3 while Sentry cannot
     for team in ("blue", "red"):
         wb = _semantic_anchor(env.arena, "workbench", team)
         lob3 = _heavy_lob_spots(env._heavy_nav_arena, team)[2]
         assert env._heavy_nav_arena.astar_path(wb, lob3, max_step_m=None) is not None
         assert env.arena.astar_path(wb, lob3, max_step_m=cfg.sentry_step_limit_m) is None
     assert len(CENTRAL_STAIRS_BOUNDS) == 2
+    assert len(ONE_STEP_STAIRS_BOUNDS) == 2

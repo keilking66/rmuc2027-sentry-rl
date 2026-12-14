@@ -46,7 +46,7 @@ from rmuc2027_sim.env import (
     _semantic_anchor,
     load_default_arena,
 )
-from rmuc2027_sim.map_25d import ArenaMap25D, CENTRAL_STAIRS_BOUNDS, HEAVY_STAIRS_BOUNDS, TUNNEL_BOUNDS
+from rmuc2027_sim.map_25d import ArenaMap25D, CENTRAL_STAIRS_BOUNDS, HEAVY_STAIRS_BOUNDS, ONE_STEP_STAIRS_BOUNDS, TUNNEL_BOUNDS
 from rmuc2027_sim.opponents import OPPONENT_STYLES, make_opponent
 from rmuc2027_sim.semantic_queue import PRESET_TACTIC_NAMES, build_preset_queue
 from scripts.train_v6_semantic import (
@@ -799,6 +799,14 @@ def render_demo(
                 s_tag = "红二级台阶" if cs_i == 0 else "蓝二级台阶"
                 tw_s = int(mdraw.textlength(s_tag, font=f_small))
                 mdraw.text(((p0[0] + p1[0] - tw_s) // 2, p0[1] - 15), s_tag, fill=(130, 232, 200), font=f_small)
+            for os_i, (sx0, sx1, sy0, sy1) in enumerate(ONE_STEP_STAIRS_BOUNDS):
+                p0 = to_map_px(sx0, sy1)
+                p1 = to_map_px(sx1, sy0)
+                mdraw.rectangle([p0[0], p0[1], p1[0], p1[1]], outline=(110, 220, 255), width=2)
+                s_tag = "红一级台阶" if os_i == 0 else "蓝一级台阶"
+                tw_s = int(mdraw.textlength(s_tag, font=f_small))
+                ly_s = p1[1] + 2 if os_i == 0 else p0[1] - 15
+                mdraw.text(((p0[0] + p1[0] - tw_s) // 2, ly_s), s_tag, fill=(140, 228, 255), font=f_small)
             asm_rad_m = float(getattr(cfg, "restricted_assembly_radius_m", 1.15))
             asm_rx = max(8, int(round(asm_rad_m * scale_x)))
             asm_ry = max(8, int(round(asm_rad_m * scale_y)))

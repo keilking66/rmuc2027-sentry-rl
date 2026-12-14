@@ -791,6 +791,23 @@ class RMUC2027SentryEnv:
             if (self.config.enable_heavy_base_lob and isinstance(self.arena, ArenaMap25D))
             else self.arena
         )
+        # Per-team nav arenas that mask out enemy R57 Assembly Restricted Zone so A* naturally
+        # routes around it instead of deadlocking at the restricted zone boundary.
+        self._team_nav_arena: Dict[str, ArenaLike] = {"blue": self.arena, "red": self.arena}
+        self._team_heavy_nav_arena: Dict[str, ArenaLike] = {
+            "blue": self._heavy_nav_arena,
+            "red": self._heavy_nav_arena,
+        }
+        if self.config.enable_assembly_restricted_zone and isinstance(self.arena, ArenaMap25D):
+            r_mask = float(self.config.restricted_assembly_radius_m) + 0.08
+            for team in ("blue", "red"):
+                enemy = "red" if team == "blue" else "blue"
+                ax, ay = _assembly_core_point(self.arena, enemy)
+                self._team_nav_arena[team] = self.arena.with_restricted_circle(ax, ay, r_mask)
+                if isinstance(self._heavy_nav_arena, ArenaMap25D):
+                    self._team_heavy_nav_arena[team] = self._heavy_nav_arena.with_restricted_circle(
+                        ax, ay, r_mask
+                    )
         self.opponent_policy = opponent_policy
         self._base_seed = int(seed)
 
@@ -1584,10 +1601,10 @@ class RMUC2027SentryEnv:
         return points
 
     def _nav_arena_for_robot(self, robot: RobotState) -> ArenaLike:
-        """Return heavy stair-climbing nav arena for Heavy Robot in V8, else standard arena."""
+        """Return team-specific nav arena (masking enemy R57 Assembly Zone; Heavy gets 3-step stairs)."""
         if robot.role == "hero_engineer" and self.config.enable_heavy_base_lob:
-            return self._heavy_nav_arena
-        return self.arena
+            return self._team_heavy_nav_arena.get(robot.team, self._heavy_nav_arena)
+        return self._team_nav_arena.get(robot.team, self.arena)
 
     def _recover_stalled_navigation(self, robot: RobotState, dt: float) -> None:
         """Replan a stationary CAD robot from its actual cell after sustained stall."""
@@ -3311,11 +3328,25 @@ class RMUC2027SentryEnv:
                     # Remove inward component so r slides tangentially around o
                     mx += inward * nx_u
                     my += inward * ny_u
-                    # Tiny right-hand tie-breaker if dead head-on so two meeting robots slip past cleanly
+                    # Check both tangent directions if dead head-on so robots slip cleanly around
+                    # stationary allies even next to walls or the central pillar.
                     if math.hypot(mx, my) < 0.15 * step_len:
                         tx_u, ty_u = -ny_u, nx_u
-                        mx += 0.35 * step_len * tx_u
-                        my += 0.35 * step_len * ty_u
+                        step_lim = self._step_limit(r)
+                        cand_r = (r.x + mx + 0.45 * step_len * tx_u, r.y + my + 0.45 * step_len * ty_u)
+                        cand_l = (r.x + mx - 0.45 * step_len * tx_u, r.y + my - 0.45 * step_len * ty_u)
+                        r_ok = self._movement_clear(r, *cand_r, step_lim) and not self.is_in_restricted_zone(
+                            r.team, *cand_r
+                        )
+                        l_ok = self._movement_clear(r, *cand_l, step_lim) and not self.is_in_restricted_zone(
+                            r.team, *cand_l
+                        )
+                        if r_ok or not l_ok:
+                            mx += 0.45 * step_len * tx_u
+                            my += 0.45 * step_len * ty_u
+                        else:
+                            mx -= 0.45 * step_len * tx_u
+                            my -= 0.45 * step_len * ty_u
         return r.x + mx, r.y + my
 
     def _resolve_robot_collisions(self) -> None:
