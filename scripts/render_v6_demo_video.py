@@ -42,6 +42,8 @@ from rmuc2027_sim.env import (
     _assembly_core_point,
     _heavy_lob_spots,
     _objective_physical_center,
+    _resource_station_point,
+    _semantic_anchor,
     load_default_arena,
 )
 from rmuc2027_sim.map_25d import ArenaMap25D, HEAVY_STAIRS_BOUNDS, TUNNEL_BOUNDS
@@ -146,9 +148,9 @@ def load_font(size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
 
 
 def build_arena_bg(arena: ArenaMap25D, map_w: int, map_h: int) -> Image.Image:
-    """Render clean 2.5D CAD elevation & obstacle base image."""
+    """Render physically faithful 2.5D CAD elevation & true obstacle base image (no inflated nav_blocked blobs)."""
     h_grid = arena.height_m  # (rows, cols), row 0 is y_min
-    blocked = arena.nav_blocked
+    raw_obs = getattr(arena, "occupancy_raw", arena.nav_blocked)
     rows, cols = h_grid.shape
 
     rgb = np.zeros((rows, cols, 3), dtype=np.uint8)
@@ -158,11 +160,17 @@ def build_arena_bg(arena: ArenaMap25D, map_w: int, map_h: int) -> Image.Image:
     rgb[..., 1] = (34 + elev_norm * 68).astype(np.uint8)
     rgb[..., 2] = (46 + elev_norm * 78).astype(np.uint8)
 
-    # Blocked cells (walls / pillars / high obstacles)
-    obs_norm = np.clip((h_grid - 0.3) / 2.0, 0.0, 1.0)
-    rgb[blocked, 0] = (54 + obs_norm[blocked] * 48).astype(np.uint8)
-    rgb[blocked, 1] = (62 + obs_norm[blocked] * 44).astype(np.uint8)
-    rgb[blocked, 2] = (74 + obs_norm[blocked] * 40).astype(np.uint8)
+    # Low CAD bevels/curbs (<0.45m) rendered subtly as terrace edges; tall walls/pillars (>=0.45m) as solid CAD structures
+    low_edge = raw_obs & (h_grid < 0.45)
+    tall_obs = raw_obs & (h_grid >= 0.45)
+    rgb[low_edge, 0] = np.clip(rgb[low_edge, 0].astype(np.int32) + 14, 0, 255).astype(np.uint8)
+    rgb[low_edge, 1] = np.clip(rgb[low_edge, 1].astype(np.int32) + 18, 0, 255).astype(np.uint8)
+    rgb[low_edge, 2] = np.clip(rgb[low_edge, 2].astype(np.int32) + 22, 0, 255).astype(np.uint8)
+
+    obs_norm = np.clip((h_grid - 0.45) / 1.8, 0.0, 1.0)
+    rgb[tall_obs, 0] = (62 + obs_norm[tall_obs] * 48).astype(np.uint8)
+    rgb[tall_obs, 1] = (70 + obs_norm[tall_obs] * 44).astype(np.uint8)
+    rgb[tall_obs, 2] = (82 + obs_norm[tall_obs] * 40).astype(np.uint8)
 
     # Flip vertically so y_max is at the top of the image
     img = Image.fromarray(np.flipud(rgb), mode="RGB").resize((map_w, map_h), Image.Resampling.BILINEAR)
@@ -390,6 +398,7 @@ def render_demo(
                         "ammo": int(r.ammo),
                         "max_ammo": int(r.max_ammo),
                         "phase": r.phase.value,
+                        "leg": str(getattr(r, "mining_shuttle_leg", "")),
                         "alive": bool(r.alive),
                         "posture": r.posture.name.lower(),
                         "locked": r.locked_target_id,
@@ -784,8 +793,8 @@ def render_demo(
             asm_rx = max(8, int(round(asm_rad_m * scale_x)))
             asm_ry = max(8, int(round(asm_rad_m * scale_y)))
             for team_a, a_lbl, tint_col in (
-                ("blue", "蓝R57装配禁区", (110, 188, 255)),
-                ("red", "红R57装配禁区", (255, 130, 118)),
+                ("blue", "蓝装配兑矿区(R57)", (110, 188, 255)),
+                ("red", "红装配兑矿区(R57)", (255, 130, 118)),
             ):
                 ax, ay = to_map_px(*_assembly_core_point(env.arena, team_a))
                 bbox_a = [ax - asm_rx, ay - asm_ry, ax + asm_rx, ay + asm_ry]
@@ -797,6 +806,18 @@ def render_demo(
                     mdraw.arc(inner_bbox, deg, deg + 12, fill=tint_col, width=1)
                 tw_a = int(mdraw.textlength(a_lbl, font=f_small))
                 mdraw.text((ax - tw_a // 2, ay + asm_ry + 3), a_lbl, fill=(235, 186, 92), font=f_small)
+            # Mark Spring ore pickup stations (泉水取矿点) and Workbenches (装炮管工作台)
+            for team_s, s_lbl, w_lbl, s_col, dx_s, dy_s, dx_w, dy_w in (
+                ("blue", "蓝泉水(取矿)", "蓝工作台", (110, 208, 255), -92, -16, -72, 10),
+                ("red", "红泉水(取矿)", "红工作台", (255, 146, 132), 12, 8, 12, -16),
+            ):
+                sx, sy = to_map_px(*_resource_station_point(env.arena, team_s))
+                mdraw.ellipse([sx - 8, sy - 8, sx + 8, sy + 8], outline=s_col, width=2)
+                mdraw.ellipse([sx - 3, sy - 3, sx + 3, sy + 3], fill=(92, 232, 196))
+                mdraw.text((sx + dx_s, sy + dy_s), s_lbl, fill=(142, 232, 212), font=f_small)
+                wx, wy = to_map_px(*_semantic_anchor(env.arena, "workbench", team_s))
+                mdraw.rectangle([wx - 6, wy - 6, wx + 6, wy + 6], outline=(255, 208, 92), width=2)
+                mdraw.text((wx + dx_w, wy + dy_w), w_lbl, fill=(255, 214, 118), font=f_small)
 
         # Draw opening rune points
         for team_r, rpt, prog, act, col in (
@@ -1086,9 +1107,13 @@ def render_demo(
         r_st2 = fr["robots"]["red_standard_2"]
 
         def _heavy_tag(hr: Dict[str, Any], asm: int) -> str:
-            ph = PHASE_ZH.get(hr["phase"], hr["phase"])
             if hr["phase"] == "mining":
-                return f"L{asm}·{ph}"
+                if hr.get("leg") == "pickup":
+                    return f"L{asm}·泉水取矿"
+                return f"L{asm}·中央兑矿"
+            if hr["phase"] == "mounting_barrel":
+                return f"L{asm}·装炮管"
+            ph = PHASE_ZH.get(hr["phase"], hr["phase"])
             return f"L{asm}·{ph}·弹{hr['ammo']}"
 
         def _base_tag(hp: float, op_full: bool, b_open: bool) -> Tuple[str, Tuple[int, int, int]]:

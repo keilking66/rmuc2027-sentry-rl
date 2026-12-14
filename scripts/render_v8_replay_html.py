@@ -51,6 +51,8 @@ from rmuc2027_sim.env import (
     _assembly_core_point,
     _heavy_lob_spots,
     _objective_physical_center,
+    _resource_station_point,
+    _semantic_anchor,
     load_default_arena,
 )
 from rmuc2027_sim.map_25d import ArenaMap25D, HEAVY_STAIRS_BOUNDS, TUNNEL_BOUNDS
@@ -145,9 +147,9 @@ PRESET_ZH: Dict[str, str] = {
 
 
 def build_arena_bg(arena: ArenaMap25D, map_w: int, map_h: int) -> Image.Image:
-    """Render clean 2.5D CAD elevation & obstacle base image (same palette as render_v6_demo_video)."""
+    """Render physically faithful 2.5D CAD elevation & true obstacle base image (no inflated nav_blocked blobs)."""
     h_grid = arena.height_m  # (rows, cols), row 0 is y_min
-    blocked = arena.nav_blocked
+    raw_obs = getattr(arena, "occupancy_raw", arena.nav_blocked)
     rows, cols = h_grid.shape
 
     rgb = np.zeros((rows, cols, 3), dtype=np.uint8)
@@ -157,11 +159,17 @@ def build_arena_bg(arena: ArenaMap25D, map_w: int, map_h: int) -> Image.Image:
     rgb[..., 1] = (34 + elev_norm * 68).astype(np.uint8)
     rgb[..., 2] = (46 + elev_norm * 78).astype(np.uint8)
 
-    # Blocked cells (walls / pillars / high obstacles)
-    obs_norm = np.clip((h_grid - 0.3) / 2.0, 0.0, 1.0)
-    rgb[blocked, 0] = (54 + obs_norm[blocked] * 48).astype(np.uint8)
-    rgb[blocked, 1] = (62 + obs_norm[blocked] * 44).astype(np.uint8)
-    rgb[blocked, 2] = (74 + obs_norm[blocked] * 40).astype(np.uint8)
+    # Low CAD bevels/curbs (<0.45m) rendered subtly as terrace edges; tall walls/pillars (>=0.45m) as solid CAD structures
+    low_edge = raw_obs & (h_grid < 0.45)
+    tall_obs = raw_obs & (h_grid >= 0.45)
+    rgb[low_edge, 0] = np.clip(rgb[low_edge, 0].astype(np.int32) + 14, 0, 255).astype(np.uint8)
+    rgb[low_edge, 1] = np.clip(rgb[low_edge, 1].astype(np.int32) + 18, 0, 255).astype(np.uint8)
+    rgb[low_edge, 2] = np.clip(rgb[low_edge, 2].astype(np.int32) + 22, 0, 255).astype(np.uint8)
+
+    obs_norm = np.clip((h_grid - 0.45) / 1.8, 0.0, 1.0)
+    rgb[tall_obs, 0] = (62 + obs_norm[tall_obs] * 48).astype(np.uint8)
+    rgb[tall_obs, 1] = (70 + obs_norm[tall_obs] * 44).astype(np.uint8)
+    rgb[tall_obs, 2] = (82 + obs_norm[tall_obs] * 40).astype(np.uint8)
 
     # Flip vertically so y_max is at the top of the image
     img = Image.fromarray(np.flipud(rgb), mode="RGB").resize((map_w, map_h), Image.Resampling.BILINEAR)
@@ -745,6 +753,7 @@ def run_v8_replay(
             elif r.role == "hero_engineer":
                 entry["lvl"] = int(r.assembly_level)
                 entry["phase"] = _format_phase_short(r.phase)
+                entry["leg"] = str(getattr(r, "mining_shuttle_leg", ""))
                 entry["aprog"] = round(float(r.assembly_progress_s), 1)
             robots_dict[rid] = entry
 
@@ -964,6 +973,14 @@ def run_v8_replay(
             "radius_m": round(float(cfg.restricted_assembly_radius_m), 3),
             "blue": [round(float(v), 3) for v in _assembly_core_point(arena, "blue")],
             "red": [round(float(v), 3) for v in _assembly_core_point(arena, "red")],
+        },
+        "resource_stations": {
+            "blue": [round(float(v), 3) for v in _resource_station_point(arena, "blue")],
+            "red": [round(float(v), 3) for v in _resource_station_point(arena, "red")],
+        },
+        "workbenches": {
+            "blue": [round(float(v), 3) for v in _semantic_anchor(arena, "workbench", "blue")],
+            "red": [round(float(v), 3) for v in _semantic_anchor(arena, "workbench", "red")],
         },
         "caps": {
             "outpost_hp": float(cfg.outpost_max_hp),
@@ -1524,13 +1541,13 @@ function drawMap(fi) {
   ctx.fillText(cbOwner === 1 ? '中央·蓝控' : (cbOwner === -1 ? '中央·红控' : '中央高地'), cbx, cby + 36);
   ctx.restore();
 
-  // V9 R57 Assembly Restricted Zones (r=1.15m)
+  // V9 R57 Assembly Restricted Zones (r=1.15m) & Spring/Workbench markers
   if (GEO.assembly_zones && GEO.assembly_zones.enabled) {
     const arx = GEO.assembly_zones.radius_m * SX;
     const ary = GEO.assembly_zones.radius_m * SY;
     for (const [team, lbl, tint] of [
-      ['blue', '蓝R57装配禁区', 'rgba(96,178,255,0.72)'],
-      ['red', '红R57装配禁区', 'rgba(255,120,115,0.72)'],
+      ['blue', '蓝装配兑矿区(R57)', 'rgba(96,178,255,0.72)'],
+      ['red', '红装配兑矿区(R57)', 'rgba(255,120,115,0.72)'],
     ]) {
       const pt = GEO.assembly_zones[team];
       if (!pt) continue;
@@ -1552,6 +1569,35 @@ function drawMap(fi) {
       ctx.textAlign = 'center';
       ctx.fillText(lbl, ax, ay + ary + 12);
       ctx.restore();
+    }
+  }
+  if (GEO.resource_stations && GEO.workbenches) {
+    for (const [team, sLbl, wLbl, col, dxS, dyS, dxW, dyW, align] of [
+      ['blue', '蓝泉水(取矿)', '蓝工作台', '#6ee7b7', -12, -10, -12, 16, 'right'],
+      ['red', '红泉水(取矿)', '红工作台', '#fca5a5', 12, 14, 12, -10, 'left'],
+    ]) {
+      const spt = GEO.resource_stations[team];
+      const wpt = GEO.workbenches[team];
+      if (spt) {
+        const [sx, sy] = toPx(spt[0], spt[1]);
+        ctx.save();
+        ctx.strokeStyle = col; ctx.lineWidth = 1.6;
+        ctx.beginPath(); ctx.arc(sx, sy, 7, 0, Math.PI * 2); ctx.stroke();
+        ctx.fillStyle = '#5eead4';
+        ctx.beginPath(); ctx.arc(sx, sy, 2.8, 0, Math.PI * 2); ctx.fill();
+        ctx.font = '700 10px sans-serif'; ctx.fillStyle = '#99f6e4'; ctx.textAlign = align;
+        ctx.fillText(sLbl, sx + dxS, sy + dyS);
+        ctx.restore();
+      }
+      if (wpt) {
+        const [wx, wy] = toPx(wpt[0], wpt[1]);
+        ctx.save();
+        ctx.strokeStyle = '#fbbf24'; ctx.lineWidth = 1.5;
+        ctx.strokeRect(wx - 5, wy - 5, 10, 10);
+        ctx.font = '700 10px sans-serif'; ctx.fillStyle = '#fde68a'; ctx.textAlign = align;
+        ctx.fillText(wLbl, wx + dxW, wy + dyW);
+        ctx.restore();
+      }
     }
   }
 
@@ -1972,9 +2018,11 @@ function renderHUD(fi) {
   const bHe = f.robots.blue_hero_engineer, rHe = f.robots.red_hero_engineer;
   const bSn = f.robots.blue_sentry, rSn = f.robots.red_sentry;
   $('econSub').textContent = `17mm上限 ${GEO.caps.ammo_17} · 42mm上限 ${GEO.caps.ammo_42}`;
-  const phaseLabel = p => p === 'MINING' ? ['MINING 采矿', 'mine'] : (p === 'MOUNTING' ? ['MOUNTING 装炮', 'mount'] : ['COMBAT 战斗', 'combat']);
+  const phaseLabel = (p, leg) => p === 'MINING'
+    ? (leg === 'pickup' ? ['泉水取矿', 'mine'] : ['中央兑矿', 'mine'])
+    : (p === 'MOUNTING' ? ['工作台装炮管', 'mount'] : ['42mm战斗', 'combat']);
   const teamEconCard = (side, name, g, ge, p10, defB, b17, b42, lidx, sn, he) => {
-    const [pTxt, pCls] = phaseLabel(he.phase);
+    const [pTxt, pCls] = phaseLabel(he.phase, he.leg);
     const lobTag = GEO.lob_enabled[side] ? ` · 吊射${side === 'blue' ? 'B' : 'R'}${lidx + 1}` : ' · 前线';
     const archTag = (DATA.v9_realistic && DATA.archetypes && DATA.archetypes[side])
       ? `<span class="tag" style="margin-left:4px;color:var(--mint)">AI:${DATA.archetypes[side]}</span>`

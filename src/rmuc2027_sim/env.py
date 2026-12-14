@@ -428,6 +428,8 @@ class MatchConfig:
     # V8 realistic single-trip workflow: 1x Resource Station pickup -> 1x Central Tech Core exchange -> ~20s Workbench barrel mount
     heavy_single_trip_assembly: bool = False
     heavy_pickup_duration_s: float = 4.0
+    heavy_pickup_min_s: Optional[float] = None
+    heavy_pickup_max_s: Optional[float] = None
     heavy_single_exchange_duration_s: float = 12.0
     # V9 full human-operator realism & official rules (§5.3.2 respawn, §5.6.4.7 invuln, §5.7.3 dart blindness, R57 assembly, Utility NPC)
     heavy_use_total_mining_target: bool = False
@@ -625,6 +627,9 @@ class MatchConfig:
             heavy_use_total_mining_target=True,
             heavy_single_total_mean_s=180.0,
             heavy_single_total_jitter_s=10.0,
+            heavy_pickup_duration_s=35.0,
+            heavy_pickup_min_s=30.0,
+            heavy_pickup_max_s=40.0,
             heavy_assembly_invuln_per_level_s=45.0,
             enable_assembly_restricted_zone=True,
             restricted_assembly_radius_m=1.15,
@@ -639,6 +644,13 @@ class MatchConfig:
             semantic_misalignment_penalty=0.04,
             semantic_low_hp_override_ratio=0.35,
         )
+        if (
+            "heavy_pickup_duration_s" in overrides
+            and "heavy_pickup_min_s" not in overrides
+            and "heavy_pickup_max_s" not in overrides
+        ):
+            v9_defaults["heavy_pickup_min_s"] = None
+            v9_defaults["heavy_pickup_max_s"] = None
         v9_defaults.update(overrides)
         return cls.v8_realistic(**v9_defaults)
 
@@ -949,6 +961,16 @@ class RMUC2027SentryEnv:
             "blue": float(mining_time_rng.uniform(mean_t - jitter, mean_t + jitter)),
             "red": float(mining_time_rng.uniform(mean_t - jitter, mean_t + jitter)),
         }
+        if self.config.heavy_pickup_min_s is not None and self.config.heavy_pickup_max_s is not None:
+            p_lo = float(min(self.config.heavy_pickup_min_s, self.config.heavy_pickup_max_s))
+            p_hi = float(max(self.config.heavy_pickup_min_s, self.config.heavy_pickup_max_s))
+            self.heavy_pickup_target_s = {
+                "blue": float(mining_time_rng.uniform(p_lo, p_hi)),
+                "red": float(mining_time_rng.uniform(p_lo, p_hi)),
+            }
+        else:
+            p_dur = float(self.config.heavy_pickup_duration_s)
+            self.heavy_pickup_target_s = {"blue": p_dur, "red": p_dur}
         # V9 §5.7.3 Dart System & Operator Blindness Debuff state
         self.team_dart_blind_remaining_s = {"blue": 0.0, "red": 0.0}
         self.team_dart_buff_suppressed_s = {"blue": 0.0, "red": 0.0}
@@ -2227,7 +2249,10 @@ class RMUC2027SentryEnv:
                 if he.mining_shuttle_leg == "pickup":
                     if math.hypot(he.x - res_x, he.y - res_y) <= 1.2:
                         he.mining_shuttle_timer_s += dt
-                        if he.mining_shuttle_timer_s >= self.config.heavy_pickup_duration_s:
+                        pickup_dur = float(
+                            self.heavy_pickup_target_s.get(team, self.config.heavy_pickup_duration_s)
+                        )
+                        if he.mining_shuttle_timer_s >= pickup_dur:
                             he.carrying_energy_unit = True
                             if team == "blue":
                                 self.blue_mining_score += 2.0

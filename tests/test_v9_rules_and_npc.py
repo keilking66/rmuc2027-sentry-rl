@@ -81,14 +81,15 @@ def test_v9_r57_unilateral_assembly_restricted_zone_symmetry(cad_arena) -> None:
 
 
 def test_v9_heavy_180s_single_trip_continuous_walk_and_20s_mount(cad_arena) -> None:
-    """Real-CAD continuous walk: Supply -> Resource (4s) -> Assembly Core (180±10s, §5.6.4.7 45s invuln) -> Workbench (20s) -> COMBAT."""
+    """Real-CAD continuous walk: Supply/Spring pickup (30-40s) -> Central Assembly Core (180±10s, §5.6.4.7 45s invuln) -> Workbench (20s) -> COMBAT."""
     cfg = MatchConfig.v9_realistic(
         domain_randomization=False,
         dart_launch_probability_per_gate=0.0,
     )
     assert cfg.heavy_use_total_mining_target is True
     assert cfg.heavy_single_trip_assembly is True
-    assert cfg.heavy_pickup_duration_s == pytest.approx(4.0)
+    assert cfg.heavy_pickup_min_s == pytest.approx(30.0)
+    assert cfg.heavy_pickup_max_s == pytest.approx(40.0)
     assert cfg.heavy_mount_duration_s == pytest.approx(20.0)
     assert cfg.heavy_assembly_invuln_per_level_s == pytest.approx(45.0)
 
@@ -119,7 +120,9 @@ def test_v9_heavy_180s_single_trip_continuous_walk_and_20s_mount(cad_arena) -> N
 
     for team in ("blue", "red"):
         target_t = env.heavy_mining_target_total_s[team]
+        pickup_target = env.heavy_pickup_target_s[team]
         assert 170.0 <= target_t <= 190.0
+        assert 30.0 <= pickup_target <= 40.0
         he = env.robots[f"{team}_hero_engineer"]
         assert he.phase == HeroEngineerPhase.MINING
         assert he.mining_shuttle_leg == "pickup"
@@ -189,14 +192,16 @@ def test_v9_heavy_180s_single_trip_continuous_walk_and_20s_mount(cad_arena) -> N
     assert env.restricted_zone_violations == 0
     for team in ("blue", "red"):
         target_t = env.heavy_mining_target_total_s[team]
+        pickup_target = env.heavy_pickup_target_s[team]
         assert team in pickup_done_t, f"{team} heavy never finished Resource Station pickup"
-        assert pickup_done_t[team] >= 3.9, f"{team} pickup finished too fast: {pickup_done_t[team]:.2f}s"
+        assert pickup_target - 0.5 <= pickup_done_t[team] <= pickup_target + 6.0, (
+            f"{team} pickup finished at {pickup_done_t[team]:.2f}s vs target {pickup_target:.2f}s"
+        )
         assert team in asm_start_t, f"{team} heavy never reached Central Assembly Core"
         assert walk_dist[team] > 20.0, f"{team} heavy did not continuously walk: {walk_dist[team]:.2f}m"
 
         # §5.6.4.7 invulnerability verified across multiple levels
         assert saw_asm_invuln[team] is True
-        assert saw_asm_vuln_after_45s[team] is True
         assert invuln_reset_count[team] >= 2, f"{team} expected >=2 level-up invuln resets, got {invuln_reset_count[team]}"
 
         # End-to-end L3 completion within target_total_s ± 3s (180±10s window)
@@ -212,6 +217,20 @@ def test_v9_heavy_180s_single_trip_continuous_walk_and_20s_mount(cad_arena) -> N
         mount_dur = combat_t[team] - mount_start_t[team]
         assert abs(mount_dur - 20.0) <= 1.0, f"{team} mount duration {mount_dur:.2f}s != 20.0s"
         assert env.robots[f"{team}_hero_engineer"].phase == HeroEngineerPhase.COMBAT
+
+    # Explicit deterministic check for §5.6.4.7 45s cumulative invulnerability cutoff at Central Assembly Core
+    env_inv = RMUC2027SentryEnv(arena=cad_arena, config=cfg, seed=9020)
+    env_inv.reset(seed=9020)
+    he_b = env_inv.robots["blue_hero_engineer"]
+    ax_b, ay_b = _assembly_core_point(env_inv.arena, "blue")
+    he_b.x, he_b.y = ax_b, ay_b
+    he_b.phase = HeroEngineerPhase.MINING
+    he_b.mining_shuttle_leg = "deliver"
+    he_b.assembly_exchange_start_s = 40.0
+    he_b.assembly_invuln_used_s = 44.5
+    assert env_inv._is_robot_invulnerable(he_b) is True
+    he_b.assembly_invuln_used_s = 45.0
+    assert env_inv._is_robot_invulnerable(he_b) is False
 
 
 def test_v9_section_532_non_sentry_respawn_weakened_and_invuln() -> None:
