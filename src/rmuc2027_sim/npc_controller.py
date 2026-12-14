@@ -397,6 +397,7 @@ class SquadNPCController:
 
         best_focus_score = -1.0
         best_focus_enemy: Optional[Any] = None
+        refreshed_pings: set[str] = set()
         vision_r_sq = self.SENSOR_VISION_RANGE_M * self.SENSOR_VISION_RANGE_M
         dart_blind_rem = float(getattr(env, "team_dart_blind_remaining_s", {}).get(self.team, 0.0))
 
@@ -416,6 +417,7 @@ class SquadNPCController:
                         t + self.SQUAD_PING_TTL_S,
                         ally.robot_id,
                     )
+                    refreshed_pings.add(e.robot_id)
                     # Evaluate focus-fire candidate
                     hp_frac = e.hp / max(1.0, e.max_hp)
                     fscore = (1.2 - hp_frac) + (0.35 if ally_locked == e.robot_id else 0.0)
@@ -426,6 +428,18 @@ class SquadNPCController:
                     if fscore > best_focus_score:
                         best_focus_score = fscore
                         best_focus_enemy = e
+
+        # Squad-level negative observation: if ANY alive ally is within sensor range of an
+        # unrefreshed ping and did not re-spot that enemy, the enemy has left that spot.
+        if self._enemy_pings and allies:
+            cleared_pings: List[str] = []
+            for eid, (px, py, _, _) in self._enemy_pings.items():
+                if eid in refreshed_pings:
+                    continue
+                if any((px - a.x) ** 2 + (py - a.y) ** 2 <= vision_r_sq for a in allies):
+                    cleared_pings.append(eid)
+            for eid in cleared_pings:
+                self._enemy_pings.pop(eid, None)
 
         # If radar is active (not dart-blinded) and sentry has a valid lock, honor it as focus
         if best_focus_enemy is None and dart_blind_rem <= 0.0:
@@ -473,7 +487,12 @@ class SquadNPCController:
                 px, py, exp_t, spotter_id = ping
                 sp = env.robots.get(spotter_id)
                 if t <= exp_t and sp is not None and sp.alive:
-                    known.append((e, px, py))
+                    # Negative visual observation: if this unit is within sensor range (<= 6.5 m)
+                    # of the pinged location and does NOT see the enemy locally, the ping is stale.
+                    if (px - rx) ** 2 + (py - ry) ** 2 <= vision_r_sq:
+                        self._enemy_pings.pop(e.robot_id, None)
+                    else:
+                        known.append((e, px, py))
         return known, has_local
 
     def _update_unit_tracking(
@@ -598,9 +617,22 @@ class SquadNPCController:
         bx, by = lm_team["base"]
         pbx, pby = _objective_physical_center(env.arena, "base", self.team)
         rad_sq = self.FORTRESS_THREAT_RADIUS_M * self.FORTRESS_THREAT_RADIUS_M
+        t = float(env.match_time_s)
+        dart_blind_rem = float(getattr(env, "team_dart_blind_remaining_s", {}).get(self.team, 0.0))
+        has_radar = bool(getattr(env, "team_has_radar_comms", {}).get(self.team, True)) and (
+            dart_blind_rem <= 0.0
+        )
 
         near_count = 0
-        for _, ex, ey in known_enemies:
+        for e, ex, ey in known_enemies:
+            if not has_radar:
+                ping = self._enemy_pings.get(e.robot_id)
+                if ping is None:
+                    continue
+                # Require fresh visual confirmation (<= 1.5s old) so infantry do not camp
+                # own fortress on a 5-8s stale ping after the enemy already left.
+                if (ping[2] - t) < (self.SQUAD_PING_TTL_S - 1.5):
+                    continue
             if (
                 ((ex - fx) ** 2 + (ey - fy) ** 2 <= rad_sq)
                 or ((ex - bx) ** 2 + (ey - by) ** 2 <= rad_sq)
@@ -1008,6 +1040,11 @@ class SquadNPCController:
             ft = env.robots.get(self.squad_focus_target_id) if self.squad_focus_target_id else None
             if ft is not None and ft.alive:
                 fx, fy = self.squad_focus_xy
+                # Refresh focus coordinate from currently known enemies so we never stand at a stale ghost position
+                for ke, kex, key in known_enemies:
+                    if ke.robot_id == ft.robot_id:
+                        fx, fy = kex, key
+                        break
                 dist_f = math.hypot(fx - r.x, fy - r.y)
                 if dist_f <= 13.5 and not env.is_in_restricted_zone(self.team, fx, fy):
                     u_ff = 0.54 + 0.22 * self.params.push_bias + blind_bonus
@@ -1028,7 +1065,10 @@ class SquadNPCController:
                         ty = fy + uy * 3.2 + ux * 1.15 * flank_sign
                     else:
                         tx, ty = fx, fy + 1.5 * flank_sign
-                    options["focus_fire"] = (u_ff, "squad_focus_fire", self._safe_point(env, tx, ty))
+                    cand_ff = self._safe_point(env, tx, ty)
+                    own_fx, own_fy = lm_team["fortress"]
+                    if credible_fortress or math.hypot(cand_ff[0] - own_fx, cand_ff[1] - own_fy) > 2.4:
+                        options["focus_fire"] = (u_ff, "squad_focus_fire", cand_ff)
 
         # 7) Escort Ally Heavy / Active Screening Patrol (ONLY when Heavy is near mid/central, NEVER trailing past own fortress/workbench)
         ally_he = env.robots.get(f"{self.team}_hero_engineer")

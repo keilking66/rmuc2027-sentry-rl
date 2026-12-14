@@ -12,6 +12,15 @@ import weakref
 
 import numpy as np
 
+from .capability_profile import (
+    CapabilityPriorConfig,
+    MatchCapabilityProfile,
+    SENTRY_AUTO_SPEC,
+    estimate_speed_from_power_w,
+    infantry_stats_for_level,
+    level_from_xp,
+    sample_match_capability_profiles,
+)
 from .map_25d import ArenaMap25D
 from .semantic_queue import (
     SEMANTIC_OBS_DIM,
@@ -605,6 +614,9 @@ class MatchConfig:
     # V9 win-aligned reward shaping (prevents long-match alignment/respawn-churn reward hacking)
     v9_win_reward_shaping: bool = False
     v9_aggressive_combat_reward: bool = False
+    # Seed-deterministic per-robot/team Capability Profile system (terrain, spin/anti-spin, §5.5.2 pre-match builds, power->speed)
+    enable_capability_profiles: bool = False
+    capability_prior: Optional[CapabilityPriorConfig] = None
 
     @classmethod
     def v8_realistic(cls, **overrides: Any) -> "MatchConfig":
@@ -667,7 +679,9 @@ class MatchConfig:
             sentry_block_all_stairs=True,
             red_sentry_forbid_tunnels_when_climbing=True,
             non_sentry_step_limit_m=None,
+            heavy_lob_probability=0.70,
             require_base_open_for_flat_attack=True,
+            enable_capability_profiles=True,
             v9_win_reward_shaping=True,
             v9_aggressive_combat_reward=True,
             semantic_alignment_bonus=0.025,
@@ -781,6 +795,21 @@ class RobotState:
     # Pending remote ammo delivery (RMUC 2027 §5.4.2: 6s delay)
     pending_remote_ammo: int = 0
     pending_remote_ammo_eta_s: float = -1.0
+    # Seed-sampled Capability Profile & §5.5.1/§5.5.2 Leveling + Spinning state
+    terrain_mode: str = "all_terrain"
+    post_barrel_terrain_mode: str = "stairs_only"
+    chassis_type: str = "hp"
+    launcher_type: str = "cooling"
+    vision_tier: str = "mid"
+    anti_spin_hit_mult: float = 1.0
+    non_spin_hit_mult: float = 1.0
+    spin_tendency: float = 0.55
+    is_spinning: bool = False
+    level: int = 1
+    xp: float = 0.0
+    chassis_power_w: float = 60.0
+    respawn_power_boost_s: float = 0.0
+    terrain_xp_claimed: set[str] = field(default_factory=set)
 
 
 class RMUC2027SentryEnv:
@@ -837,8 +866,16 @@ class RMUC2027SentryEnv:
         )
         self._sentry_no_tunnels_arena: ArenaLike = (
             self.arena.with_tunnels_blocked()
-            if (self.config.red_sentry_forbid_tunnels_when_climbing and isinstance(self.arena, ArenaMap25D))
+            if (
+                (self.config.red_sentry_forbid_tunnels_when_climbing or self.config.enable_capability_profiles)
+                and isinstance(self.arena, ArenaMap25D)
+            )
             else self.arena
+        )
+        self._heavy_no_tunnels_arena: ArenaLike = (
+            self._heavy_nav_arena.with_tunnels_blocked()
+            if (self.config.enable_capability_profiles and isinstance(self._heavy_nav_arena, ArenaMap25D))
+            else self._heavy_nav_arena
         )
         # Per-team nav arenas that mask out enemy R57 Assembly Restricted Zone so A* naturally
         # routes around it instead of deadlocking at the restricted zone boundary.
@@ -846,6 +883,10 @@ class RMUC2027SentryEnv:
         self._team_heavy_nav_arena: Dict[str, ArenaLike] = {
             "blue": self._heavy_nav_arena,
             "red": self._heavy_nav_arena,
+        }
+        self._team_heavy_no_tunnels_nav_arena: Dict[str, ArenaLike] = {
+            "blue": self._heavy_no_tunnels_arena,
+            "red": self._heavy_no_tunnels_arena,
         }
         self._team_sentry_no_stairs_nav_arena: Dict[str, ArenaLike] = {
             "blue": self._sentry_no_stairs_arena,
@@ -865,6 +906,10 @@ class RMUC2027SentryEnv:
                     self._team_heavy_nav_arena[team] = self._heavy_nav_arena.with_restricted_circle(
                         ax, ay, r_mask
                     )
+                if isinstance(self._heavy_no_tunnels_arena, ArenaMap25D):
+                    self._team_heavy_no_tunnels_nav_arena[team] = self._heavy_no_tunnels_arena.with_restricted_circle(
+                        ax, ay, r_mask
+                    )
                 if isinstance(self._sentry_no_stairs_arena, ArenaMap25D):
                     self._team_sentry_no_stairs_nav_arena[team] = self._sentry_no_stairs_arena.with_restricted_circle(
                         ax, ay, r_mask
@@ -873,6 +918,7 @@ class RMUC2027SentryEnv:
                     self._team_sentry_no_tunnels_nav_arena[team] = self._sentry_no_tunnels_arena.with_restricted_circle(
                         ax, ay, r_mask
                     )
+        self.match_capability_profile: Optional[MatchCapabilityProfile] = None
         self.last_substep_hit_events: List[Dict[str, Any]] = []
         self._step_ego_direct_dmg: float = 0.0
         self._step_ego_direct_kills: int = 0
@@ -1001,10 +1047,26 @@ class RMUC2027SentryEnv:
         if opponent_policy is not None:
             self.opponent_policy = opponent_policy
 
-        terrain_rng = np.random.default_rng(np.random.SeedSequence([self._base_seed, 9197]))
-        self.red_sentry_can_cross_steps = bool(
-            terrain_rng.random() < self.config.red_sentry_step_probability
-        )
+        if self.config.enable_capability_profiles:
+            self.match_capability_profile = sample_match_capability_profiles(
+                seed=self._base_seed,
+                prior=self.config.capability_prior,
+                domain_randomization=self.config.domain_randomization,
+                enable_second_infantry=self.config.enable_second_infantry,
+                enemy_sentry_stairs_prob_override=self.config.red_sentry_step_probability,
+                heavy_lob_prob_override=self.config.heavy_lob_probability,
+                blue_archetype_override=self.config.npc_archetype_blue,
+                red_archetype_override=self.config.npc_archetype_red,
+            )
+            self.red_sentry_can_cross_steps = (
+                self.match_capability_profile.robot("red_sentry").terrain_mode == "stairs_only"
+            )
+        else:
+            self.match_capability_profile = None
+            terrain_rng = np.random.default_rng(np.random.SeedSequence([self._base_seed, 9197]))
+            self.red_sentry_can_cross_steps = bool(
+                terrain_rng.random() < self.config.red_sentry_step_probability
+            )
         rune_rng = np.random.default_rng(np.random.SeedSequence([self._base_seed, 9203]))
         self.team_opening_rune_enabled = {
             "blue": bool(self.config.enable_second_infantry and rune_rng.random() < self.config.opening_rune_probability),
@@ -1014,10 +1076,19 @@ class RMUC2027SentryEnv:
         self.rune_activated = {"blue": False, "red": False}
         self.rune_buff_remaining_s = {"blue": 0.0, "red": 0.0}
         lob_rng = np.random.default_rng(np.random.SeedSequence([self._base_seed, 9217]))
-        self.team_heavy_lob_enabled = {
-            "blue": bool(self.config.enable_heavy_base_lob and lob_rng.random() < self.config.heavy_lob_probability),
-            "red": bool(self.config.enable_heavy_base_lob and lob_rng.random() < self.config.heavy_lob_probability),
-        }
+        if self.match_capability_profile is not None:
+            self.team_heavy_lob_enabled = {
+                t: bool(
+                    self.config.enable_heavy_base_lob
+                    and self.match_capability_profile.robot(f"{t}_hero_engineer").heavy_doctrine == "lob"
+                )
+                for t in ("blue", "red")
+            }
+        else:
+            self.team_heavy_lob_enabled = {
+                "blue": bool(self.config.enable_heavy_base_lob and lob_rng.random() < self.config.heavy_lob_probability),
+                "red": bool(self.config.enable_heavy_base_lob and lob_rng.random() < self.config.heavy_lob_probability),
+            }
         self.team_heavy_lob_spot_idx = {
             "blue": int(lob_rng.integers(0, 3)),
             "red": int(lob_rng.integers(0, 3)),
@@ -1129,7 +1200,12 @@ class RMUC2027SentryEnv:
             for idx_t, t in enumerate(("blue", "red")):
                 npc_rng = np.random.default_rng(np.random.SeedSequence([self._base_seed, 9241, idx_t]))
                 override_arch = self.config.npc_archetype_blue if t == "blue" else self.config.npc_archetype_red
-                arch = str(override_arch) if override_arch else str(npc_rng.choice(TEAM_ARCHETYPES))
+                if override_arch:
+                    arch = str(override_arch)
+                elif self.match_capability_profile is not None:
+                    arch = str(self.match_capability_profile.teams[t].archetype)
+                else:
+                    arch = str(npc_rng.choice(TEAM_ARCHETYPES))
                 self.team_npc_archetype[t] = arch
                 self.npc_controllers[t] = SquadNPCController(team=t, archetype=arch, rng=npc_rng)
         self.match_time_s = 0.0
@@ -1333,6 +1409,45 @@ class RMUC2027SentryEnv:
                             self.team_gold[team] -= 100.0
                             self.team_17mm_bought[team] += 100
                             sr.ammo = 100
+
+            # Apply seed-sampled Capability Profile & official §5.5.2 power/HP/heat/cooling/speed specs
+            if self.match_capability_profile is not None:
+                for rid_t, prof in self.match_capability_profile.teams[team].robots.items():
+                    rob = self.robots.get(rid_t)
+                    if rob is None:
+                        continue
+                    rob.terrain_mode = prof.terrain_mode
+                    rob.post_barrel_terrain_mode = prof.post_barrel_terrain_mode
+                    rob.chassis_type = prof.chassis_type
+                    rob.launcher_type = prof.launcher_type
+                    rob.vision_tier = prof.vision_tier
+                    rob.anti_spin_hit_mult = float(prof.anti_spin_hit_mult)
+                    rob.non_spin_hit_mult = float(prof.non_spin_hit_mult)
+                    rob.spin_tendency = float(prof.spin_tendency)
+                    rob.is_spinning = False
+                    rob.level = 1
+                    rob.xp = 0.0
+                    rob.respawn_power_boost_s = 0.0
+                    rob.terrain_xp_claimed.clear()
+                    if rob.role == "standard":
+                        st_lv1 = infantry_stats_for_level(prof.chassis_type, prof.launcher_type, level=1)
+                        rob.max_hp = st_lv1["max_hp"]
+                        rob.hp = st_lv1["max_hp"]
+                        rob.chassis_power_w = st_lv1["chassis_power_w"]
+                        rob.speed_mps = st_lv1["speed_mps"]
+                        rob.max_heat = st_lv1["max_heat"]
+                        rob.cooling_per_s = st_lv1["cooling_per_s"]
+                    elif rob.role == "sentry":
+                        s_hp, s_pow, s_heat, s_cool = SENTRY_AUTO_SPEC
+                        rob.max_hp = s_hp
+                        rob.hp = s_hp
+                        rob.chassis_power_w = s_pow
+                        rob.speed_mps = estimate_speed_from_power_w("sentry", s_pow)
+                        rob.max_heat = s_heat
+                        rob.cooling_per_s = s_cool
+                    elif rob.role == "hero_engineer":
+                        rob.chassis_power_w = 50.0
+                        rob.speed_mps = estimate_speed_from_power_w("hero_engineer", 50.0)
 
         self._last_spotted_enemies = self._currently_spotted_enemies("blue")
         self._prev_ego_offset: Tuple[float, float] = (0.0, 0.0)
@@ -1599,9 +1714,32 @@ class RMUC2027SentryEnv:
                 return (nx, ny)
         return (cx, cy)
 
+    def _robot_active_terrain_mode(self, robot: RobotState) -> str:
+        """Return effective terrain traversal mode ('tunnel_only' | 'stairs_only' | 'all_terrain') for a robot."""
+        if not self.config.enable_capability_profiles:
+            if robot.role == "sentry":
+                if robot.team == "red" and self.red_sentry_can_cross_steps and self.config.red_sentry_forbid_tunnels_when_climbing:
+                    return "stairs_only"
+                if self.config.sentry_block_all_stairs:
+                    return "tunnel_only"
+            return "all_terrain"
+        if robot.robot_id == "red_sentry":
+            # Honor runtime test toggles of env.red_sentry_can_cross_steps seamlessly
+            return "stairs_only" if self.red_sentry_can_cross_steps else "tunnel_only"
+        if robot.role == "hero_engineer" and robot.phase == HeroEngineerPhase.COMBAT:
+            return str(robot.post_barrel_terrain_mode)
+        return str(robot.terrain_mode)
+
     def _step_limit(self, robot: RobotState) -> Optional[float]:
         if not isinstance(self.arena, ArenaMap25D):
             return None
+        if self.config.enable_capability_profiles:
+            mode = self._robot_active_terrain_mode(robot)
+            if mode == "tunnel_only":
+                return 0.06
+            if robot.role == "hero_engineer" and robot.phase == HeroEngineerPhase.COMBAT:
+                return None  # Post-barrel Heavy climbs 1/2/3-step stairs on _heavy_no_tunnels_arena
+            return 0.23
         if robot.role != "sentry":
             return self.config.non_sentry_step_limit_m
         if robot.team == "red" and self.red_sentry_can_cross_steps:
@@ -1685,7 +1823,18 @@ class RMUC2027SentryEnv:
         return bool(robot.role == "sentry" and robot.team == "red" and self.red_sentry_can_cross_steps)
 
     def _nav_arena_for_robot(self, robot: RobotState) -> ArenaLike:
-        """Return team- and chassis-specific nav arena (R57 mask; Heavy 3-step stairs; Sentry stairs/tunnel exclusion)."""
+        """Return team- and chassis-specific nav arena (R57 mask; Heavy 3-step stairs; per-robot stairs/tunnel mode)."""
+        if self.config.enable_capability_profiles:
+            mode = self._robot_active_terrain_mode(robot)
+            if robot.role == "hero_engineer" and robot.phase == HeroEngineerPhase.COMBAT and self.config.enable_heavy_base_lob:
+                if mode == "stairs_only":
+                    return self._team_heavy_no_tunnels_nav_arena.get(robot.team, self._heavy_no_tunnels_arena)
+                return self._team_heavy_nav_arena.get(robot.team, self._heavy_nav_arena)
+            if mode == "tunnel_only":
+                return self._team_sentry_no_stairs_nav_arena.get(robot.team, self._sentry_no_stairs_arena)
+            if mode == "stairs_only":
+                return self._team_sentry_no_tunnels_nav_arena.get(robot.team, self._sentry_no_tunnels_arena)
+            return self._team_nav_arena.get(robot.team, self.arena)
         if robot.role == "hero_engineer" and self.config.enable_heavy_base_lob:
             return self._team_heavy_nav_arena.get(robot.team, self._heavy_nav_arena)
         if robot.role == "sentry":
@@ -1744,12 +1893,56 @@ class RMUC2027SentryEnv:
         nav_arena = self._nav_arena_for_robot(robot)
         assert isinstance(nav_arena, ArenaMap25D)
         goal = robot.target_xy
+        # Fast O(1) lateral escape step when stalled right beside a blocking teammate/enemy (< 1.05 m)
+        # without ever rebuilding ArenaMap25D landmark indexes (keeps full ~380 sps PPO speed).
+        escape_pt: Optional[Tuple[float, float]] = None
+        if self.config.enable_robot_collision:
+            nearest_blk = None
+            nearest_d = 1.05
+            for oid in self._robot_order:
+                if oid == robot.robot_id:
+                    continue
+                o = self.robots[oid]
+                if not o.alive:
+                    continue
+                od = math.hypot(o.x - robot.x, o.y - robot.y)
+                if 0.15 < od < nearest_d:
+                    nearest_d = od
+                    nearest_blk = o
+            if nearest_blk is not None:
+                # Candidate escape directions: perpendicular left/right and away from blocker
+                ax = (robot.x - nearest_blk.x) / nearest_d
+                ay = (robot.y - nearest_blk.y) / nearest_d
+                cands = (
+                    (-ay, ax),
+                    (ay, -ax),
+                    (ax, ay),
+                    (0.707 * (ax - ay), 0.707 * (ay + ax)),
+                    (0.707 * (ax + ay), 0.707 * (ay - ax)),
+                )
+                best_score = -1e9
+                for dx_u, dy_u in cands:
+                    for step_r in (0.75, 0.50, 0.35):
+                        ex = robot.x + dx_u * step_r
+                        ey = robot.y + dy_u * step_r
+                        if (
+                            self._movement_clear(robot, ex, ey, limit)
+                            and not self.is_in_restricted_zone(robot.team, ex, ey)
+                            and math.hypot(ex - nearest_blk.x, ey - nearest_blk.y) > nearest_d + 0.12
+                        ):
+                            sc = math.hypot(ex - nearest_blk.x, ey - nearest_blk.y) - 0.15 * math.hypot(ex - goal[0], ey - goal[1])
+                            if sc > best_score:
+                                best_score = sc
+                                escape_pt = (ex, ey)
+                            break
+
+        start_pt = escape_pt if escape_pt is not None else (robot.x, robot.y)
         if limit is not None:
-            route = nav_arena.astar_path(
-                (robot.x, robot.y), goal, max_step_m=limit, heuristic_weight=1.5
-            )
+            p0 = start_pt if nav_arena.is_navigable(*start_pt) else _snap_to_navigable(nav_arena, *start_pt)
+            p1 = goal if nav_arena.is_navigable(*goal) else _snap_to_navigable(nav_arena, *goal)
+            route = nav_arena.astar_path(p0, p1, max_step_m=limit, heuristic_weight=1.5)
         else:
-            p0 = _snap_to_navigable(nav_arena, robot.x, robot.y)
+            p0 = _snap_to_navigable(nav_arena, *start_pt)
             p1 = _snap_to_navigable(nav_arena, goal[0], goal[1])
             raw = nav_arena.astar_path(p0, p1, heuristic_weight=1.5)
             if raw:
@@ -1759,6 +1952,8 @@ class RMUC2027SentryEnv:
                 route = ([raw[1]] + comp) if (len(raw) > 2 and comp and comp[0] != raw[1]) else comp
             else:
                 route = None
+        if escape_pt is not None and route:
+            route = [escape_pt] + list(route)
         robot.waypoints = list(route or [])
         if route:
             robot.planned_goal_xy = goal
@@ -1789,7 +1984,17 @@ class RMUC2027SentryEnv:
     def _movement_clear(
         self, robot: RobotState, x: float, y: float, limit: Optional[float]
     ) -> bool:
-        if robot.role == "hero_engineer" and self.config.enable_heavy_base_lob:
+        if self.config.enable_capability_profiles:
+            mode = self._robot_active_terrain_mode(robot)
+            if robot.role == "hero_engineer" and robot.phase == HeroEngineerPhase.COMBAT and self.config.enable_heavy_base_lob:
+                nav_arena = self._heavy_no_tunnels_arena if mode == "stairs_only" else self._heavy_nav_arena
+            elif mode == "tunnel_only":
+                nav_arena = self._sentry_no_stairs_arena
+            elif mode == "stairs_only":
+                nav_arena = self._sentry_no_tunnels_arena
+            else:
+                nav_arena = self.arena
+        elif robot.role == "hero_engineer" and self.config.enable_heavy_base_lob:
             nav_arena = self._heavy_nav_arena
         elif robot.role == "sentry":
             if self._sentry_uses_stairs_mode(robot) and self.config.red_sentry_forbid_tunnels_when_climbing:
@@ -2617,6 +2822,7 @@ class RMUC2027SentryEnv:
             if self.config.mounting_barrel_end_s is not None:
                 if self.match_time_s >= self.config.mounting_barrel_end_s:
                     he.phase = HeroEngineerPhase.COMBAT
+                    he.waypoints = []
                     if he.max_hp < 600.0:
                         he.hp += 600.0 - he.max_hp
                         he.max_hp = 600.0
@@ -2627,6 +2833,7 @@ class RMUC2027SentryEnv:
                     he.mounting_progress_s += dt
                     if he.mounting_progress_s >= self.config.heavy_mount_duration_s:
                         he.phase = HeroEngineerPhase.COMBAT
+                        he.waypoints = []
                         if he.max_hp < 600.0:
                             he.hp += 600.0 - he.max_hp
                             he.max_hp = 600.0
@@ -2913,6 +3120,10 @@ class RMUC2027SentryEnv:
 
         if kind not in robot.terrain_leap_active_kinds:
             robot.terrain_leap_active_kinds.append(kind)
+        # RMUC 2027 §5.5.1 (p. 90): First time claiming each terrain leap buff grants +300 XP to Infantry
+        if self.config.enable_capability_profiles and robot.role == "standard" and kind not in robot.terrain_xp_claimed:
+            robot.terrain_xp_claimed.add(kind)
+            self._grant_infantry_xp(robot, 300.0)
 
         self.terrain_leap_events.append(
             {
@@ -3410,6 +3621,77 @@ class RMUC2027SentryEnv:
                     return True
         return False
 
+    def _grant_infantry_xp(self, robot: RobotState, xp_delta: float) -> None:
+        """Apply RMUC 2027 §5.5.1 / §5.5.2 infantry experience & level-up (Tables 5-15, 5-17, 5-18)."""
+        if (not self.config.enable_capability_profiles) or robot.role != "standard" or xp_delta <= 0.0:
+            return
+        robot.xp += float(xp_delta)
+        new_lv = level_from_xp(robot.xp)
+        if new_lv > robot.level:
+            old_max_hp = robot.max_hp
+            st = infantry_stats_for_level(robot.chassis_type, robot.launcher_type, new_lv)
+            robot.level = new_lv
+            robot.max_hp = st["max_hp"]
+            # §5.5.2: HP cap increase from leveling up is added immediately to current HP
+            if robot.alive and robot.max_hp > old_max_hp:
+                robot.hp = min(robot.max_hp, robot.hp + (robot.max_hp - old_max_hp))
+            robot.chassis_power_w = st["chassis_power_w"]
+            robot.speed_mps = st["speed_mps"]
+            robot.max_heat = st["max_heat"]
+            robot.cooling_per_s = st["cooling_per_s"]
+
+    def _update_robot_spin_state(self, r: RobotState, cad_arena: Optional[ArenaMap25D]) -> None:
+        """Toggle chassis spinning (小陀螺) realistically based on terrain, role, posture, pressure & spin_tendency."""
+        if (not self.config.enable_capability_profiles) or (not r.alive) or r.weakened:
+            r.is_spinning = False
+            return
+        if r.role == "hero_engineer" and r.phase != HeroEngineerPhase.COMBAT:
+            r.is_spinning = False
+            return
+        # Never spin inside tunnels or while climbing stairs
+        if cad_arena is not None and (
+            cad_arena.is_in_tunnel(r.x, r.y)
+            or cad_arena.is_on_central_stairs(r.x, r.y)
+            or cad_arena.is_on_one_step_stairs(r.x, r.y)
+            or cad_arena.is_on_heavy_stairs(r.x, r.y)
+        ):
+            r.is_spinning = False
+            return
+
+        nearest_enemy_d = 99.0
+        for eid in self._robot_order:
+            er = self.robots[eid]
+            if er.team != r.team and er.alive:
+                d = math.hypot(er.x - r.x, er.y - r.y)
+                if d < nearest_enemy_d:
+                    nearest_enemy_d = d
+        under_fire = (self.match_time_s - r.last_damaged_time_s) <= 2.0
+        goal_d = math.hypot(r.target_xy[0] - r.x, r.target_xy[1] - r.y)
+
+        if r.role == "sentry":
+            if r.posture == SentryPosture.DEFENSE:
+                r.is_spinning = True
+            elif r.posture == SentryPosture.ATTACK and (nearest_enemy_d <= 6.5 or under_fire) and goal_d <= 2.2:
+                r.is_spinning = r.spin_tendency >= 0.45
+            else:
+                r.is_spinning = False
+            return
+
+        # Infantry & Combat Heavy: spin when an enemy is within engagement threat range (<= 7.0m),
+        # and stop spinning once clear so robots transit at 100% chassis power.
+        if nearest_enemy_d <= 7.0:
+            hp_ratio = r.hp / max(1.0, r.max_hp)
+            if goal_d <= 2.5 and r.spin_tendency >= 0.30:
+                r.is_spinning = True
+            elif (hp_ratio < 0.65 or under_fire) and r.spin_tendency >= 0.40:
+                r.is_spinning = True
+            elif nearest_enemy_d <= 5.0 and r.spin_tendency >= 0.65:
+                r.is_spinning = True
+            else:
+                r.is_spinning = False
+        else:
+            r.is_spinning = False
+
     def _begin_non_sentry_respawn(self, r: RobotState) -> None:
         """§5.3.2: Initialize free respawn progress bar on robot death (supports Sentry when enable_sentry_respawn=True)."""
         if r.role == "sentry":
@@ -3463,6 +3745,8 @@ class RMUC2027SentryEnv:
                     r.respawn_progress_s = 0.0
                     r.respawn_required_s = 0.0
                     r.respawn_count += 1
+                    r.respawn_power_boost_s = 4.0
+                    r.is_spinning = False
                     r.waypoints = []
                     if r.role == "sentry":
                         # Fresh post-respawn supply heal allowance so revived Sentry can recover to full HP
@@ -3801,10 +4085,20 @@ class RMUC2027SentryEnv:
             if not r.alive:
                 r.vx = 0.0
                 r.vy = 0.0
+                r.is_spinning = False
                 continue
+
+            if self.config.enable_capability_profiles:
+                self._update_robot_spin_state(r, cad_arena)
+            else:
+                r.is_spinning = False
 
             speed_mult = 1.0
             cool_mult = 1.0
+            if self.config.enable_capability_profiles and r.respawn_power_boost_s > 0.0:
+                r.respawn_power_boost_s = max(0.0, r.respawn_power_boost_s - dt)
+                boosted_spd = estimate_speed_from_power_w(r.role, min(200.0, 2.0 * r.chassis_power_w))
+                speed_mult *= boosted_spd / max(0.5, r.speed_mps)
             if r.role == "sentry":
                 r.posture_cooldown_s = max(0.0, r.posture_cooldown_s - dt)
                 r.posture_time_s[r.posture] += dt
@@ -3846,6 +4140,16 @@ class RMUC2027SentryEnv:
                 and cad_arena.is_on_central_stairs(r.x, r.y)
             ):
                 speed_mult *= self.config.central_stairs_speed_mult
+
+            if self.config.enable_capability_profiles and r.is_spinning:
+                # Chassis rotation consumes power -> reduced translational cruise speed
+                if not (r.role == "sentry" and r.posture == SentryPosture.DEFENSE):
+                    spin_mult = (
+                        self.config.capability_prior.spin_speed_mult
+                        if self.config.capability_prior is not None
+                        else 0.55
+                    )
+                    speed_mult *= float(spin_mult)
 
             # Cooling & fire cooldown
             if enable_fortress or enable_large_rune or enable_terrain_leap:
@@ -4112,6 +4416,8 @@ class RMUC2027SentryEnv:
                     if self._consume_ammo(shooter):
                         shooter.heat += shot_heat
                         shooter.fire_cooldown_s = shooter.fire_interval_s / max(0.1, self.config.outpost_fire_rate_mult)
+                        if shooter.role == "standard":
+                            self._grant_infantry_xp(shooter, 1.0)
                         if rng.random() < hit_prob:
                             dmg = shooter.damage_per_shot * shooter_atk_mult
                             def_b = 0.0
@@ -4124,6 +4430,8 @@ class RMUC2027SentryEnv:
                             dmg *= max(0.0, 1.0 - def_b)
                             applied_out = self.apply_outpost_damage(enemy_team, dmg)
                             if applied_out > 0.0:
+                                if shooter.role == "standard":
+                                    self._grant_infantry_xp(shooter, 2.0 * applied_out)
                                 ox_t, oy_t = _objective_physical_center(self.arena, "outpost", enemy_team)
                                 self.last_substep_hit_events.append(
                                     {
@@ -4170,9 +4478,13 @@ class RMUC2027SentryEnv:
                     if self._consume_ammo(shooter):
                         shooter.heat += shot_heat
                         shooter.fire_cooldown_s = shooter.fire_interval_s
+                        if shooter.role == "standard":
+                            self._grant_infantry_xp(shooter, 1.0)
                         if rng.random() < hit_prob:
                             applied_base = self.apply_base_damage(enemy_team, shooter.damage_per_shot * shooter_atk_mult)
                             if applied_base > 0.0:
+                                if shooter.role == "standard":
+                                    self._grant_infantry_xp(shooter, float(math.ceil(applied_base * 0.5)))
                                 bx_t, by_t = _objective_physical_center(self.arena, "base", enemy_team)
                                 self.last_substep_hit_events.append(
                                     {
@@ -4211,6 +4523,8 @@ class RMUC2027SentryEnv:
                 continue
             shooter.heat += shot_heat
             shooter.fire_cooldown_s = shooter.fire_interval_s
+            if shooter.role == "standard":
+                self._grant_infantry_xp(shooter, 1.0)
 
             if rng.random() < hit_prob:
                 if self._is_robot_invulnerable(target):
@@ -4238,6 +4552,8 @@ class RMUC2027SentryEnv:
                 if dmg > 0.0:
                     target.hp = max(0.0, target.hp - dmg)
                     target.last_damaged_time_s = self.match_time_s
+                    if shooter.role == "standard":
+                        self._grant_infantry_xp(shooter, 4.0 * dmg)
                     self.last_substep_hit_events.append(
                         {
                             "kind": "robot",
@@ -4259,9 +4575,14 @@ class RMUC2027SentryEnv:
                         ):
                             self._step_ego_buffed_dmg += dmg
                     if target.hp <= 0.0:
+                        if shooter.role == "standard":
+                            victim_lv = 1 if target.role == "sentry" else max(1, int(target.level))
+                            lv_diff = max(0, victim_lv - int(shooter.level))
+                            self._grant_infantry_xp(shooter, 50.0 * victim_lv * (1.0 + 0.2 * lv_diff))
                         if shooter.robot_id == "blue_sentry":
                             self._step_ego_direct_kills += 1
                         target.alive = False
+                        target.is_spinning = False
                         target.locked_target_id = None
                         self._clear_terrain_leap_buffs(target)
                         # Later shooters may kill a target after a sentry's turn.
@@ -4564,6 +4885,17 @@ class RMUC2027SentryEnv:
             irregular = max(irregular, 0.6 * float(shooter.irregular_motion_score))
         if irregular > 0.0:
             prob *= max(0.1, 1.0 - self.config.hit_irregular_penalty_max * min(1.0, irregular))
+
+        # Spinning vs Non-Spinning target accuracy (Capability Profile):
+        # - Against spinning target (小陀螺): preserves existing baseline curve (* shooter.anti_spin_hit_mult)
+        # - Against non-spinning target: boosted accuracy (* non_spin_boost * shooter.non_spin_hit_mult)
+        if self.config.enable_capability_profiles and shooter is not None and target is not None:
+            if target.is_spinning:
+                prob *= float(shooter.anti_spin_hit_mult)
+            else:
+                prior = self.config.capability_prior if self.config.capability_prior is not None else CapabilityPriorConfig()
+                boost = prior.non_spin_close_hit_boost if distance_m <= 3.0 else prior.non_spin_far_hit_boost
+                prob *= float(boost) * float(shooter.non_spin_hit_mult)
 
         return float(min(0.95, max(0.02, prob)))
 

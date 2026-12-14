@@ -1265,3 +1265,140 @@ def test_v9_section_5645_terrain_leap_buffs_upgrade_death_clear_and_ppo_reward(c
     env.match_time_s += 21.0
     env._grant_terrain_leap_buff(sen, "highland")
     assert env._step_ego_terrain_buff_reward == pytest.approx(prev_r + cfg.terrain_leap_upgrade_reward)
+
+
+def test_v9_capability_profile_distributions_power_speed_spin_and_leveling(cad_arena) -> None:
+    """Verify full Capability Profile priors, per-infantry independence, pre/post-barrel Heavy terrain,
+    official §5.5.2 chassis/launcher tables + XP leveling, power->speed scaling, and spin vs non-spin accuracy."""
+    from rmuc2027_sim.capability_profile import (
+        CapabilityPriorConfig,
+        estimate_speed_from_power_w,
+        infantry_stats_for_level,
+        sample_match_capability_profiles,
+    )
+
+    # 1) Empirical prior distributions across 1000 deterministic seeds
+    n = 1000
+    counts = {
+        "red_sentry_stairs": 0,
+        "blue_sentry_stairs": 0,
+        "inf_all": 0,
+        "inf_tun": 0,
+        "inf_stairs": 0,
+        "inf_diff_pair": 0,
+        "inf_power": 0,
+        "inf_burst": 0,
+        "he_pre_tun": 0,
+        "he_post_stairs": 0,
+        "he_lob": 0,
+    }
+    for s in range(5000, 5000 + n):
+        prof = sample_match_capability_profiles(s)
+        assert prof.robot("blue_sentry").terrain_mode == "tunnel_only"
+        if prof.robot("blue_sentry").terrain_mode != "tunnel_only":
+            counts["blue_sentry_stairs"] += 1
+        if prof.robot("red_sentry").terrain_mode == "stairs_only":
+            counts["red_sentry_stairs"] += 1
+        for tm in ("blue", "red"):
+            s1 = prof.robot(f"{tm}_standard")
+            s2 = prof.robot(f"{tm}_standard_2")
+            if s1.terrain_mode != s2.terrain_mode:
+                counts["inf_diff_pair"] += 1
+            for inf in (s1, s2):
+                if inf.terrain_mode == "all_terrain":
+                    counts["inf_all"] += 1
+                elif inf.terrain_mode == "tunnel_only":
+                    counts["inf_tun"] += 1
+                elif inf.terrain_mode == "stairs_only":
+                    counts["inf_stairs"] += 1
+                if inf.chassis_type == "power":
+                    counts["inf_power"] += 1
+                if inf.launcher_type == "burst":
+                    counts["inf_burst"] += 1
+            he = prof.robot(f"{tm}_hero_engineer")
+            if he.terrain_mode == "tunnel_only":
+                counts["he_pre_tun"] += 1
+            if he.post_barrel_terrain_mode == "stairs_only":
+                counts["he_post_stairs"] += 1
+            if he.heavy_doctrine == "lob":
+                counts["he_lob"] += 1
+
+    assert counts["blue_sentry_stairs"] == 0
+    assert 0.06 <= counts["red_sentry_stairs"] / n <= 0.14
+    assert 0.03 <= counts["inf_all"] / (4 * n) <= 0.075
+    assert 0.66 <= counts["inf_tun"] / (4 * n) <= 0.74
+    assert 0.21 <= counts["inf_stairs"] / (4 * n) <= 0.29
+    assert counts["inf_diff_pair"] > 500  # Both infantry on a team frequently differ in terrain capability
+    assert 0.45 <= counts["inf_power"] / (4 * n) <= 0.55
+    assert 0.45 <= counts["inf_burst"] / (4 * n) <= 0.55
+    assert 0.30 <= counts["he_pre_tun"] / (2 * n) <= 0.40
+    assert counts["he_post_stairs"] == 2 * n  # 100% stairs after barrel mount
+    assert 0.65 <= counts["he_lob"] / (2 * n) <= 0.75
+
+    # 2) Official RMUC 2027 §5.5.2 Table 5-17 / 5-18 specs & power->speed monotonicity
+    p_lv1 = infantry_stats_for_level("power", "burst", 1)
+    h_lv1 = infantry_stats_for_level("hp", "cooling", 1)
+    p_lv10 = infantry_stats_for_level("power", "burst", 10)
+    assert (p_lv1["max_hp"], p_lv1["chassis_power_w"], p_lv1["max_heat"], p_lv1["cooling_per_s"]) == (150.0, 60.0, 170.0, 5.0)
+    assert (h_lv1["max_hp"], h_lv1["chassis_power_w"], h_lv1["max_heat"], h_lv1["cooling_per_s"]) == (200.0, 45.0, 40.0, 12.0)
+    assert (p_lv10["max_hp"], p_lv10["chassis_power_w"], p_lv10["max_heat"], p_lv10["cooling_per_s"]) == (400.0, 100.0, 260.0, 20.0)
+    assert p_lv1["speed_mps"] > h_lv1["speed_mps"]
+    assert p_lv10["speed_mps"] > p_lv1["speed_mps"]
+    assert estimate_speed_from_power_w("sentry", 100.0) > estimate_speed_from_power_w("hero_engineer", 50.0)
+
+    # 3) Live env integration: Heavy pre-barrel tunnel_only -> post-barrel COMBAT 100% stairs_only
+    cfg = MatchConfig.v9_realistic(domain_randomization=False)
+    assert cfg.enable_capability_profiles is True
+    assert cfg.heavy_lob_probability == pytest.approx(0.70)
+    env = RMUC2027SentryEnv(arena=cad_arena, config=cfg, seed=5001)
+    env.reset(seed=5001)
+    assert env.match_capability_profile is not None
+    bhe = env.robots["blue_hero_engineer"]
+    bhe.terrain_mode = "tunnel_only"
+    bhe.post_barrel_terrain_mode = "stairs_only"
+    bhe.phase = HeroEngineerPhase.MINING
+    assert env._robot_active_terrain_mode(bhe) == "tunnel_only"
+    assert env._step_limit(bhe) == pytest.approx(0.06)
+    assert env._nav_arena_for_robot(bhe).metadata.get("stairs_blocked") is True
+    bhe.phase = HeroEngineerPhase.COMBAT
+    assert env._robot_active_terrain_mode(bhe) == "stairs_only"
+    assert env._step_limit(bhe) is None
+    assert env._nav_arena_for_robot(bhe).metadata.get("tunnels_blocked") is True
+    assert env._nav_arena_for_robot(bhe).metadata.get("heavy_stairs_passable") is True
+
+    # 4) Infantry XP leveling adds HP delta immediately & increases speed/heat/cooling
+    inf = env.robots["blue_standard"]
+    inf.chassis_type = "power"
+    inf.launcher_type = "cooling"
+    inf.level = 1
+    inf.xp = 0.0
+    inf.max_hp = 150.0
+    inf.hp = 120.0
+    inf.speed_mps = estimate_speed_from_power_w("standard", 60.0)
+    env._grant_infantry_xp(inf, 1100.0)  # -> Lv 3 (200 HP, 70 W, 56 heat, 16 cool)
+    assert inf.level == 3
+    assert inf.max_hp == pytest.approx(200.0)
+    assert inf.hp == pytest.approx(170.0)  # +50 HP added immediately per §5.5.2
+    assert inf.chassis_power_w == pytest.approx(70.0)
+    assert inf.speed_mps > estimate_speed_from_power_w("standard", 60.0)
+    assert (inf.max_heat, inf.cooling_per_s) == (pytest.approx(56.0), pytest.approx(16.0))
+
+    # 5) Spinning vs non-spinning accuracy: anti-spin matches baseline, non-spin is strictly higher
+    shooter = env.robots["blue_sentry"]
+    target = env.robots["red_standard"]
+    shooter.vx = shooter.vy = target.vx = target.vy = 0.0
+    shooter.irregular_motion_score = target.irregular_motion_score = 0.0
+    shooter.anti_spin_hit_mult = 1.0
+    shooter.non_spin_hit_mult = 1.0
+
+    target.is_spinning = True
+    p_spin_close = env._hit_probability(2.5, shooter=shooter, target=target)
+    p_spin_far = env._hit_probability(4.5, shooter=shooter, target=target)
+    assert p_spin_close == pytest.approx(0.75)
+    assert p_spin_far == pytest.approx(0.205)
+
+    target.is_spinning = False
+    p_nospin_close = env._hit_probability(2.5, shooter=shooter, target=target)
+    p_nospin_far = env._hit_probability(4.5, shooter=shooter, target=target)
+    assert p_nospin_close > p_spin_close + 0.10
+    assert p_nospin_far > p_spin_far + 0.10

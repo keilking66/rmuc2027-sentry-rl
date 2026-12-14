@@ -713,6 +713,7 @@ def run_v8_replay(
                     else 0.0
                 ),
                 "invuln": bool(env._is_robot_invulnerable(r)),
+                "spin": bool(getattr(r, "is_spinning", False)),
                 "ldef": round(float(r.terrain_leap_def_buff), 2) if r.terrain_leap_def_remaining_s > 0.0 else 0.0,
                 "lcool": round(float(r.terrain_leap_cool_mult), 2) if r.terrain_leap_cool_remaining_s > 0.0 else 1.0,
             }
@@ -726,6 +727,8 @@ def run_v8_replay(
                 entry["phase"] = _format_phase_short(r.phase)
                 entry["leg"] = str(getattr(r, "mining_shuttle_leg", ""))
                 entry["aprog"] = round(float(r.assembly_progress_s), 1)
+            else:
+                entry["lvl"] = int(getattr(r, "level", 1))
             robots_dict[rid] = entry
 
         frame_obj: Dict[str, Any] = {
@@ -1915,7 +1918,7 @@ function drawMap(fi) {
       .replace('blue_', '蓝').replace('red_', '红')
       .replace('sentry', '哨').replace('hero_engineer', '重')
       .replace('standard_2', '步2').replace('standard', '步1');
-    const baseTag = isHeavy ? `${shortTag}L${r.lvl}` : shortTag;
+    const baseTag = (isHeavy || (!isSentry && r.lvl > 0)) ? `${shortTag}L${r.lvl}` : shortTag;
     ctx.font = '700 11.5px sans-serif';
     ctx.fillStyle = r.alive ? '#ecf5ff' : '#8595a6';
     ctx.fillText(baseTag, px + rad + 5, py + 4);
@@ -1923,6 +1926,10 @@ function drawMap(fi) {
       const tw = ctx.measureText(baseTag).width;
       ctx.fillStyle = '#94a3b8';
       ctx.fillText(' [虚]', px + rad + 5 + tw, py + 4);
+    } else if (r.alive && r.spin) {
+      const tw = ctx.measureText(baseTag).width;
+      ctx.fillStyle = '#67e8f9';
+      ctx.fillText(' [陀]', px + rad + 5 + tw, py + 4);
     } else if (!r.alive && !isSentry && r.resp_p > 0) {
       const tw = ctx.measureText(baseTag).width;
       ctx.fillStyle = '#7dd3fc';

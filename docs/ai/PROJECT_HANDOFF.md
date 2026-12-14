@@ -1,6 +1,60 @@
-# RMUC2027 哨兵当前交接入口（V9 拟人全规则与冠军交付）
+# RMUC2027 哨兵当前交接入口（V9.2 能力集已完工，待主人核对拍板后启动训练）
 
-核对日期：2026-12-14（Asia/Shanghai）。项目：`/home/zwz666/rmuc2027_sentry_rl`。
+核对日期：2026-12-15 02:58（Asia/Shanghai）。项目：`/home/zwz666/rmuc2027_sentry_rl`。
+
+## ⏸️ 当前阶段（待主人核对能力集并拍板后启动 V9.2 训练）
+
+### 1. 本轮已完成状态
+- **最新本地提交（`master`，未推送）**：
+  - `dacb282`：重装泉水取矿 `30–40s`（总耗时锚定 `180 ± 10s`），真实物理 CAD 渲染底图 + 阶段 HUD 标签；
+  - `20e26fd`：打通中央高地堡垒前**二级台阶**（`CENTRAL_STAIRS_BOUNDS`）与两侧隧道登高，封口外沿陡崖与墙顶孤岛；
+  - `8a22738`：验证并标注起伏路段前**一级台阶**（`ONE_STEP_STAIRS_BOUNDS`，200 mm），修复 R57 禁区寻路图、装配核拥挤与双向切向错车滑行防卡死；
+  - `fbb5ea9`：完整接入 RMUC 2027 **§5.6.4.5 地形跨越增益**（高地 25% 防 30s、公路 25% 防 5s / 15s CD、隧道穿越 1.5× 冷却 120s、双类型升级 50% 防、阵亡清零）+ **PPO 增益交战奖励塑形** + `[50%防]/[25%防]/[1.5冷]` 渲染徽章 + 防卡死收尾；
+  - `a452045`：**RMUC 2027 §5.3.2 哨兵免费复活与 V9.1 对攻奖励**（`enable_sentry_respawn=True`、`sentry_death_penalty=2.0`、基地摧毁/总分/残血终局判胜、死亡哨兵复活进度弧）；
+  - `4226789`：**哨兵上台阶/过洞互斥规则 + 重装装管前禁射 + 基地未开花禁平射 + 权威命中射线事件 + V9.2 激进哨兵战斗塑形**（`require_base_open_for_flat_attack=True`、`v9_aggressive_combat_reward=True`、渲染器直接消费 `env.last_substep_hit_events` 修复飞镖误归因步兵远射基地与队友伤害误归因采矿重装）；
+  - **本轮新增（种子确定性能力集系统）**：
+    - 新增 `src/rmuc2027_sim/capability_profile.py` 并全链路接入 `env.py` / `map_25d.py` / `npc_controller.py` / 视频与 HTML 渲染器（新增 `[陀]` 小陀螺与 `L1..L10` 等级标识）：
+      - **按兵种/单车独立采样地形跨越能力**：我方哨兵固定 `tunnel_only`（禁上台阶）；敌方哨兵 `10%` 仅上台阶 / `90%` 仅过洞；步兵 1 & 2 **各自独立采样** `5%` 全地形 / `70%` 仅过洞 / `25%` 仅 1/2 级台阶；重装装头前 `35%` 仅过洞 / `65%` 上台阶，装头后 `100%` 上台阶（含三级台阶）；修复 CAD 隧道顶盖横梁高程 (`0.35–0.45 m`) 使 6 条隧道在 `0.06 m` 台阶上限下全部顺畅直通。
+      - **重装打法**：`70%` 吊射基地 (`lob`) / `30%` 刚枪前线 (`frontline`)。
+      - **小陀螺与反小陀螺/非小陀螺命中模型**：对小陀螺目标保留原基线曲线（`<=3 m` 75%，`3–6.5 m` 27%→14%，叠视觉档位均值 `~1.0×`）；对非小陀螺目标提升命中（近 `×1.22`、中远 `×1.75`）；开启小陀螺时平动限速 `0.55×`。
+      - **RMUC 2027 §5.5.1/§5.5.2 官方裁判系统赛前选型 + 功率估速 + 实时升级**：步兵赛前独立选底盘（功率优先 vs 血量优先，表 5-17）与发射机构（爆发优先 vs 冷却优先，表 5-18），实战按表 5-15 获取经验升 Lv1→Lv10（含升级立即涨当前血量、首次地形跨越 +300 XP、复活 4 秒 2× 功率）；全兵种巡航移速按官方底盘功率表 $v = v_{\text{base}} (P/P_{\text{ref}})^{0.45}$ 粗算。
+      - **防卡死与过时 Ping 清理**：`_recover_stalled_navigation` O(1) 侧向避让脱困 + `_refresh_squad_perception` 小队级负观测清理 + 己方堡垒威胁要求 `<=1.5 s` 新鲜目视/雷达确认。
+- **验证结果（全部绿色）**：
+  - `pytest -q`：**212/212 passed**（`6.82 s`，含能力集 1000 种子统计分布、双步兵独立性、官方表 5-15/16/17/18、装头前后地形切换、小陀螺/非小陀螺命中差、Sim2Real `test_v8_deploy_parity`）。
+  - 10 局 Gate 2 行为质量审计（`outputs/v9_1_main/v9_capability_profile_gate2_check.json`，`25.4 s`，Peak RSS `439.8 MiB`）：**8/8 ALL PASS** — 重装抖动 `0`、单趟 `170.1 / 180.5 / 190.0 s (n=20)`、无理守己方堡垒 **`0.00 s`**、空弹蹲吊射点 **`0.00 s`**、前线无产出卡死率 **`0.00% (0.0s / 9039.2s)`**（10/10 局全 `0.00%`）、后半场存活率 `72.7% (4.36/6), respawns=133`、飞镖致盲 `30 hits / 192.7 s`、禁区违规 **`0`**。
+
+### 2. 后台任务与主机状态
+- **本会话后台任务 / 子进程**：**0 个运行中任务**（等待主人核对能力集拍板，未提前启动 PPO 训练）。
+- **冻结基线完整保留**：`outputs/v8_realistic_main/`、`outputs/v9_realistic_main/` 与 `outputs/v9_1_main/` 均未覆写。
+
+### 3. 待办（主人核对能力集并拍板后再执行）
+1. **按主人拍板结论微调参数（如有）**，否则直接按当前确认的能力集进入 V9.2 训练。
+2. **启动 V9.2 CPU-only PPO 精调**（输出至独立目录 `outputs/v9_2_main/`，提前向 A7Z 发送 `[START]` / 完成后 `[DONE]`）：
+   - 开启 `enable_capability_profiles=True` + `v9_aggressive_combat_reward=True` + `require_base_open_for_flat_attack=True` + `enable_sentry_respawn=True` + 地形跨越增益奖励；
+   - 验证 `.pt` vs `.ts.pt` 数值一致性、哨兵激进参战率（防御姿态占比显著下降、敢对枪/敢换命/主动吃增益）与 Gate 2 **8/8 PASS**。
+3. **渲染 V9.2 1080p 实战视频与 2.5D 交互回放到桌面**（`/home/zwz666/桌面/`），抽帧目视核验（核实 `[陀]`、`L1..L10`、基地开花前无平射、装管前重装无射击、蓝哨兵仅过洞、飞镖紫色弹道、哨兵激进对攻），清理临时 `preview_frames/` 并本地提交。
+
+### 4. 主人拍板后的训练与渲染命令
+```bash
+# 1) 启动 V9.2 CPU-only PPO 精调（输出至 outputs/v9_2_main/，先向 A7Z 发 [START]）
+cd /home/zwz666/rmuc2027_sentry_rl && PYTHONPATH=src \
+  OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 CUDA_VISIBLE_DEVICES="" \
+  .venv/bin/python scripts/train_v9_1_finetune.py \
+  --out-dir outputs/v9_2_main \
+  --track-name v9_2_capability_aggressive \
+  --ts-name sentry_policy_2027_v9_2_semantic.ts.pt \
+  --total-steps 1200000 --num-envs 6 --eval-every 200000
+
+# 2) Gate 2 10 局行为质量审计（确认 8/8 PASS）
+cd /home/zwz666/rmuc2027_sentry_rl && PYTHONPATH=src \
+  OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 CUDA_VISIBLE_DEVICES="" \
+  .venv/bin/python scripts/audit_v9_behavior_gate.py \
+  --model outputs/v9_2_main/sentry_policy_2027_v9_2_semantic.ts.pt \
+  --episodes 10 \
+  --out outputs/v9_2_main/v9_2_gate2_check.json
+```
+
+---
 
 ## 当前结论（2026-12-14 V9 阶段 — 已完成三道门禁、12.7h 持久化训练与 360 局独立验收）
 

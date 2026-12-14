@@ -413,6 +413,8 @@ def render_demo(
                             else 0.0
                         ),
                         "invuln": bool(env._is_robot_invulnerable(r)),
+                        "spin": bool(getattr(r, "is_spinning", False)),
+                        "level": int(getattr(r, "level", 1)),
                         "leap_def": float(r.terrain_leap_def_buff) if r.terrain_leap_def_remaining_s > 0.0 else 0.0,
                         "leap_cool": float(r.terrain_leap_cool_mult) if r.terrain_leap_cool_remaining_s > 0.0 else 1.0,
                     }
@@ -974,21 +976,28 @@ def render_demo(
             if frac_hp > 0:
                 mdraw.rectangle([bx0, by0, bx0 + int(bw * frac_hp), by0 + 5], fill=(92, 225, 184) if is_blue else (255, 118, 118))
             short = rid.replace("blue_", "蓝").replace("red_", "红").replace("sentry", "哨").replace("hero_engineer", "重").replace("standard_2", "步2").replace("standard", "步1")
+            if v9_realistic and "standard" in rid:
+                short = f"{short}L{r.get('level', 1)}"
             mdraw.text((px + rad + 4, py - 9), short, fill=(225, 236, 246) if r["alive"] else (120, 130, 142), font=f_small)
-            if v9_realistic and r["alive"] and r.get("weakened", False):
-                sw = int(mdraw.textlength(short, font=f_small))
-                mdraw.text((px + rad + 6 + sw, py - 9), "[虚]", fill=(165, 176, 190), font=f_small)
-            elif v9_realistic and r["alive"] and (r.get("leap_def", 0.0) > 0.0 or r.get("leap_cool", 1.0) > 1.0):
-                sw = int(mdraw.textlength(short, font=f_small))
-                ld = float(r.get("leap_def", 0.0))
-                lc = float(r.get("leap_cool", 1.0))
-                if ld >= 0.49:
-                    btxt, bcol = "[50%防]", (255, 214, 92)
-                elif ld > 0.0:
-                    btxt, bcol = "[25%防]", (112, 232, 200)
+            if v9_realistic and r["alive"]:
+                tags: List[Tuple[str, Tuple[int, int, int]]] = []
+                if r.get("weakened", False):
+                    tags.append(("[虚]", (165, 176, 190)))
                 else:
-                    btxt, bcol = "[1.5冷]", (125, 211, 252)
-                mdraw.text((px + rad + 6 + sw, py - 9), btxt, fill=bcol, font=f_small)
+                    if r.get("spin", False):
+                        tags.append(("[陀]", (103, 232, 249)))
+                    ld = float(r.get("leap_def", 0.0))
+                    lc = float(r.get("leap_cool", 1.0))
+                    if ld >= 0.49:
+                        tags.append(("[50%防]", (255, 214, 92)))
+                    elif ld > 0.0:
+                        tags.append(("[25%防]", (112, 232, 200)))
+                    elif lc > 1.0:
+                        tags.append(("[1.5冷]", (125, 211, 252)))
+                cur_x = px + rad + 6 + int(mdraw.textlength(short, font=f_small))
+                for t_txt, t_col in tags:
+                    mdraw.text((cur_x, py - 9), t_txt, fill=t_col, font=f_small)
+                    cur_x += int(mdraw.textlength(t_txt, font=f_small)) + 2
 
         if v9_realistic and (fr["b_blind"] > 0.0 or fr["r_blind"] > 0.0):
             blind_pills: List[Tuple[str, Tuple[int, int, int], Tuple[int, int, int]]] = []

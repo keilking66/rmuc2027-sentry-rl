@@ -640,8 +640,23 @@ class ArenaMap25D:
             return cache[limit_m]
 
         free = ~self.nav_blocked
-        # On navigable cells height_m is the walkable surface above the base floor.
-        floor = self.height_m
+        # On navigable cells inside tunnels, height_m can store the 0.35-0.45m overhead
+        # tunnel crossbar roof rather than the flat 0.00/0.20m tunnel floor underneath.
+        # Floor-level tunnel cells are strictly continuous for ground robots passing through.
+        floor = self.height_m.copy()
+        for xmin, xmax, ymin, ymax in TUNNEL_BOUNDS:
+            r0_t, c0_t = self.world_to_grid(xmin, ymin)
+            r1_t, c1_t = self.world_to_grid(xmax, ymax)
+            r0_t, r1_t = max(0, min(r0_t, r1_t)), min(self.rows - 1, max(r0_t, r1_t))
+            c0_t, c1_t = max(0, min(c0_t, c1_t)), min(self.cols - 1, max(c0_t, c1_t))
+            sub_free = free[r0_t : r1_t + 1, c0_t : c1_t + 1]
+            sub_h = floor[r0_t : r1_t + 1, c0_t : c1_t + 1]
+            low_cells = sub_h[sub_free & (sub_h <= 0.25)]
+            if low_cells.size > 0:
+                tun_floor = float(np.median(low_cells))
+                overhead = sub_free & (sub_h > 0.25)
+                if np.any(overhead):
+                    sub_h[overhead] = tun_floor
         edges = np.zeros((3, 3, self.rows, self.cols), dtype=bool)
         for dr in (-1, 0, 1):
             for dc in (-1, 0, 1):
