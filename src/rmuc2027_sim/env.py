@@ -877,6 +877,11 @@ class RMUC2027SentryEnv:
             if (self.config.enable_capability_profiles and isinstance(self._heavy_nav_arena, ArenaMap25D))
             else self._heavy_nav_arena
         )
+        self._flat_only_arena: ArenaLike = (
+            self.arena.with_tunnels_blocked().with_stairs_blocked()
+            if (self.config.enable_capability_profiles and isinstance(self.arena, ArenaMap25D))
+            else self.arena
+        )
         # Per-team nav arenas that mask out enemy R57 Assembly Restricted Zone so A* naturally
         # routes around it instead of deadlocking at the restricted zone boundary.
         self._team_nav_arena: Dict[str, ArenaLike] = {"blue": self.arena, "red": self.arena}
@@ -887,6 +892,10 @@ class RMUC2027SentryEnv:
         self._team_heavy_no_tunnels_nav_arena: Dict[str, ArenaLike] = {
             "blue": self._heavy_no_tunnels_arena,
             "red": self._heavy_no_tunnels_arena,
+        }
+        self._team_flat_only_nav_arena: Dict[str, ArenaLike] = {
+            "blue": self._flat_only_arena,
+            "red": self._flat_only_arena,
         }
         self._team_sentry_no_stairs_nav_arena: Dict[str, ArenaLike] = {
             "blue": self._sentry_no_stairs_arena,
@@ -908,6 +917,10 @@ class RMUC2027SentryEnv:
                     )
                 if isinstance(self._heavy_no_tunnels_arena, ArenaMap25D):
                     self._team_heavy_no_tunnels_nav_arena[team] = self._heavy_no_tunnels_arena.with_restricted_circle(
+                        ax, ay, r_mask
+                    )
+                if isinstance(self._flat_only_arena, ArenaMap25D):
+                    self._team_flat_only_nav_arena[team] = self._flat_only_arena.with_restricted_circle(
                         ax, ay, r_mask
                     )
                 if isinstance(self._sentry_no_stairs_arena, ArenaMap25D):
@@ -1089,10 +1102,15 @@ class RMUC2027SentryEnv:
                 "blue": bool(self.config.enable_heavy_base_lob and lob_rng.random() < self.config.heavy_lob_probability),
                 "red": bool(self.config.enable_heavy_base_lob and lob_rng.random() < self.config.heavy_lob_probability),
             }
-        self.team_heavy_lob_spot_idx = {
-            "blue": int(lob_rng.integers(0, 3)),
-            "red": int(lob_rng.integers(0, 3)),
-        }
+        self.team_heavy_lob_spot_idx = {}
+        for t in ("blue", "red"):
+            can_climb_b3 = True
+            if self.match_capability_profile is not None:
+                can_climb_b3 = (
+                    self.match_capability_profile.robot(f"{t}_hero_engineer").post_barrel_terrain_mode
+                    != "flat_only"
+                )
+            self.team_heavy_lob_spot_idx[t] = int(lob_rng.integers(0, 3 if can_climb_b3 else 2))
         comms_rng = np.random.default_rng(np.random.SeedSequence([self._base_seed, 9227]))
         self.team_has_radar_comms = {
             "blue": bool((not self.config.enable_comms_dropout) or (comms_rng.random() < self.config.radar_comms_probability)),
@@ -1735,10 +1753,10 @@ class RMUC2027SentryEnv:
             return None
         if self.config.enable_capability_profiles:
             mode = self._robot_active_terrain_mode(robot)
-            if mode == "tunnel_only":
+            if mode in ("tunnel_only", "flat_only"):
                 return 0.06
-            if robot.role == "hero_engineer" and robot.phase == HeroEngineerPhase.COMBAT:
-                return None  # Post-barrel Heavy climbs 1/2/3-step stairs on _heavy_no_tunnels_arena
+            if robot.role == "hero_engineer" and robot.phase == HeroEngineerPhase.COMBAT and mode == "stairs_only":
+                return None  # Post-barrel stair-capable Heavy climbs 1/2/3-step stairs on _heavy_no_tunnels_arena
             return 0.23
         if robot.role != "sentry":
             return self.config.non_sentry_step_limit_m
@@ -1826,6 +1844,8 @@ class RMUC2027SentryEnv:
         """Return team- and chassis-specific nav arena (R57 mask; Heavy 3-step stairs; per-robot stairs/tunnel mode)."""
         if self.config.enable_capability_profiles:
             mode = self._robot_active_terrain_mode(robot)
+            if mode == "flat_only":
+                return self._team_flat_only_nav_arena.get(robot.team, self._flat_only_arena)
             if robot.role == "hero_engineer" and robot.phase == HeroEngineerPhase.COMBAT and self.config.enable_heavy_base_lob:
                 if mode == "stairs_only":
                     return self._team_heavy_no_tunnels_nav_arena.get(robot.team, self._heavy_no_tunnels_arena)
@@ -1986,7 +2006,9 @@ class RMUC2027SentryEnv:
     ) -> bool:
         if self.config.enable_capability_profiles:
             mode = self._robot_active_terrain_mode(robot)
-            if robot.role == "hero_engineer" and robot.phase == HeroEngineerPhase.COMBAT and self.config.enable_heavy_base_lob:
+            if mode == "flat_only":
+                nav_arena = self._flat_only_arena
+            elif robot.role == "hero_engineer" and robot.phase == HeroEngineerPhase.COMBAT and self.config.enable_heavy_base_lob:
                 nav_arena = self._heavy_no_tunnels_arena if mode == "stairs_only" else self._heavy_nav_arena
             elif mode == "tunnel_only":
                 nav_arena = self._sentry_no_stairs_arena
@@ -3505,11 +3527,15 @@ class RMUC2027SentryEnv:
                     if not self.is_in_restricted_zone(team, *cand):
                         return cand
                 return _semantic_anchor(self.arena, "central_highland", team)
-            # Enemy base is vulnerable -> relocate to R3/B3 (制高点) if pressured at R1/R2
+            # Enemy base is vulnerable -> relocate to R3/B3 (制高点) if pressured at R1/R2 and stair-capable
+            can_climb_b3 = getattr(he, "post_barrel_terrain_mode", "stairs_only") != "flat_only"
             spot_idx = self.team_heavy_lob_spot_idx.get(team, 0)
+            if not can_climb_b3 and spot_idx >= 2:
+                spot_idx = 0
+                self.team_heavy_lob_spot_idx[team] = 0
             if spot_idx in (0, 1) and he.hp < 0.65 * he.max_hp:
-                spot_idx = 2
-                self.team_heavy_lob_spot_idx[team] = 2
+                spot_idx = 2 if can_climb_b3 else (1 - spot_idx)
+                self.team_heavy_lob_spot_idx[team] = spot_idx
             spots = _heavy_lob_spots(self.arena, team)
             return spots[spot_idx % len(spots)]
 

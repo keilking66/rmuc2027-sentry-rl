@@ -698,10 +698,14 @@ class SquadNPCController:
             target = self._safe_point(env, raw[0], raw[1])
         elif is_heavy:
             _, _, _, _, _heavy_lob_spots, _, _, _ = _get_env_helpers()
+            can_climb_b3 = getattr(r, "post_barrel_terrain_mode", "stairs_only") != "flat_only"
             if bool(getattr(env.config, "enable_heavy_base_lob", False)):
-                target = _heavy_lob_spots(env.arena, self.team)[2]
-            else:
+                spots_h = _heavy_lob_spots(env.arena, self.team)
+                target = spots_h[2] if can_climb_b3 else spots_h[0]
+            elif can_climb_b3:
                 target = self._safe_point(env, *lm_team["highground"])
+            else:
+                target = self._safe_point(env, *lm_team["supply"])
         else:
             # Pull cautiously toward own side / safe cover or hold if already safely back
             own_bx = lm_team["base"][0]
@@ -1269,6 +1273,7 @@ class SquadNPCController:
         # --- Branch A: Heavy Base-Lobbing mode (ONLY when enabled AND can_still_lob!) ---
         if enable_lob and lob_enabled and can_still_lob and enemy_base_hp > 0.0:
             spots = _heavy_lob_spots(env.arena, self.team)
+            can_climb_b3 = getattr(he, "post_barrel_terrain_mode", "stairs_only") != "flat_only"
             b3_spot = spots[2]
             supply_xy = self._safe_point(env, *lm_team["supply"])
 
@@ -1277,7 +1282,9 @@ class SquadNPCController:
                 if he.ammo == 0 and pending_42 == 0 and can_buy_42:
                     restock_xy = (
                         supply_xy
-                        if hp_ratio < 0.75 or math.hypot(he.x - supply_xy[0], he.y - supply_xy[1]) <= math.hypot(he.x - b3_spot[0], he.y - b3_spot[1])
+                        if (not can_climb_b3)
+                        or hp_ratio < 0.75
+                        or math.hypot(he.x - supply_xy[0], he.y - supply_xy[1]) <= math.hypot(he.x - b3_spot[0], he.y - b3_spot[1])
                         else b3_spot
                     )
                     return self._commit_interrupt(
@@ -1295,23 +1302,26 @@ class SquadNPCController:
                     st, "heavy_frontline", "strip_outpost_full_control", target_front, t + 3.0
                 )
 
-            # A2) Enemy base is vulnerable: select lob spot, relocating B1/B2 -> B3 if pressured (<65% HP)
+            # A2) Enemy base is vulnerable: select lob spot, relocating B1/B2 -> B3 (or B1<->B2 if flat_only) if pressured
             spot_idx = int(getattr(env, "team_heavy_lob_spot_idx", {}).get(self.team, 0))
+            if not can_climb_b3 and spot_idx >= 2:
+                spot_idx = 0
+                env.team_heavy_lob_spot_idx[self.team] = 0
             if spot_idx in (0, 1):
                 pressured = (hp_ratio < 0.65) or (
                     hp_ratio < 0.80 and any((ex - he.x) ** 2 + (ey - he.y) ** 2 <= 30.25 for _, ex, ey in known_enemies)
                 )
                 if pressured:
-                    spot_idx = 2
-                    env.team_heavy_lob_spot_idx[self.team] = 2
+                    spot_idx = 2 if can_climb_b3 else (1 - spot_idx)
+                    env.team_heavy_lob_spot_idx[self.team] = spot_idx
 
-            # Detour to own supply or B3/R3 highground if at B1/B2 (not an exchange zone!) with 0 ammo while replenishable
+            # Detour to own supply (or B3/R3 if stair-capable) when at B1/B2 with 0 ammo while replenishable
             stay_restock = (st.intent == "heavy_restock_42mm") and (he.ammo < 8) and (pending_42 == 0) and can_buy_42
             need_restock = (he.ammo == 0) and (pending_42 == 0) and (spot_idx in (0, 1)) and can_buy_42
             if stay_restock or need_restock:
                 d_sup = math.hypot(he.x - supply_xy[0], he.y - supply_xy[1])
                 d_b3 = math.hypot(he.x - b3_spot[0], he.y - b3_spot[1])
-                restock_xy = supply_xy if (hp_ratio < 0.75 or d_sup < d_b3) else b3_spot
+                restock_xy = supply_xy if ((not can_climb_b3) or hp_ratio < 0.75 or d_sup < d_b3) else b3_spot
                 return self._commit_interrupt(
                     st, "heavy_restock_42mm", "lob_spot_not_exchange_zone", restock_xy, t + 2.0
                 )

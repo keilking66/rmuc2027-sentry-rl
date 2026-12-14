@@ -1318,6 +1318,10 @@ def test_v9_capability_profile_distributions_power_speed_spin_and_leveling(cad_a
             he = prof.robot(f"{tm}_hero_engineer")
             if he.terrain_mode == "tunnel_only":
                 counts["he_pre_tun"] += 1
+                assert he.post_barrel_terrain_mode == "flat_only"
+            else:
+                assert he.terrain_mode == "stairs_only"
+                assert he.post_barrel_terrain_mode == "stairs_only"
             if he.post_barrel_terrain_mode == "stairs_only":
                 counts["he_post_stairs"] += 1
             if he.heavy_doctrine == "lob":
@@ -1329,10 +1333,10 @@ def test_v9_capability_profile_distributions_power_speed_spin_and_leveling(cad_a
     assert 0.66 <= counts["inf_tun"] / (4 * n) <= 0.74
     assert 0.21 <= counts["inf_stairs"] / (4 * n) <= 0.29
     assert counts["inf_diff_pair"] > 500  # Both infantry on a team frequently differ in terrain capability
-    assert 0.45 <= counts["inf_power"] / (4 * n) <= 0.55
+    assert 0.25 <= counts["inf_power"] / (4 * n) <= 0.35
     assert 0.45 <= counts["inf_burst"] / (4 * n) <= 0.55
     assert 0.30 <= counts["he_pre_tun"] / (2 * n) <= 0.40
-    assert counts["he_post_stairs"] == 2 * n  # 100% stairs after barrel mount
+    assert counts["he_post_stairs"] == (2 * n - counts["he_pre_tun"])
     assert 0.65 <= counts["he_lob"] / (2 * n) <= 0.75
 
     # 2) Official RMUC 2027 §5.5.2 Table 5-17 / 5-18 specs & power->speed monotonicity
@@ -1346,7 +1350,9 @@ def test_v9_capability_profile_distributions_power_speed_spin_and_leveling(cad_a
     assert p_lv10["speed_mps"] > p_lv1["speed_mps"]
     assert estimate_speed_from_power_w("sentry", 100.0) > estimate_speed_from_power_w("hero_engineer", 50.0)
 
-    # 3) Live env integration: Heavy pre-barrel tunnel_only -> post-barrel COMBAT 100% stairs_only
+    # 3) Live env integration: Heavy two mutually exclusive builds:
+    #    (a) 35% tunnel_only -> post-barrel COMBAT flat_only (neither tunnels nor stairs, lob spots limited to B1/B2)
+    #    (b) 65% stairs_only -> post-barrel COMBAT stairs_only (1/2/3-step stairs, no tunnels)
     cfg = MatchConfig.v9_realistic(domain_randomization=False)
     assert cfg.enable_capability_profiles is True
     assert cfg.heavy_lob_probability == pytest.approx(0.70)
@@ -1355,16 +1361,26 @@ def test_v9_capability_profile_distributions_power_speed_spin_and_leveling(cad_a
     assert env.match_capability_profile is not None
     bhe = env.robots["blue_hero_engineer"]
     bhe.terrain_mode = "tunnel_only"
-    bhe.post_barrel_terrain_mode = "stairs_only"
+    bhe.post_barrel_terrain_mode = "flat_only"
     bhe.phase = HeroEngineerPhase.MINING
     assert env._robot_active_terrain_mode(bhe) == "tunnel_only"
     assert env._step_limit(bhe) == pytest.approx(0.06)
     assert env._nav_arena_for_robot(bhe).metadata.get("stairs_blocked") is True
     bhe.phase = HeroEngineerPhase.COMBAT
+    assert env._robot_active_terrain_mode(bhe) == "flat_only"
+    assert env._step_limit(bhe) == pytest.approx(0.06)
+    flat_nav = env._nav_arena_for_robot(bhe)
+    assert flat_nav.metadata.get("tunnels_blocked") is True
+    assert flat_nav.metadata.get("stairs_blocked") is True
+
+    # Stair-climbing Heavy keeps 1/2/3-step stairs after barrel mount (still no tunnels)
+    bhe.terrain_mode = "stairs_only"
+    bhe.post_barrel_terrain_mode = "stairs_only"
     assert env._robot_active_terrain_mode(bhe) == "stairs_only"
     assert env._step_limit(bhe) is None
-    assert env._nav_arena_for_robot(bhe).metadata.get("tunnels_blocked") is True
-    assert env._nav_arena_for_robot(bhe).metadata.get("heavy_stairs_passable") is True
+    stairs_nav = env._nav_arena_for_robot(bhe)
+    assert stairs_nav.metadata.get("tunnels_blocked") is True
+    assert stairs_nav.metadata.get("heavy_stairs_passable") is True
 
     # 4) Infantry XP leveling adds HP delta immediately & increases speed/heat/cooling
     inf = env.robots["blue_standard"]

@@ -11,8 +11,9 @@ Centralizes:
        - Our Sentry (`blue_sentry`): fixed `tunnel_only` (no stairs ever)
        - Enemy Sentry (`red_sentry`): 10% `stairs_only` (no tunnels) / 90% `tunnel_only`
        - Infantry (`standard`, `standard_2`): 5% `all_terrain` / 70% `tunnel_only` / 25% `stairs_only`
-       - Heavy (`hero_engineer`): pre-barrel 35% `tunnel_only` / 65% `stairs_only`;
-                                  post-barrel 100% `stairs_only` (incl. 3-step stairs)
+       - Heavy (`hero_engineer`, two mutually exclusive builds):
+           * 35%: pre-barrel `tunnel_only` -> post-barrel `flat_only` (neither tunnels nor stairs)
+           * 65%: pre-barrel `stairs_only` -> post-barrel `stairs_only` (1/2/3-step stairs, no tunnels)
   4. Combat doctrine & spinning/anti-spin vision profile:
        - Heavy doctrine: 70% `lob` (base lobbing) / 30% `frontline` (direct combat)
        - Vision tiers (`weak` / `mid` / `strong`): anti-spin hit mult centered on baseline
@@ -27,7 +28,7 @@ from typing import Any, Dict, Literal, Tuple
 
 import numpy as np
 
-TerrainMode = Literal["tunnel_only", "stairs_only", "all_terrain"]
+TerrainMode = Literal["tunnel_only", "stairs_only", "all_terrain", "flat_only"]
 InfantryChassisType = Literal["power", "hp"]
 InfantryLauncherType = Literal["burst", "cooling"]
 HeavyDoctrine = Literal["lob", "frontline"]
@@ -196,11 +197,14 @@ class CapabilityPriorConfig:
     infantry_stairs_only_prob: float = 0.25
 
     # Infantry pre-match Referee System performance selections (Tables 5-17 & 5-18):
-    infantry_chassis_power_prob: float = 0.50   # vs 0.50 hp (血量优先)
-    infantry_launcher_burst_prob: float = 0.50  # vs 0.50 cooling (冷却优先)
+    # Empirical RMUC 2026 official broadcast video audit (12 Finals + Regional matches, 43 Lv1 infantry):
+    # 13/43 (30.2%) power-priority (150 HP) vs 30/43 (69.8%) hp-priority (200 HP).
+    infantry_chassis_power_prob: float = 0.30   # vs 0.70 hp (血量优先)
+    infantry_launcher_burst_prob: float = 0.50  # vs 0.50 cooling (冷却优先; not shown on broadcast HUD)
 
-    # Heavy Robot terrain & combat doctrine:
-    # Pre-barrel (unmounted head): 35% tunnel_only, 65% stairs_only; Post-barrel: 100% stairs_only
+    # Heavy Robot terrain & combat doctrine (two mutually exclusive hardware builds):
+    # - 35% low-chassis build: pre-barrel `tunnel_only` -> post-barrel `flat_only` (neither tunnels nor stairs)
+    # - 65% stair-climbing build: pre-barrel `stairs_only` -> post-barrel `stairs_only` (incl. 3-step stairs)
     heavy_pre_barrel_tunnel_prob: float = 0.35
     heavy_lob_doctrine_prob: float = 0.70  # 70% base lobbing vs 30% direct frontline combat
 
@@ -401,11 +405,14 @@ def sample_match_capability_profiles(
             base_speed_mps=estimate_speed_from_power_w("sentry", s_pow),
         )
 
-        # 2) Heavy Robot (pre-barrel: 35% tunnel_only / 65% stairs_only; post-barrel: 100% stairs_only)
+        # 2) Heavy Robot (two mutually exclusive builds):
+        #    - 35%: pre-barrel `tunnel_only` -> post-barrel `flat_only` (no tunnels, no stairs)
+        #    - 65%: pre-barrel `stairs_only` -> post-barrel `stairs_only` (incl. 3-step stairs, no tunnels)
         he_id = f"{team}_hero_engineer"
         he_pre_terrain: TerrainMode = (
             "tunnel_only" if (float(rng.random()) < p.heavy_pre_barrel_tunnel_prob) else "stairs_only"
         )
+        he_post_terrain: TerrainMode = "flat_only" if he_pre_terrain == "tunnel_only" else "stairs_only"
         he_doctrine: HeavyDoctrine = "lob" if (float(rng.random()) < heavy_lob_p) else "frontline"
         _, he_pow = HEAVY_STAGE_TABLE[0]
         robots_out[he_id] = RobotCapabilityProfile(
@@ -413,7 +420,7 @@ def sample_match_capability_profiles(
             team=team,
             role="hero_engineer",
             terrain_mode=he_pre_terrain,
-            post_barrel_terrain_mode="stairs_only",
+            post_barrel_terrain_mode=he_post_terrain,
             heavy_doctrine=he_doctrine,
             vision_tier=team_vision,
             anti_spin_hit_mult=float(base_anti * rng.uniform(0.95, 1.05)),
