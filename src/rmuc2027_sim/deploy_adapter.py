@@ -314,6 +314,11 @@ class SentryPolicyAdapter:
             )
         else:
             self.arena = raw_arena
+        if (
+            self.config.enable_central_stairs_nav
+            and isinstance(self.arena, ArenaMap25D)
+        ):
+            self.arena = self.arena.with_central_stairs_nav()
         self.obs_dim: int = int(obs_dim) if obs_dim is not None else OBS_DIM
         self.is_torchscript: bool = False
         self.is_hybrid: bool = False

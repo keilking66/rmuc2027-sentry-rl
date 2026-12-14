@@ -54,6 +54,13 @@ HEAVY_STAIRS_BOUNDS = (
     (10.35, 11.95, -3.90, -2.30),  # Blue 3-step stairs
 )
 
+# 2-step stairways directly in front of Red/Blue Fortresses connecting floor (0.00m)
+# -> Step 1 (0.20m) -> Central Highland (0.30m). Symmetric around (0.0, 1.6243434).
+CENTRAL_STAIRS_BOUNDS = (
+    (-5.15, -3.65, 0.67, 2.58),  # Red fortress-front 2-step stairs
+    (3.65, 5.15, 0.67, 2.58),    # Blue fortress-front 2-step stairs
+)
+
 # Official RMUC 2027 competition rectangle (28.0 m x 15.0 m)
 DEFAULT_X_MIN = -14.0
 DEFAULT_X_MAX = 14.0
@@ -330,6 +337,95 @@ class ArenaMap25D:
             if ymin <= y <= ymax and xmin <= x <= xmax:
                 return True
         return False
+
+    def is_on_central_stairs(self, x: float, y: float) -> bool:
+        """Whether a robot center is on one of the two fortress-front 2-step stairs to Central Highland."""
+        for xmin, xmax, ymin, ymax in CENTRAL_STAIRS_BOUNDS:
+            if ymin <= y <= ymax and xmin <= x <= xmax:
+                return True
+        return False
+
+    def with_central_stairs_nav(self) -> "ArenaMap25D":
+        """Return a cached ArenaMap25D view with the two fortress-front 2-step stairs passable."""
+        cached = self.__dict__.get("_central_stairs_nav_view")
+        if cached is not None:
+            return cached
+        new_nav = self.nav_blocked.copy()
+        h = self.height_m
+        central_mask = np.zeros_like(new_nav, dtype=bool)
+        for xmin, xmax, ymin, ymax in CENTRAL_STAIRS_BOUNDS:
+            r0, c0 = self.world_to_grid(xmin, ymin)
+            r1, c1 = self.world_to_grid(xmax, ymax)
+            r0, r1 = max(0, min(r0, r1)), min(self.rows - 1, max(r0, r1))
+            c0, c1 = max(0, min(c0, c1)), min(self.cols - 1, max(c0, c1))
+            for r in range(r0, r1 + 1):
+                wy = self.y_min + (r + 0.5) * self.resolution_m
+                if not (ymin <= wy <= ymax):
+                    continue
+                for c in range(c0, c1 + 1):
+                    wx = self.x_min + (c + 0.5) * self.resolution_m
+                    if xmin <= wx <= xmax and h[r, c] <= 0.45:
+                        new_nav[r, c] = False
+                        central_mask[r, c] = True
+        # Seal ONLY sheer floor-to-highland cliff edges around the Central Highland perimeter
+        # (|x| < 5.5, y in [-2.9, 6.1], outside CENTRAL_STAIRS_BOUNDS and TUNNEL_BOUNDS) where
+        # flat floor (h < 0.12m) jumps directly to the 0.30-0.36m plateau (|dh| > 0.23m).
+        # This preserves the side tunnels, central assembly platform, and outer B3/R3 approaches.
+        cliff = np.zeros_like(new_nav, dtype=bool)
+        free = ~new_nav
+        ys_grid = self.y_min + (np.arange(self.rows) + 0.5) * self.resolution_m
+        xs_grid = self.x_min + (np.arange(self.cols) + 0.5) * self.resolution_m
+        central_zone = ((np.abs(xs_grid) < 5.5)[None, :]) & ((ys_grid >= -2.9) & (ys_grid <= 6.1))[:, None]
+        for tx0, tx1, ty0, ty1 in TUNNEL_BOUNDS:
+            in_t = ((xs_grid >= tx0) & (xs_grid <= tx1))[None, :] & ((ys_grid >= ty0) & (ys_grid <= ty1))[:, None]
+            central_zone &= ~in_t
+        for dr, dc in ((1, 0), (0, 1), (1, 1), (1, -1)):
+            r0_s = slice(0, self.rows - dr)
+            r1_s = slice(dr, self.rows)
+            if dc >= 0:
+                c0_s, c1_s = slice(0, self.cols - dc), slice(dc, self.cols)
+            else:
+                c0_s, c1_s = slice(-dc, self.cols), slice(0, self.cols + dc)
+            h0, h1 = h[r0_s, c0_s], h[r1_s, c1_s]
+            in_cz = central_zone[r0_s, c0_s] | central_zone[r1_s, c1_s]
+            jump = (
+                in_cz
+                & free[r0_s, c0_s]
+                & free[r1_s, c1_s]
+                & (np.abs(h1 - h0) > 0.23)
+                & (np.minimum(h0, h1) < 0.12)
+                & (np.maximum(h0, h1) >= 0.25)
+            )
+            lower0 = jump & (h0 < h1) & (~central_mask[r0_s, c0_s])
+            lower1 = jump & (h1 <= h0) & (~central_mask[r1_s, c1_s])
+            cliff[r0_s, c0_s] |= lower0
+            cliff[r1_s, c1_s] |= lower1
+        new_nav |= cliff
+        # Seal tiny unreachable wall-top / behind-wall pockets (<500 cells) while preserving
+        # the main arena floor and both Highground (制高点) decks (~1,100 cells each).
+        from scipy.ndimage import label as _cc_label
+
+        cc_labels, n_cc = _cc_label(~new_nav)
+        if n_cc > 1:
+            sizes = np.bincount(cc_labels.ravel())
+            for cid in range(1, n_cc + 1):
+                if sizes[cid] < 500:
+                    new_nav[cc_labels == cid] = True
+        view = ArenaMap25D(
+            x_min=self.x_min,
+            x_max=self.x_max,
+            y_min=self.y_min,
+            y_max=self.y_max,
+            resolution_m=self.resolution_m,
+            body_half_extent_m=self.body_half_extent_m,
+            floor_z_m=self.floor_z_m,
+            height_m=self.height_m,
+            occupancy_raw=self.occupancy_raw,
+            nav_blocked=new_nav,
+            metadata={**dict(self.metadata), "central_stairs_passable": True},
+        )
+        self.__dict__["_central_stairs_nav_view"] = view
+        return view
 
     def with_heavy_stairs_nav(self) -> "ArenaMap25D":
         """Return a cached ArenaMap25D view with the 3-step stair bridges passable for Heavy Robot."""

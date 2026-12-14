@@ -968,3 +968,55 @@ def test_v9_win_aligned_reward_shaping_dominates_alignment_and_preserves_v8(cad_
     assert term_l is True
     assert r_loss <= -18.0
     assert (r_win - r_loss) >= 38.0
+
+
+def test_v9_central_highland_routes_via_fortress_2step_stairs_or_side_tunnels(cad_arena) -> None:
+    """V9 robots climb Central Highland ONLY via fortress-front 2-step stairs or side tunnels (never sheer cliffs)."""
+    from rmuc2027_sim.map_25d import ArenaMap25D, CENTRAL_STAIRS_BOUNDS
+
+    cfg = MatchConfig.v9_realistic(domain_randomization=False)
+    assert cfg.enable_central_stairs_nav is True
+    assert cfg.sentry_step_limit_m == pytest.approx(0.23)
+
+    env = RMUC2027SentryEnv(arena=cad_arena, config=cfg, seed=918)
+    env.reset(seed=918)
+    assert isinstance(env.arena, ArenaMap25D)
+    assert env.arena.metadata.get("central_stairs_passable") is True
+    assert env._heavy_nav_arena.metadata.get("central_stairs_passable") is True
+    assert env._heavy_nav_arena.metadata.get("heavy_stairs_passable") is True
+
+    # 1) Both unrestricted (Heavy/Infantry) AND step-limited (Sentry) routes from Fortress & Spring
+    #    to Central Assembly Core must use the fortress-front 2-step stairs with ZERO sheer cliff jumps.
+    for lim in (None, cfg.sentry_step_limit_m):
+        for team, start_pts in (
+            ("blue", [(7.43, 1.62), _resource_station_point(env.arena, "blue")]),
+            ("red", [(-7.43, 1.62), _resource_station_point(env.arena, "red")]),
+        ):
+            goal = _assembly_core_point(env.arena, team)
+            for p0 in start_pts:
+                path = env.arena.astar_path(p0, goal, max_step_m=lim)
+                assert path is not None and len(path) >= 2
+                assert any(env.arena.is_on_central_stairs(x, y) for x, y in path), (
+                    f"{team} route (lim={lim}) {p0} -> {goal} did not use fortress-front 2-step stairs"
+                )
+                for i in range(1, len(path)):
+                    r0, c0 = env.arena.world_to_grid(*path[i - 1])
+                    r1, c1 = env.arena.world_to_grid(*path[i])
+                    assert abs(float(env.arena.height_m[r1, c1]) - float(env.arena.height_m[r0, c0])) <= 0.23 + 1e-6
+
+    # 2) Side tunnel mouths route cleanly onto Central Highland via the tunnels
+    for team, lm_key in (("blue", "tunnel_upper_right"), ("red", "tunnel_lower_left")):
+        mouth = env.landmarks[team][lm_key]
+        goal = _assembly_core_point(env.arena, team)
+        for lim in (None, cfg.sentry_step_limit_m):
+            path = env.arena.astar_path(mouth, goal, max_step_m=lim)
+            assert path is not None and len(path) >= 2
+            assert any(env.arena.is_in_tunnel(x, y) for x, y in path)
+
+    # 3) Heavy still climbs 3-step stairs to B3/R3 while Sentry cannot
+    for team in ("blue", "red"):
+        wb = _semantic_anchor(env.arena, "workbench", team)
+        lob3 = _heavy_lob_spots(env._heavy_nav_arena, team)[2]
+        assert env._heavy_nav_arena.astar_path(wb, lob3, max_step_m=None) is not None
+        assert env.arena.astar_path(wb, lob3, max_step_m=cfg.sentry_step_limit_m) is None
+    assert len(CENTRAL_STAIRS_BOUNDS) == 2

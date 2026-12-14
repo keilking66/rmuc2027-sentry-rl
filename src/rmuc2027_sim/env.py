@@ -494,6 +494,9 @@ class MatchConfig:
     sentry_step_limit_m: float = 0.06
     red_sentry_step_limit_m: float = 0.40
     red_sentry_step_probability: float = 0.50
+    non_sentry_step_limit_m: Optional[float] = None
+    enable_central_stairs_nav: bool = False
+    central_stairs_speed_mult: float = 0.75
 
     # Dual infantry & opening small power rune (RMUC 2027 V1.0.0 §5.6.3; enabled in V5)
     enable_second_infantry: bool = False
@@ -639,6 +642,10 @@ class MatchConfig:
             dart_launch_probability_per_gate=0.80,
             enable_utility_npc_ai=True,
             enable_robot_collision=True,
+            enable_central_stairs_nav=True,
+            sentry_step_limit_m=0.23,
+            red_sentry_step_limit_m=0.23,
+            non_sentry_step_limit_m=None,
             v9_win_reward_shaping=True,
             semantic_alignment_bonus=0.025,
             semantic_misalignment_penalty=0.04,
@@ -774,6 +781,11 @@ class RMUC2027SentryEnv:
             )
         else:
             self.arena = raw_arena
+        if (
+            self.config.enable_central_stairs_nav
+            and isinstance(self.arena, ArenaMap25D)
+        ):
+            self.arena = self.arena.with_central_stairs_nav()
         self._heavy_nav_arena: ArenaLike = (
             self.arena.with_heavy_stairs_nav()
             if (self.config.enable_heavy_base_lob and isinstance(self.arena, ArenaMap25D))
@@ -1491,8 +1503,10 @@ class RMUC2027SentryEnv:
         return (cx, cy)
 
     def _step_limit(self, robot: RobotState) -> Optional[float]:
-        if robot.role != "sentry" or not isinstance(self.arena, ArenaMap25D):
+        if not isinstance(self.arena, ArenaMap25D):
             return None
+        if robot.role != "sentry":
+            return self.config.non_sentry_step_limit_m
         if robot.team == "red" and self.red_sentry_can_cross_steps:
             return self.config.red_sentry_step_limit_m
         return self.config.sentry_step_limit_m
@@ -1500,10 +1514,16 @@ class RMUC2027SentryEnv:
     def _plan_height_aware_path(
         self, robot: RobotState, goal: Tuple[float, float], limit: float
     ) -> List[Tuple[float, float]]:
-        arena = self.arena
+        arena = self._nav_arena_for_robot(robot)
         assert isinstance(arena, ArenaMap25D)
         start = (robot.x, robot.y)
-        if arena.can_move(start, goal, max_step_m=limit):
+        if not arena.is_navigable(*start):
+            start = _snap_to_navigable(arena, *start)
+        if not arena.is_navigable(*goal):
+            goal = _snap_to_navigable(arena, *goal)
+        if arena.can_move(start, goal, max_step_m=limit) and self._segment_avoids_restricted(
+            robot.team, start, goal
+        ):
             return [goal]
 
         # Reuse routes between nearby positions with clear access to the same grid anchors.
@@ -1554,6 +1574,13 @@ class RMUC2027SentryEnv:
             points[-1] = goal
         elif points[-1] != goal:
             points.append(goal)
+        if self.config.enable_assembly_restricted_zone:
+            points = [
+                self._apply_safety_shield(robot.team, wx, wy)
+                if self.is_in_restricted_zone(robot.team, wx, wy)
+                else (wx, wy)
+                for wx, wy in points
+            ]
         return points
 
     def _nav_arena_for_robot(self, robot: RobotState) -> ArenaLike:
@@ -3414,6 +3441,12 @@ class RMUC2027SentryEnv:
                 and cad_arena.is_on_heavy_stairs(r.x, r.y)
             ):
                 speed_mult *= self.config.heavy_stairs_speed_mult
+            elif (
+                self.config.enable_central_stairs_nav
+                and cad_arena is not None
+                and cad_arena.is_on_central_stairs(r.x, r.y)
+            ):
+                speed_mult *= self.config.central_stairs_speed_mult
 
             # Cooling & fire cooldown
             if enable_fortress or enable_large_rune:
@@ -3484,7 +3517,8 @@ class RMUC2027SentryEnv:
                     else 0.005 if step_limit is not None else 0.15
                 )
                 if dist > stop_distance:
-                    ux, uy = dx / dist, dy / dist
+                    ux_raw, uy_raw = dx / dist, dy / dist
+                    ux, uy = ux_raw, uy_raw
                     # Soft anti-overlap separation for non-sentry allies so infantry never pile onto one pixel
                     if self.config.fix_non_sentry_navigation and r.role != "sentry":
                         sep_x, sep_y = 0.0, 0.0
@@ -3507,6 +3541,19 @@ class RMUC2027SentryEnv:
                     ny = r.y + uy * step_dist
                     if self.config.enable_robot_collision:
                         nx, ny = self._apply_tangential_collision_slide(r, nx, ny)
+                    if not (
+                        self._movement_clear(r, nx, ny, step_limit)
+                        and not self.is_in_restricted_zone(r.team, nx, ny)
+                    ) and (ux != ux_raw or uy != uy_raw):
+                        # If soft separation deflected into a wall corner, retry pure waypoint step
+                        rx_pure = r.x + ux_raw * step_dist
+                        ry_pure = r.y + uy_raw * step_dist
+                        if self.config.enable_robot_collision:
+                            rx_pure, ry_pure = self._apply_tangential_collision_slide(r, rx_pure, ry_pure)
+                        if self._movement_clear(r, rx_pure, ry_pure, step_limit) and not self.is_in_restricted_zone(
+                            r.team, rx_pure, ry_pure
+                        ):
+                            nx, ny = rx_pure, ry_pure
                     if self._movement_clear(r, nx, ny, step_limit) and not self.is_in_restricted_zone(
                         r.team, nx, ny
                     ):

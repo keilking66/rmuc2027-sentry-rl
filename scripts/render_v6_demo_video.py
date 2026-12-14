@@ -46,7 +46,7 @@ from rmuc2027_sim.env import (
     _semantic_anchor,
     load_default_arena,
 )
-from rmuc2027_sim.map_25d import ArenaMap25D, HEAVY_STAIRS_BOUNDS, TUNNEL_BOUNDS
+from rmuc2027_sim.map_25d import ArenaMap25D, CENTRAL_STAIRS_BOUNDS, HEAVY_STAIRS_BOUNDS, TUNNEL_BOUNDS
 from rmuc2027_sim.opponents import OPPONENT_STYLES, make_opponent
 from rmuc2027_sim.semantic_queue import PRESET_TACTIC_NAMES, build_preset_queue
 from scripts.train_v6_semantic import (
@@ -789,6 +789,16 @@ def render_demo(
                     mdraw.ellipse([lx - 9, ly - 9, lx + 9, ly + 9], outline=(245, 215, 75), width=2)
                     mdraw.text((lx + 11, ly - 8), f"{prefix}{idx_l+1}", fill=col_l, font=f_small)
         if v9_realistic:
+            for cs_i, (sx0, sx1, sy0, sy1) in enumerate(CENTRAL_STAIRS_BOUNDS):
+                p0 = to_map_px(sx0, sy1)
+                p1 = to_map_px(sx1, sy0)
+                mdraw.rectangle([p0[0], p0[1], p1[0], p1[1]], outline=(92, 225, 184), width=2)
+                # Draw subtle 2-step tread tick line in the middle
+                mid_x = (p0[0] + p1[0]) // 2
+                mdraw.line([(mid_x, p0[1] + 2), (mid_x, p1[1] - 2)], fill=(92, 225, 184), width=1)
+                s_tag = "红二级台阶" if cs_i == 0 else "蓝二级台阶"
+                tw_s = int(mdraw.textlength(s_tag, font=f_small))
+                mdraw.text(((p0[0] + p1[0] - tw_s) // 2, p0[1] - 15), s_tag, fill=(130, 232, 200), font=f_small)
             asm_rad_m = float(getattr(cfg, "restricted_assembly_radius_m", 1.15))
             asm_rx = max(8, int(round(asm_rad_m * scale_x)))
             asm_ry = max(8, int(round(asm_rad_m * scale_y)))
