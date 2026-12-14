@@ -188,16 +188,18 @@ def read_system_resources() -> Dict[str, float]:
 
 
 def _match_won_blue(env: RMUC2027SentryEnv) -> bool:
-    b_a = env.robots["blue_sentry"].alive
-    r_a = env.robots["red_sentry"].alive
-    if b_a != r_a:
-        return bool(b_a)
+    if not getattr(env.config, "enable_sentry_respawn", False):
+        b_a = env.robots["blue_sentry"].alive
+        r_a = env.robots["red_sentry"].alive
+        if b_a != r_a:
+            return bool(b_a)
     if (env.blue_base_hp <= 0.0) != (env.red_base_hp <= 0.0):
         return bool(env.red_base_hp <= 0.0)
-    return bool(
-        (env.blue_control_score + env.blue_mining_score)
-        > (env.red_control_score + env.red_mining_score)
-    )
+    b_tot = float(env.blue_control_score + env.blue_mining_score)
+    r_tot = float(env.red_control_score + env.red_mining_score)
+    if b_tot != r_tot:
+        return bool(b_tot > r_tot)
+    return bool(env.blue_base_hp > env.red_base_hp)
 
 
 def _worker_loop(

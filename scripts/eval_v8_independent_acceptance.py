@@ -598,12 +598,13 @@ def _decide_outcome(env: RMUC2027SentryEnv) -> Tuple[int, str]:
 
     Returns (blue_outcome, win_tier) where blue_outcome is +1 (Blue), -1 (Red), or 0 (exact draw).
     """
-    b_alive = bool(env.robots["blue_sentry"].alive)
-    r_alive = bool(env.robots["red_sentry"].alive)
-    if b_alive and not r_alive:
-        return 1, "sentry_kill"
-    if r_alive and not b_alive:
-        return -1, "sentry_kill"
+    if not getattr(env.config, "enable_sentry_respawn", False):
+        b_alive = bool(env.robots["blue_sentry"].alive)
+        r_alive = bool(env.robots["red_sentry"].alive)
+        if b_alive and not r_alive:
+            return 1, "sentry_kill"
+        if r_alive and not b_alive:
+            return -1, "sentry_kill"
     if env.red_base_hp <= 0.0 < env.blue_base_hp:
         return 1, "base_destroy"
     if env.blue_base_hp <= 0.0 < env.red_base_hp:
@@ -614,6 +615,8 @@ def _decide_outcome(env: RMUC2027SentryEnv) -> Tuple[int, str]:
         return 1, "score"
     if r_sc > b_sc:
         return -1, "score"
+    if env.blue_base_hp != env.red_base_hp:
+        return (1 if env.blue_base_hp > env.red_base_hp else -1), "base_hp"
     return 0, "draw"
 
 

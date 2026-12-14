@@ -179,10 +179,11 @@ def build_arena_bg(arena: ArenaMap25D, map_w: int, map_h: int) -> Image.Image:
 
 def _decide_outcome(env: RMUC2027SentryEnv) -> int:
     """Exact 3-tier RMUC 2027 win rule: +1 Blue win, -1 Red win, 0 exact draw."""
-    b_a = env.robots["blue_sentry"].alive
-    r_a = env.robots["red_sentry"].alive
-    if b_a != r_a:
-        return 1 if b_a else -1
+    if not getattr(env.config, "enable_sentry_respawn", False):
+        b_a = env.robots["blue_sentry"].alive
+        r_a = env.robots["red_sentry"].alive
+        if b_a != r_a:
+            return 1 if b_a else -1
     if (env.blue_base_hp <= 0.0) != (env.red_base_hp <= 0.0):
         return 1 if env.red_base_hp <= 0.0 else -1
     b_tot = float(env.blue_control_score + env.blue_mining_score)
@@ -191,6 +192,8 @@ def _decide_outcome(env: RMUC2027SentryEnv) -> int:
         return 1
     if r_tot > b_tot:
         return -1
+    if env.blue_base_hp != env.red_base_hp:
+        return 1 if env.blue_base_hp > env.red_base_hp else -1
     return 0
 
 
@@ -973,7 +976,7 @@ def render_demo(
             outline = (240, 250, 255) if is_sentry and r["alive"] else (20, 28, 36)
             mdraw.ellipse([px - rad, py - rad, px + rad, py + rad], fill=col, outline=outline, width=2)
             if v9_realistic:
-                if (not r["alive"]) and (not is_sentry) and r.get("respawn_pct", 0.0) > 0.0:
+                if (not r["alive"]) and r.get("respawn_pct", 0.0) > 0.0:
                     rp = min(1.0, float(r["respawn_pct"]))
                     mdraw.ellipse([px - rad - 5, py - rad - 5, px + rad + 5, py + rad + 5], outline=(62, 78, 94), width=2)
                     mdraw.arc(

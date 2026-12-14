@@ -375,18 +375,38 @@ def test_v9_section_532_non_sentry_respawn_weakened_and_invuln() -> None:
         assert std.weakened is True
         assert std.respawn_invuln_remaining_s == pytest.approx(30.0)
 
-        # 5) Sentry death NEVER respawns and ALWAYS terminates the match
+        # 5) Under V9 §5.3.2 (enable_sentry_respawn=True), Sentry ALSO respawns freely without terminating!
         env.reset(seed=903)
+        assert cfg.enable_sentry_respawn is True
         sentry = env.robots[f"{team}_sentry"]
+        env.match_time_s = 100.0  # round(10 + 100/10) = 20s
+        sentry.x, sentry.y = 14.0, 3.0
         sentry.alive = False
         sentry.hp = 0.0
+        assert env._check_terminated() is False
         env._begin_non_sentry_respawn(sentry)
-        env._update_teammate_respawn(100.0)
+        assert sentry.respawn_required_s == pytest.approx(20.0)
+        env._update_teammate_respawn(19.5)
         assert sentry.alive is False
-        assert sentry.respawn_required_s == pytest.approx(0.0)
-        assert sentry.respawn_progress_s == pytest.approx(0.0)
-        assert sentry.respawn_count == 0
-        assert env._check_terminated() is True
+        env._update_teammate_respawn(0.6)
+        assert sentry.alive is True
+        assert sentry.hp == pytest.approx(0.10 * sentry.max_hp)
+        assert sentry.weakened is True
+        assert sentry.respawn_invuln_remaining_s == pytest.approx(30.0)
+        assert sentry.respawn_count == 1
+        # Legacy/V8 (enable_sentry_respawn=False) still terminates on Sentry death
+        env_legacy_term = RMUC2027SentryEnv(
+            arena=SyntheticArena25D(),
+            config=MatchConfig.v9_realistic(enable_sentry_respawn=False, domain_randomization=False),
+            seed=903,
+        )
+        env_legacy_term.reset(seed=903)
+        legacy_sentry = env_legacy_term.robots[f"{team}_sentry"]
+        legacy_sentry.alive = False
+        assert env_legacy_term._check_terminated() is True
+        assert legacy_sentry.respawn_required_s == pytest.approx(0.0)
+        assert legacy_sentry.respawn_progress_s == pytest.approx(0.0)
+        assert legacy_sentry.respawn_count == 0
 
 
 def _count_stationary_hits(
@@ -951,19 +971,17 @@ def test_v9_win_aligned_reward_shaping_dominates_alignment_and_preserves_v8(cad_
     assert cfg_v9.semantic_alignment_bonus == pytest.approx(0.025)
     assert cfg_v9.semantic_misalignment_penalty == pytest.approx(0.04)
 
-    # Verify terminal +20/-20 cleanly distinguishes win vs loss on V9
+    # Verify terminal +20/-20 cleanly distinguishes Base-kill win vs loss on V9 (with Sentry respawn enabled)
     env_win = RMUC2027SentryEnv(arena=cad_arena, config=cfg_v9, seed=915)
     env_win.reset(seed=915)
-    env_win.robots["red_sentry"].alive = False
-    env_win.robots["red_sentry"].hp = 0.0
+    env_win.red_base_hp = 0.0
     _, r_win, term_w, _, _ = env_win.step(int(TacticalAction.CONTEST_CENTRAL_BUFF))
     assert term_w is True
     assert r_win >= 18.0
 
     env_loss = RMUC2027SentryEnv(arena=cad_arena, config=cfg_v9, seed=915)
     env_loss.reset(seed=915)
-    env_loss.robots["blue_sentry"].alive = False
-    env_loss.robots["blue_sentry"].hp = 0.0
+    env_loss.blue_base_hp = 0.0
     _, r_loss, term_l, _, _ = env_loss.step(int(TacticalAction.CONTEST_CENTRAL_BUFF))
     assert term_l is True
     assert r_loss <= -18.0

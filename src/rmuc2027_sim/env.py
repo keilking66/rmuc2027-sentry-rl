@@ -439,6 +439,8 @@ class MatchConfig:
     enable_assembly_restricted_zone: bool = False
     restricted_assembly_radius_m: float = 1.15
     enable_teammate_respawn: bool = False
+    enable_sentry_respawn: bool = False
+    sentry_death_penalty: float = 2.0
     enable_dart_blindness: bool = False
     dart_blindness_hit_prob_mult: float = 0.35
     dart_launch_probability_per_gate: float = 0.80
@@ -643,6 +645,8 @@ class MatchConfig:
             enable_assembly_restricted_zone=True,
             restricted_assembly_radius_m=1.15,
             enable_teammate_respawn=True,
+            enable_sentry_respawn=True,
+            sentry_death_penalty=2.0,
             enable_dart_blindness=True,
             dart_blindness_hit_prob_mult=0.35,
             dart_launch_probability_per_gate=0.80,
@@ -1031,6 +1035,8 @@ class RMUC2027SentryEnv:
         self.terrain_leap_events: List[Dict[str, Any]] = []
         self._step_ego_terrain_buff_reward: float = 0.0
         self._step_ego_buffed_dmg: float = 0.0
+        self._step_ego_sentry_deaths: int = 0
+        self._step_enemy_sentry_deaths: int = 0
         self._dart_schedule: List[Dict[str, Any]] = []
         if self.config.enable_dart_blindness:
             dart_rng = np.random.default_rng(np.random.SeedSequence([self._base_seed, 9231]))
@@ -1920,6 +1926,15 @@ class RMUC2027SentryEnv:
         action: Any,
         offset_norm: Tuple[float, float] = (0.0, 0.0),
     ) -> None:
+        sentry = self.robots[f"{team}_sentry"]
+        if not sentry.alive:
+            return
+        if self.config.enable_sentry_respawn and sentry.weakened:
+            # Onboard safety state machine: a weakened respawned sentry cannot fire and immediately
+            # returns to own Supply to clear weakened & heal before resuming tactical actions.
+            self.set_sentry_posture(team, SentryPosture.MOVE)
+            self._plan_waypoints(sentry, _semantic_anchor(self.arena, "supply", team))
+            return
         act_id, dx_n, dy_n = self._parse_action(action)
         if offset_norm != (0.0, 0.0):
             dx_n, dy_n = offset_norm
@@ -2075,6 +2090,8 @@ class RMUC2027SentryEnv:
         self._step_supply_camp_penalty = 0.0
         self._step_ego_terrain_buff_reward = 0.0
         self._step_ego_buffed_dmg = 0.0
+        self._step_ego_sentry_deaths = 0
+        self._step_enemy_sentry_deaths = 0
 
         for _ in range(n_substeps):
             self._physics_substep(self.config.physics_dt)
@@ -2129,12 +2146,17 @@ class RMUC2027SentryEnv:
             enemy_sentry_dmg = max(0.0, start_enemy_sentry_hp - enemy_sentry.hp)
             reward = (
                 0.025 * enemy_sentry_dmg
-                - 0.025 * ego_dmg_taken
-                + 0.004 * (dmg_dealt - dmg_taken)
+                - 0.020 * ego_dmg_taken
+                + 0.008 * dmg_dealt
+                - 0.004 * dmg_taken
                 + 0.14 * ctrl_delta
                 + 0.12 * mining_delta
                 - self._step_supply_camp_penalty
             )
+            if self.config.enable_sentry_respawn:
+                reward += float(self.config.sentry_death_penalty) * (
+                    self._step_enemy_sentry_deaths - self._step_ego_sentry_deaths
+                )
         else:
             reward = (
                 0.01 * dmg_dealt
@@ -2174,22 +2196,36 @@ class RMUC2027SentryEnv:
 
         base_kill_terminal = (self.red_base_hp <= 0.0) != (self.blue_base_hp <= 0.0)
         if self.config.v9_win_reward_shaping:
-            # Strong unified victory/defeat terminal reward (+/-20.0) aligned with official 3-tier winner
-            # so winning ALWAYS dominates stalling-and-losing under long V9 respawn matches.
+            # Strong unified victory/defeat terminal reward (+/-20.0) aligned with official winner:
+            # Under §5.3.2 Sentry free respawn: Base kill -> Total Score -> Remaining Base HP.
+            # Without Sentry respawn: Sentry alive -> Base kill -> Total Score.
             if terminated or truncated:
-                b_a = ego.alive
-                r_a = enemy_sentry.alive
-                if b_a != r_a:
-                    reward += 20.0 if b_a else -20.0
-                elif base_kill_terminal:
-                    reward += 20.0 if self.red_base_hp <= 0.0 else -20.0
+                if self.config.enable_sentry_respawn:
+                    if base_kill_terminal:
+                        reward += 20.0 if self.red_base_hp <= 0.0 else -20.0
+                    else:
+                        blue_total_score = self.blue_control_score + self.blue_mining_score
+                        red_total_score = self.red_control_score + self.red_mining_score
+                        if blue_total_score > red_total_score:
+                            reward += 20.0
+                        elif blue_total_score < red_total_score:
+                            reward -= 20.0
+                        elif self.blue_base_hp != self.red_base_hp:
+                            reward += 20.0 if self.blue_base_hp > self.red_base_hp else -20.0
                 else:
-                    blue_total_score = self.blue_control_score + self.blue_mining_score
-                    red_total_score = self.red_control_score + self.red_mining_score
-                    if blue_total_score > red_total_score:
-                        reward += 20.0
-                    elif blue_total_score < red_total_score:
-                        reward -= 20.0
+                    b_a = ego.alive
+                    r_a = enemy_sentry.alive
+                    if b_a != r_a:
+                        reward += 20.0 if b_a else -20.0
+                    elif base_kill_terminal:
+                        reward += 20.0 if self.red_base_hp <= 0.0 else -20.0
+                    else:
+                        blue_total_score = self.blue_control_score + self.blue_mining_score
+                        red_total_score = self.red_control_score + self.red_mining_score
+                        if blue_total_score > red_total_score:
+                            reward += 20.0
+                        elif blue_total_score < red_total_score:
+                            reward -= 20.0
         else:
             if terminated:
                 if not self.robots["red_sentry"].alive or self.red_base_hp <= 0.0:
@@ -2292,10 +2328,11 @@ class RMUC2027SentryEnv:
         return obs, float(reward), terminated, truncated, info
 
     def _check_terminated(self) -> bool:
-        if not self.robots["blue_sentry"].alive:
-            return True
-        if not self.robots["red_sentry"].alive:
-            return True
+        if not self.config.enable_sentry_respawn:
+            if not self.robots["blue_sentry"].alive:
+                return True
+            if not self.robots["red_sentry"].alive:
+                return True
         if self.blue_base_hp <= 0.0 or self.red_base_hp <= 0.0:
             return True
         return False
@@ -3283,8 +3320,15 @@ class RMUC2027SentryEnv:
         return False
 
     def _begin_non_sentry_respawn(self, r: RobotState) -> None:
-        """§5.3.2: Initialize free respawn progress bar on non-sentry death."""
-        if not self.config.enable_teammate_respawn or r.role == "sentry":
+        """§5.3.2: Initialize free respawn progress bar on robot death (supports Sentry when enable_sentry_respawn=True)."""
+        if r.role == "sentry":
+            if not self.config.enable_sentry_respawn:
+                return
+            if r.robot_id == "blue_sentry":
+                self._step_ego_sentry_deaths += 1
+            elif r.robot_id == "red_sentry":
+                self._step_enemy_sentry_deaths += 1
+        elif not self.config.enable_teammate_respawn:
             return
         r.heat = 0.0
         r.weakened = False
@@ -3296,12 +3340,14 @@ class RMUC2027SentryEnv:
 
     def _update_teammate_respawn(self, dt: float) -> None:
         """§5.3.2 Independent referee respawn, weakened state, and 30s/10s invulnerability lifecycle."""
-        if not self.config.enable_teammate_respawn:
+        if not (self.config.enable_teammate_respawn or self.config.enable_sentry_respawn):
             return
         lm = _build_arena_landmarks(self.arena)
         for rid in self._robot_order:
             r = self.robots[rid]
-            if r.role == "sentry":
+            if r.role == "sentry" and not self.config.enable_sentry_respawn:
+                continue
+            if r.role != "sentry" and not self.config.enable_teammate_respawn:
                 continue
             team = r.team
             sx, sy = lm[team]["supply"]
@@ -3327,6 +3373,10 @@ class RMUC2027SentryEnv:
                     r.respawn_required_s = 0.0
                     r.respawn_count += 1
                     r.waypoints = []
+                    if r.role == "sentry":
+                        # Fresh post-respawn supply heal allowance so revived Sentry can recover to full HP
+                        r.supply_heal_remaining = float(r.max_hp)
+                        r.supply_cooldown_until_s = 0.0
                 continue
 
             # Alive non-sentry: tick respawn invulnerability & check weakened clearing
@@ -4018,7 +4068,7 @@ class RMUC2027SentryEnv:
             self._update_fortress_mechanics(dt)
         if enable_gold:
             self._update_gold_economy(dt)
-        if self.config.enable_teammate_respawn:
+        if self.config.enable_teammate_respawn or self.config.enable_sentry_respawn:
             self._update_teammate_respawn(dt)
         if self.config.enable_dart_blindness:
             self._update_dart_system(dt)
