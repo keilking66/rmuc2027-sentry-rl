@@ -11,6 +11,7 @@ from rmuc2027_sim.env import (
     HeroEngineerPhase,
     MatchConfig,
     RMUC2027SentryEnv,
+    SentryPosture,
     SyntheticArena25D,
     TacticalAction,
     _arena_elevation,
@@ -1418,3 +1419,85 @@ def test_v9_capability_profile_distributions_power_speed_spin_and_leveling(cad_a
     p_nospin_far = env._hit_probability(4.5, shooter=shooter, target=target)
     assert p_nospin_close > p_spin_close + 0.10
     assert p_nospin_far > p_spin_far + 0.10
+
+
+def test_v9_sentry_respawn_forced_supply_heal_and_official_supply_rules() -> None:
+    """Verify V9 Sentry respawn heals to >=90% in Supply, uses official §5.3.1 continuous heal, and exempts healing penalties."""
+    cfg = MatchConfig.v9_realistic(domain_randomization=False)
+    assert cfg.enable_official_sentry_supply_heal is True
+    assert cfg.sentry_respawn_heal_target_ratio == pytest.approx(0.90)
+    assert cfg.sentry_death_penalty == pytest.approx(4.5)
+    assert cfg.semantic_low_hp_override_ratio == pytest.approx(0.35)
+
+    env = RMUC2027SentryEnv(arena=SyntheticArena25D(), config=cfg, seed=2027)
+    env.reset(seed=2027)
+    ego = env.robots["blue_sentry"]
+    bsx, bsy = env.landmarks["blue"]["supply"]
+    bbx, bby = env.landmarks["blue"]["base"]
+
+    # 1) Respawned Sentry clearing `weakened` at Base MUST STILL go to Supply & heal to >= 90% HP (360/400)
+    ego.hp = 40.0
+    ego.weakened = True
+    ego.needs_supply_heal = True
+    ego.x, ego.y = bbx, bby  # touches own Base -> clears weakened immediately, still 40 HP
+    env._update_teammate_respawn(0.04)
+    assert ego.weakened is False
+    assert ego.needs_supply_heal is True
+
+    # Even if PPO commands CONTEST_CENTRAL_BUFF, onboard safety routes Sentry to Supply (MOVE en route)
+    env._apply_sentry_action("blue", int(TacticalAction.CONTEST_CENTRAL_BUFF))
+    assert ego.posture == SentryPosture.MOVE
+    assert ego.waypoints and math.hypot(ego.waypoints[-1][0] - bsx, ego.waypoints[-1][1] - bsy) < 1.0
+
+    # Once inside Supply with needs_supply_heal=True, switches to DEFENSE and heals continuously past 120 HP cap!
+    ego.x, ego.y = bsx, bsy
+    ego.waypoints = []
+    env._apply_sentry_action("blue", int(TacticalAction.CONTEST_CENTRAL_BUFF))
+    assert ego.posture == SentryPosture.DEFENSE
+
+    # Step 8.5s in Supply (40 HP/s -> 40 + 340 = 380 >= 360, far beyond legacy 120 HP cap!)
+    # Move all enemies far away so no combat interrupts healing
+    for rid, rob in env.robots.items():
+        if rob.team == "red":
+            rob.x, rob.y = env.landmarks["red"]["base"]
+    camp_pen_while_healing = 0.0
+    for _ in range(18):  # ~9.0s
+        _, _, _, _, info = env.step(int(TacticalAction.CONTEST_CENTRAL_BUFF))
+        if ego.hp < 0.95 * ego.max_hp:
+            camp_pen_while_healing += float(info["supply_camp_penalty"])
+        if not ego.needs_supply_heal:
+            break
+    assert ego.needs_supply_heal is False
+    assert ego.hp >= 0.90 * ego.max_hp - 1e-6
+    assert camp_pen_while_healing == pytest.approx(0.0, abs=1e-9)
+
+    # 2) Post-4:00 out-of-combat >= 6s heals at official §5.3.1 25% Max HP/s (100 HP/s)
+    env.match_time_s = 250.0
+    ego.last_damaged_time_s = 240.0
+    ego.x, ego.y = bsx, bsy
+    ego.hp = 100.0
+    ego.needs_supply_heal = False
+    ego.weakened = False
+    env._physics_substep(1.0)
+    assert ego.hp == pytest.approx(200.0, abs=1e-5)
+
+    # 3) Full-HP camping (>=95% HP) in Supply DOES incur supply_camp_penalty
+    ego.hp = ego.max_hp
+    env._step_supply_camp_penalty = 0.0
+    env._physics_substep(1.0)
+    assert env._step_supply_camp_penalty == pytest.approx(cfg.supply_camp_penalty_per_s, abs=1e-5)
+
+    # 4) Healing in Supply (<90% HP) with RETREAT_TO_SUPPLY incurs zero semantic misalignment penalty
+    ego.x, ego.y = bsx, bsy
+    ego.hp = 200.0  # 50% HP (> 35% low-HP override, < 90% heal target)
+    ctx_attack = env.current_semantic_context["blue"]
+    ctx_attack["tactic"] = "attack"
+    ctx_attack["priority"] = "central_highland"
+    base_align = env._semantic_alignment_reward(int(TacticalAction.RETREAT_TO_SUPPLY), ctx_attack)
+    assert base_align < 0.0  # normally misaligned with attack/central_highland
+    env.match_time_s = 50.0
+    ego.last_damaged_time_s = 50.0
+    _, _, _, _, info_heal = env.step(int(TacticalAction.RETREAT_TO_SUPPLY))
+    assert float(info_heal["supply_camp_penalty"]) == pytest.approx(0.0, abs=1e-9)
+    assert ego.hp > 200.0
+

@@ -496,10 +496,12 @@ class MatchConfig:
     outpost_max_hp: float = 1000.0
     base_max_hp: float = 10000.0
 
-    # Supply zone healing economy & anti-camping constraints (V4)
+    # Supply zone healing economy & anti-camping constraints (V4 legacy vs V9 official §5.3.1)
     supply_heal_cooldown_s: float = 20.0
     supply_heal_cap_per_visit: float = 120.0
     supply_camp_penalty_per_s: float = 0.08
+    enable_official_sentry_supply_heal: bool = False
+    sentry_respawn_heal_target_ratio: float = 0.85
 
     # Adjacent 5 cm CAD cells: provisional chassis limits for ascent and descent.
     sentry_step_limit_m: float = 0.06
@@ -662,7 +664,9 @@ class MatchConfig:
             restricted_assembly_radius_m=1.15,
             enable_teammate_respawn=True,
             enable_sentry_respawn=True,
-            sentry_death_penalty=1.0,
+            sentry_death_penalty=4.5,
+            enable_official_sentry_supply_heal=True,
+            sentry_respawn_heal_target_ratio=0.90,
             enable_dart_blindness=True,
             dart_blindness_hit_prob_mult=0.35,
             dart_launch_probability_per_gate=0.80,
@@ -686,7 +690,7 @@ class MatchConfig:
             v9_aggressive_combat_reward=True,
             semantic_alignment_bonus=0.025,
             semantic_misalignment_penalty=0.04,
-            semantic_low_hp_override_ratio=0.22,
+            semantic_low_hp_override_ratio=0.35,
         )
         if (
             "heavy_pickup_duration_s" in overrides
@@ -2222,11 +2226,16 @@ class RMUC2027SentryEnv:
         sentry = self.robots[f"{team}_sentry"]
         if not sentry.alive:
             return
-        if self.config.enable_sentry_respawn and sentry.weakened:
-            # Onboard safety state machine: a weakened respawned sentry cannot fire and immediately
-            # returns to own Supply to clear weakened & heal before resuming tactical actions.
-            self.set_sentry_posture(team, SentryPosture.MOVE)
-            self._plan_waypoints(sentry, _semantic_anchor(self.arena, "supply", team))
+        if self.config.enable_sentry_respawn and (sentry.weakened or sentry.needs_supply_heal):
+            # Onboard safety state machine: a weakened or newly respawned sentry returns to
+            # own Supply to clear weakened and heal to sentry_respawn_heal_target_ratio (>=90% in V9)
+            # before resuming tactical actions. Uses MOVE en route and DEFENSE while healing in Supply.
+            sx, sy = _semantic_anchor(self.arena, "supply", team)
+            if (not sentry.weakened) and math.hypot(sentry.x - sx, sentry.y - sy) <= 2.2:
+                self.set_sentry_posture(team, SentryPosture.DEFENSE)
+            else:
+                self.set_sentry_posture(team, SentryPosture.MOVE)
+            self._plan_waypoints(sentry, (sx, sy))
             return
         act_id, dx_n, dy_n = self._parse_action(action)
         if offset_norm != (0.0, 0.0):
@@ -2562,16 +2571,35 @@ class RMUC2027SentryEnv:
             pre_step_ctx = self.current_semantic_context.get("blue")
             align_rew = self._semantic_alignment_reward(self._last_ego_action, pre_step_ctx)
             semantic_aligned = bool(align_rew > 0.0)
-            # Low-HP self-preservation override: do not penalize survival retreat/defense
-            if (
-                not semantic_aligned
-                and self.config.semantic_low_hp_override_ratio > 0.0
+            # Low-HP self-preservation / Supply healing / post-respawn recovery override:
+            # do not penalize survival retreat/defense, healing in Supply (<90% HP), or forced respawn healing.
+            bsx, bsy = self.landmarks["blue"]["supply"]
+            ego_hp_ratio = ego.hp / max(1.0, ego.max_hp)
+            ego_in_supply_healing = (
+                ego.alive
+                and math.hypot(ego.x - bsx, ego.y - bsy) <= 2.4
+                and ego_hp_ratio < float(self.config.sentry_respawn_heal_target_ratio)
+            )
+            ego_respawn_recovering = bool(
+                self.config.enable_sentry_respawn
                 and ego.alive
-                and (ego.hp / max(1.0, ego.max_hp)) < self.config.semantic_low_hp_override_ratio
-                and TacticalAction(self._last_ego_action)
-                in (TacticalAction.RETREAT_TO_SUPPLY, TacticalAction.SWITCH_POSTURE_DEFENSE)
-            ):
-                align_rew = 0.0
+                and (ego.weakened or ego.needs_supply_heal)
+            )
+            if not semantic_aligned and ego.alive:
+                if ego_respawn_recovering:
+                    align_rew = 0.0
+                elif (
+                    (
+                        (
+                            self.config.semantic_low_hp_override_ratio > 0.0
+                            and ego_hp_ratio < self.config.semantic_low_hp_override_ratio
+                        )
+                        or ego_in_supply_healing
+                    )
+                    and TacticalAction(self._last_ego_action)
+                    in (TacticalAction.RETREAT_TO_SUPPLY, TacticalAction.SWITCH_POSTURE_DEFENSE)
+                ):
+                    align_rew = 0.0
             reward += align_rew
 
             # Waypoint offset smoothness shaping (suppresses 2 Hz left-right jitter)
@@ -3804,7 +3832,12 @@ class RMUC2027SentryEnv:
                             r.respawn_invuln_remaining_s,
                             max(0.0, 10.0 - r.respawn_invuln_elapsed_s),
                         )
-            if r.needs_supply_heal and (not r.weakened) and r.hp >= 0.85 * r.max_hp:
+            heal_target_ratio = (
+                float(self.config.sentry_respawn_heal_target_ratio)
+                if r.role == "sentry"
+                else 0.85
+            )
+            if r.needs_supply_heal and (not r.weakened) and r.hp >= heal_target_ratio * r.max_hp:
                 r.needs_supply_heal = False
 
     def trigger_dart_hit(self, shooter_team: str, target_kind: str = "base_random_fixed") -> Dict[str, Any]:
@@ -4133,6 +4166,7 @@ class RMUC2027SentryEnv:
                     self.config.v9_aggressive_combat_reward
                     and rid == "blue_sentry"
                     and r.posture == SentryPosture.DEFENSE
+                    and (not r.needs_supply_heal)
                     and r.hp >= 0.60 * r.max_hp
                 ):
                     # Discourage turtling in DEFENSE posture while healthy near enemies
@@ -4358,30 +4392,49 @@ class RMUC2027SentryEnv:
             supply_dist = math.hypot(r.x - sx, r.y - sy)
             if r.role == "sentry":
                 if supply_dist < 2.2:
-                    heal_rate = 0.10 * r.max_hp  # RMUC 2027: 10% Max HP/s
-                    if (
-                        self.match_time_s + 1e-9 >= r.supply_cooldown_until_s
-                        and r.hp < r.max_hp
-                        and r.supply_heal_remaining > 0.0
-                    ):
-                        heal_amt = min(heal_rate * dt, r.max_hp - r.hp, r.supply_heal_remaining)
-                        r.hp = min(r.max_hp, r.hp + heal_amt)
-                        r.supply_heal_remaining = max(0.0, r.supply_heal_remaining - heal_amt)
-                        if r.supply_heal_remaining <= 1e-9 or r.hp >= r.max_hp - 1e-9:
-                            r.supply_cooldown_until_s = (
-                                self.match_time_s + self.config.supply_heal_cooldown_s
-                            )
-                            r.supply_heal_remaining = self.config.supply_heal_cap_per_visit
-                    if (not enable_gold) and r.ammo < r.max_ammo:
-                        r.ammo = min(r.max_ammo, r.ammo + max(1, int(40 * dt)))
+                    if self.config.enable_official_sentry_supply_heal:
+                        # RMUC 2027 §5.3.1: continuous 10% Max HP/s (25%/s after 4:00 when out of combat >= 6s)
+                        post_4m_ooc = (
+                            self.match_time_s >= 240.0
+                            and (self.match_time_s - r.last_damaged_time_s) >= 6.0
+                        )
+                        heal_rate = (0.25 if post_4m_ooc else 0.10) * r.max_hp
+                        r.hp = min(r.max_hp, r.hp + heal_rate * dt)
+                        if (not enable_gold) and r.ammo < r.max_ammo:
+                            r.ammo = min(r.max_ammo, r.ammo + max(1, int(40 * dt)))
 
-                    if rid == "blue_sentry":
-                        hp_ratio = r.hp / max(1.0, r.max_hp)
-                        on_cooldown = (self.match_time_s + 1e-9) < r.supply_cooldown_until_s
-                        if hp_ratio > 0.80 or (on_cooldown and hp_ratio > 0.50):
-                            self._step_supply_camp_penalty += (
-                                self.config.supply_camp_penalty_per_s * dt
-                            )
+                        if rid == "blue_sentry":
+                            hp_ratio = r.hp / max(1.0, r.max_hp)
+                            # Only penalize camping in Supply once already full (>=95% HP); never penalize healing.
+                            if hp_ratio >= 0.95 and (not r.weakened) and (not r.needs_supply_heal):
+                                self._step_supply_camp_penalty += (
+                                    self.config.supply_camp_penalty_per_s * dt
+                                )
+                    else:
+                        heal_rate = 0.10 * r.max_hp  # RMUC 2027: 10% Max HP/s
+                        if (
+                            self.match_time_s + 1e-9 >= r.supply_cooldown_until_s
+                            and r.hp < r.max_hp
+                            and r.supply_heal_remaining > 0.0
+                        ):
+                            heal_amt = min(heal_rate * dt, r.max_hp - r.hp, r.supply_heal_remaining)
+                            r.hp = min(r.max_hp, r.hp + heal_amt)
+                            r.supply_heal_remaining = max(0.0, r.supply_heal_remaining - heal_amt)
+                            if r.supply_heal_remaining <= 1e-9 or r.hp >= r.max_hp - 1e-9:
+                                r.supply_cooldown_until_s = (
+                                    self.match_time_s + self.config.supply_heal_cooldown_s
+                                )
+                                r.supply_heal_remaining = self.config.supply_heal_cap_per_visit
+                        if (not enable_gold) and r.ammo < r.max_ammo:
+                            r.ammo = min(r.max_ammo, r.ammo + max(1, int(40 * dt)))
+
+                        if rid == "blue_sentry":
+                            hp_ratio = r.hp / max(1.0, r.max_hp)
+                            on_cooldown = (self.match_time_s + 1e-9) < r.supply_cooldown_until_s
+                            if hp_ratio > 0.80 or (on_cooldown and hp_ratio > 0.50):
+                                self._step_supply_camp_penalty += (
+                                    self.config.supply_camp_penalty_per_s * dt
+                                )
             elif supply_dist < 2.0:
                 # §5.3.1: 10% Max HP/s (25%/s after 4:00 when out of combat >= 6s)
                 post_4m_ooc = (
