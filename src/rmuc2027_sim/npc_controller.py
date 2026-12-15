@@ -1312,8 +1312,20 @@ class SquadNPCController:
                     hp_ratio < 0.80 and any((ex - he.x) ** 2 + (ey - he.y) ** 2 <= 30.25 for _, ex, ey in known_enemies)
                 )
                 if pressured:
-                    spot_idx = 2 if can_climb_b3 else (1 - spot_idx)
-                    env.team_heavy_lob_spot_idx[self.team] = spot_idx
+                    if can_climb_b3:
+                        spot_idx = 2
+                        env.team_heavy_lob_spot_idx[self.team] = 2
+                    elif t >= st.commit_until_s:
+                        # Flat-only Heavy cannot climb B3/R3: only switch between B1/B2 once commit expires
+                        # and only if the alternate spot is genuinely farther from known enemies (no A->B->A ping-pong).
+                        alt_idx = 1 - spot_idx
+                        cur_xy = spots[spot_idx]
+                        alt_xy = spots[alt_idx]
+                        d_cur = min((math.hypot(ex - cur_xy[0], ey - cur_xy[1]) for _, ex, ey in known_enemies), default=99.0)
+                        d_alt = min((math.hypot(ex - alt_xy[0], ey - alt_xy[1]) for _, ex, ey in known_enemies), default=99.0)
+                        if d_alt > d_cur + 2.0:
+                            spot_idx = alt_idx
+                            env.team_heavy_lob_spot_idx[self.team] = alt_idx
 
             # Detour to own supply (or B3/R3 if stair-capable) when at B1/B2 with 0 ammo while replenishable
             stay_restock = (st.intent == "heavy_restock_42mm") and (he.ammo < 8) and (pending_42 == 0) and can_buy_42

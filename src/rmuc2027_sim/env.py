@@ -3534,8 +3534,9 @@ class RMUC2027SentryEnv:
                 spot_idx = 0
                 self.team_heavy_lob_spot_idx[team] = 0
             if spot_idx in (0, 1) and he.hp < 0.65 * he.max_hp:
-                spot_idx = 2 if can_climb_b3 else (1 - spot_idx)
-                self.team_heavy_lob_spot_idx[team] = spot_idx
+                if can_climb_b3:
+                    spot_idx = 2
+                    self.team_heavy_lob_spot_idx[team] = 2
             spots = _heavy_lob_spots(self.arena, team)
             return spots[spot_idx % len(spots)]
 
