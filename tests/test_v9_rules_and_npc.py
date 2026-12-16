@@ -489,7 +489,8 @@ def test_v9_section_573_dart_blindness_debuff_both_teams() -> None:
         assert env.team_dart_blind_remaining_s[victim] == pytest.approx(10.0)
         assert env.team_outpost_buff_disabled_s[victim] == pytest.approx(30.0)
         outpost_hp_after = env.red_outpost_hp if victim == "red" else env.blue_outpost_hp
-        assert outpost_hp_after == pytest.approx(outpost_hp_before - 200.0)
+        # Table 5-2: Dart outpost hit deals 1000 damage (destroys 1000 HP outpost)
+        assert outpost_hp_after == pytest.approx(max(0.0, outpost_hp_before - 1000.0))
 
         env._update_dart_system(10.0)
         assert env.team_dart_blind_remaining_s[victim] == pytest.approx(0.0)
@@ -1184,7 +1185,8 @@ def test_v9_heavy_no_fire_before_barrel_no_unbloomed_base_flat_attack_and_exact_
     assert dev["target_id"] == "red_base"
     dart_launch = _semantic_anchor(env.arena, "dart_launch", "blue")
     assert dev["from"] == pytest.approx(dart_launch, abs=1e-4)
-    assert dev["dmg"] == pytest.approx(200.0)
+    # Table 5-2: base_random_fixed dart deals 300 damage
+    assert dev["dmg"] == pytest.approx(300.0)
 
 
 def test_v9_section_5645_terrain_leap_buffs_upgrade_death_clear_and_ppo_reward(cad_arena) -> None:
@@ -1801,3 +1803,110 @@ def test_heavy_lob_mode_a_no_robot_shooting_and_42mm_shield(cad_arena) -> None:
     # After 4s idle -> 42mm shielded (§5.1.1)
     env.match_time_s += 4.1
     assert env.is_42mm_damage_shielded("blue") is True
+
+
+def test_radar_vulnerability_marking_and_double_vuln(cad_arena) -> None:
+    """§5.7.4 Table 5-29/5-30: P in [100,120)->15%, [120,150]->20%, Double Vuln 2x for 30s (max 2), respawn keeps P."""
+    env = _fresh_v9_env(cad_arena, seed=2040)
+    rs = env.robots["red_standard"]
+    rs.radar_mark_p = 99.0
+    assert env.radar_vulnerability_for(rs) == pytest.approx(0.0)
+    rs.radar_mark_p = 105.0
+    assert env.radar_vulnerability_for(rs) == pytest.approx(0.15)
+    rs.radar_mark_p = 130.0
+    assert env.radar_vulnerability_for(rs) == pytest.approx(0.20)
+    _, dmg_mult, _ = env._robot_combat_modifiers(rs)
+    assert dmg_mult == pytest.approx(1.20)
+
+    # Trigger Double Vulnerability for blue -> red takes 2x (40%) vulnerability for 30s
+    env.team_radar_double_vuln_chances["blue"] = 1
+    assert env.trigger_radar_double_vuln("blue") is True
+    assert env.radar_vulnerability_for(rs) == pytest.approx(0.40)
+    _, dmg_mult2, _ = env._robot_combat_modifiers(rs)
+    assert dmg_mult2 == pytest.approx(1.40)
+    env._update_radar_marking(30.5)
+    assert env.team_radar_double_vuln_remaining_s["blue"] == pytest.approx(0.0)
+    assert env.radar_vulnerability_for(rs) == pytest.approx(0.20)
+
+    # Respawn preserves radar_mark_p and resets radar_mark_x to 0
+    rs.radar_mark_p = 125.0
+    rs.radar_mark_x = 5.0
+    rs.alive = False
+    rs.hp = 0.0
+    env.team_gold["red"] = 1000.0
+    assert env.try_buyback_respawn(rs) is True
+    assert rs.radar_mark_p == pytest.approx(125.0)
+    assert rs.radar_mark_x == pytest.approx(0.0)
+
+
+def test_remote_heal_cost_delay_logistics_and_death_cancel(cad_arena) -> None:
+    """§5.3.1 & Table 5-7 & Table 5-19: Remote heal costs 50+ceil(t/60*20), +60% MaxHP*λ after 6s, death cancels."""
+    env = _fresh_v9_env(cad_arena, seed=2041)
+    std = env.robots["blue_standard"]
+    env.match_time_s = 120.0  # cost = 50 + ceil(2*20) = 90
+    assert env.remote_heal_cost() == pytest.approx(90.0)
+    env.blue_base_hp = 5000.0  # λ = 0.75
+    env.team_gold["blue"] = 300.0
+    std.hp = 50.0
+    std.last_damaged_time_s = 110.0  # OOC 10s >= 6s
+    assert env.try_remote_heal(std) is True
+    assert env.team_gold["blue"] == pytest.approx(210.0)
+    assert std.pending_remote_heal_eta_s == pytest.approx(126.0)
+
+    env.match_time_s = 126.1
+    env._update_gold_economy(0.1)
+    assert std.pending_remote_heal_eta_s == pytest.approx(-1.0)
+    assert std.hp == pytest.approx(50.0 + 0.60 * std.max_hp * 0.75)
+
+    # Death cancels pending remote heal with NO gold refund
+    std.hp = 50.0
+    std.last_damaged_time_s = 110.0
+    gold_before = env.team_gold["blue"]
+    cost2 = env.remote_heal_cost()
+    assert env.try_remote_heal(std) is True
+    std.alive = False
+    env._update_gold_economy(0.1)
+    assert std.pending_remote_heal_eta_s == pytest.approx(-1.0)
+    assert env.team_gold["blue"] == pytest.approx(gold_before - cost2)
+
+
+def test_buyback_instant_respawn_cost_and_bar_penalty(cad_arena) -> None:
+    """§5.3.2 & Table 5-7: Buyback gives 100% HP, 3s weakened+invuln, +20s penalty on next free respawn bar."""
+    env = _fresh_v9_env(cad_arena, seed=2042)
+    std = env.robots["blue_standard"]
+    std.level = 5
+    env.match_time_s = 125.0  # ceil(125/60)=3 -> 3*80 + 5*20 = 340 Gold
+    assert env.buyback_cost(std) == pytest.approx(340.0)
+    env.team_gold["blue"] = 500.0
+    std.alive = False
+    std.hp = 0.0
+    assert env.try_buyback_respawn(std) is True
+    assert env.team_gold["blue"] == pytest.approx(160.0)
+    assert std.alive is True
+    assert std.hp == pytest.approx(std.max_hp)
+    assert std.weakened is True
+    assert std.respawn_invuln_remaining_s == pytest.approx(3.0)
+    assert std.respawn_power_boost_s == pytest.approx(4.0)
+    assert std.buyback_count == 1
+    # After 3s, both invuln and weakened clear automatically
+    env._update_teammate_respawn(3.1)
+    assert std.respawn_invuln_remaining_s == pytest.approx(0.0)
+    assert std.weakened is False
+    # Next death adds +20 * buyback_count to free respawn bar
+    env.match_time_s = 200.0  # round(10 + 20) + 20*1 = 50
+    env._begin_non_sentry_respawn(std)
+    assert std.respawn_required_s == pytest.approx(50.0)
+
+
+def test_table_5_2_official_dart_damage_values(cad_arena) -> None:
+    """Table 5-2: Dart damage = 1000 outpost, 200/300/800/1250 base (fixed/random_fixed/random_moving/end_moving)."""
+    env = _fresh_v9_env(cad_arena, seed=2043)
+    b0 = env.red_base_hp
+    env.trigger_dart_hit("blue", "base_fixed")
+    assert env.red_base_hp == pytest.approx(b0 - 200.0)
+    env.trigger_dart_hit("blue", "base_random_fixed")
+    assert env.red_base_hp == pytest.approx(b0 - 500.0)
+    env.trigger_dart_hit("blue", "base_random_moving")
+    assert env.red_base_hp == pytest.approx(b0 - 1300.0)
+    env.trigger_dart_hit("blue", "base_end_moving")
+    assert env.red_base_hp == pytest.approx(b0 - 2550.0)

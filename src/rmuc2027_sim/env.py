@@ -821,6 +821,12 @@ class RobotState:
     # §5.1.1 / §5.4.2: 42mm firing & death timestamps for 42mm damage shielding
     last_42mm_fire_time_s: float = -1e9
     death_time_s: float = -1e9
+    # §5.3.1 / §5.3.2: Pending remote HP exchange (6s delay) & cumulative buyback count
+    pending_remote_heal_eta_s: float = -1.0
+    buyback_count: int = 0
+    # §5.7.4: Radar marking progress P in [0, 150] (preserved on respawn) & step increment x (reset on respawn)
+    radar_mark_p: float = 0.0
+    radar_mark_x: float = 0.0
 
 
 class RMUC2027SentryEnv:
@@ -1052,6 +1058,13 @@ class RMUC2027SentryEnv:
         # §5.6.1 Outpost rebuild owner & rotating armor state per pedestal ("blue_outpost_pos" / "red_outpost_pos")
         self.outpost_owner: Dict[str, str] = {"blue_outpost_pos": "blue", "red_outpost_pos": "red"}
         self.outpost_spinning: Dict[str, bool] = {"blue_outpost_pos": True, "red_outpost_pos": True}
+        # §5.7.4 Radar vulnerability marking & Double Vulnerability state
+        self.team_radar_vuln_accum_s: Dict[str, float] = {"blue": 0.0, "red": 0.0}
+        self.team_radar_double_vuln_chances: Dict[str, int] = {"blue": 0, "red": 0}
+        self.team_radar_double_vuln_used: Dict[str, int] = {"blue": 0, "red": 0}
+        self.team_radar_double_vuln_remaining_s: Dict[str, float] = {"blue": 0.0, "red": 0.0}
+        self._radar_tick_accum_s: float = 0.0
+        self._radar_rng: np.random.Generator = np.random.default_rng(self._base_seed)
         self.blue_control_score: float = 0.0
         self.red_control_score: float = 0.0
 
@@ -1305,6 +1318,12 @@ class RMUC2027SentryEnv:
             "blue_outpost_pos": True,
             "red_outpost_pos": True,
         }
+        self.team_radar_vuln_accum_s = {"blue": 0.0, "red": 0.0}
+        self.team_radar_double_vuln_chances = {"blue": 0, "red": 0}
+        self.team_radar_double_vuln_used = {"blue": 0, "red": 0}
+        self.team_radar_double_vuln_remaining_s = {"blue": 0.0, "red": 0.0}
+        self._radar_tick_accum_s = 0.0
+        self._radar_rng = np.random.default_rng(np.random.SeedSequence([self._base_seed, 9274]))
         self.blue_control_score = 0.0
         self.red_control_score = 0.0
         self.max_base_hp_deficit = {"blue": 0.0, "red": 0.0}
@@ -3273,6 +3292,11 @@ class RMUC2027SentryEnv:
             if robot.terrain_leap_cool_remaining_s > 0.0 and robot.terrain_leap_cool_mult > 1.0:
                 mult_cool = max(mult_cool, float(robot.terrain_leap_cool_mult))
 
+        # §5.7.4 Radar Vulnerability Marking (15%/20%, doubled to 30%/40% during Double Vulnerability)
+        radar_vuln = self.radar_vulnerability_for(robot)
+        if radar_vuln > 0.0:
+            vuln_buff = max(vuln_buff, radar_vuln)
+
         dmg_taken_mult = max(0.01, 1.0 - def_buff + vuln_buff)
         cooling_rate = max(robot.cooling_per_s * mult_cool, robot.cooling_per_s + add_cool) * posture_cool_penalty
         return atk_mult, dmg_taken_mult, cooling_rate
@@ -3532,16 +3556,22 @@ class RMUC2027SentryEnv:
         for rid in self._robot_order:
             r = self.robots[rid]
             if not r.alive:
-                # §5.4.2: Dying before remote ammo arrives cancels order without refund
+                # §5.4.2 / §5.3.1: Dying before remote ammo/heal arrives cancels order without refund
                 r.pending_remote_ammo = 0
                 r.pending_remote_ammo_eta_s = -1.0
+                r.pending_remote_heal_eta_s = -1.0
                 continue
 
-            # 3) Complete pending remote ammo delivery after 6s delay
+            # 3) Complete pending remote ammo & remote HP delivery after 6s delay
             if r.pending_remote_ammo > 0 and self.match_time_s >= r.pending_remote_ammo_eta_s:
                 r.ammo = min(r.max_ammo, r.ammo + r.pending_remote_ammo)
                 r.pending_remote_ammo = 0
                 r.pending_remote_ammo_eta_s = -1.0
+            if r.pending_remote_heal_eta_s >= 0.0 and self.match_time_s >= r.pending_remote_heal_eta_s:
+                # §5.3.1 & Table 5-19: +60% Max HP * logistics factor λ (clamped to Max HP)
+                heal_gain = 0.60 * r.max_hp * self._logistics_factor(r.team)
+                r.hp = min(r.max_hp, r.hp + heal_gain)
+                r.pending_remote_heal_eta_s = -1.0
 
             team = r.team
             sx, sy = lm[team]["supply"]
@@ -3624,6 +3654,154 @@ class RMUC2027SentryEnv:
                         self.team_17mm_bought[team] += 100
                         r.pending_remote_ammo = 100
                         r.pending_remote_ammo_eta_s = self.match_time_s + self.config.remote_ammo_delay_s
+
+            # 7) §5.3.1 Remote Gold -> HP exchange when out of combat >= 6s (6s delay, +60% Max HP * λ)
+            if (
+                (not in_supply)
+                and r.pending_remote_heal_eta_s < 0.0
+                and r.hp < 0.50 * r.max_hp
+                and (self.match_time_s - r.last_damaged_time_s) >= 6.0
+                and self.team_gold[team] >= self.remote_heal_cost() + 180.0
+            ):
+                self.try_remote_heal(r)
+
+    def remote_heal_cost(self) -> float:
+        """§5.4.1 Table 5-7: Remote HP exchange cost = 50 + ceil((elapsed_s / 60) * 20) Gold."""
+        return 50.0 + float(math.ceil((max(0.0, self.match_time_s) / 60.0) * 20.0))
+
+    def buyback_cost(self, robot: RobotState) -> float:
+        """§5.4.1 Table 5-7: Instant respawn (buyback) cost = ceil(elapsed_s / 60) * 80 + robot_level * 20 Gold."""
+        lv = 1 if robot.role == "sentry" else max(1, int(robot.level))
+        return float(math.ceil(max(1e-6, self.match_time_s) / 60.0) * 80 + lv * 20)
+
+    def try_remote_heal(self, robot: RobotState) -> bool:
+        """§5.3.1 Schedule a 6s-delayed remote HP exchange (+60% Max HP * λ) if OOC >= 6s and gold suffices."""
+        if (
+            not self.config.enable_gold_economy
+            or not robot.alive
+            or robot.pending_remote_heal_eta_s >= 0.0
+            or (self.match_time_s - robot.last_damaged_time_s) < 6.0
+        ):
+            return False
+        cost = self.remote_heal_cost()
+        if self.team_gold.get(robot.team, 0.0) < cost:
+            return False
+        self.team_gold[robot.team] -= cost
+        robot.pending_remote_heal_eta_s = self.match_time_s + 6.0
+        return True
+
+    def try_buyback_respawn(self, robot: RobotState) -> bool:
+        """§5.3.2 & Table 5-7: Spend Gold for instant respawn (100% HP, 3s weakened+invuln, 4s 2x power<=200W)."""
+        if not self.config.enable_gold_economy or robot.alive:
+            return False
+        cost = self.buyback_cost(robot)
+        if self.team_gold.get(robot.team, 0.0) < cost:
+            return False
+        self.team_gold[robot.team] -= cost
+        robot.alive = True
+        robot.hp = float(robot.max_hp)
+        robot.heat = 0.0
+        robot.weakened = True
+        robot.needs_supply_heal = False
+        robot.respawn_invuln_remaining_s = 3.0
+        robot.respawn_invuln_elapsed_s = 0.0
+        robot.respawn_progress_s = 0.0
+        robot.respawn_required_s = 0.0
+        robot.buyback_count += 1
+        robot.respawn_count += 1
+        robot.respawn_power_boost_s = 4.0
+        robot.radar_mark_x = 0.0  # §5.7.4: P preserved on respawn, x reset to 0
+        robot.is_spinning = False
+        robot.waypoints = []
+        return True
+
+    def radar_vulnerability_for(self, robot: RobotState) -> float:
+        """§5.7.4 Table 5-30: Return radar vulnerability bonus (0.15/0.20, doubled to 0.30/0.40 when active)."""
+        p = float(robot.radar_mark_p)
+        if p < 100.0:
+            return 0.0
+        base = 0.20 if p >= 120.0 else 0.15
+        enemy_team = "red" if robot.team == "blue" else "blue"
+        if self.team_radar_double_vuln_remaining_s.get(enemy_team, 0.0) > 0.0:
+            return base * 2.0
+        return base
+
+    def trigger_radar_double_vuln(self, team: str) -> bool:
+        """§5.7.4 Consume 1 Double Vulnerability chance (max 2/match) for 30s of 2x radar vulnerability."""
+        if (
+            self.team_radar_double_vuln_chances.get(team, 0) <= 0
+            or self.team_radar_double_vuln_used.get(team, 0) >= 2
+            or self.team_radar_double_vuln_remaining_s.get(team, 0.0) > 0.0
+        ):
+            return False
+        self.team_radar_double_vuln_chances[team] -= 1
+        self.team_radar_double_vuln_used[team] += 1
+        self.team_radar_double_vuln_remaining_s[team] = 30.0
+        return True
+
+    def _update_radar_marking(self, dt: float) -> None:
+        """§5.7.4 Table 5-29/5-30: 5 Hz radar tracking, vulnerability progress P in [0,150] & Double Vulnerability."""
+        if not self.config.enable_dart_blindness:
+            return
+        for team in ("blue", "red"):
+            if self.team_radar_double_vuln_remaining_s[team] > 0.0:
+                self.team_radar_double_vuln_remaining_s[team] = max(
+                    0.0, self.team_radar_double_vuln_remaining_s[team] - dt
+                )
+        self._radar_tick_accum_s += dt
+        if self._radar_tick_accum_s < 0.2 - 1e-9:
+            return
+        ticks = int(self._radar_tick_accum_s // 0.2)
+        self._radar_tick_accum_s -= 0.2 * ticks
+        tick_dt = 0.2 * ticks
+        cad_arena = self.arena if isinstance(self.arena, ArenaMap25D) else None
+
+        for team in ("blue", "red"):
+            enemy = "red" if team == "blue" else "blue"
+            has_radar = self.team_has_radar_comms.get(team, True)
+            any_enemy_vuln = False
+            any_enemy_in_combat = False
+            for rid in self._robot_order:
+                r = self.robots[rid]
+                if r.team != enemy:
+                    continue
+                if not r.alive:
+                    continue
+                for _ in range(ticks):
+                    if not has_radar:
+                        # Data interruption -> error decay
+                        r.radar_mark_x = (r.radar_mark_x - 0.8) if r.radar_mark_x < 0.0 else -0.8
+                    else:
+                        in_tunnel = bool(cad_arena is not None and cad_arena.is_in_tunnel(r.x, r.y))
+                        if in_tunnel:
+                            # Roofed tunnel occludes overhead radar camera
+                            r.radar_mark_x = (r.radar_mark_x - 0.8) if r.radar_mark_x < 0.0 else -0.8
+                        else:
+                            u = float(self._radar_rng.random())
+                            if u < 0.72:
+                                r.radar_mark_x = (r.radar_mark_x + 1.0) if r.radar_mark_x > 0.0 else 1.0
+                            elif u < 0.90:
+                                r.radar_mark_x = (r.radar_mark_x + 0.5) if r.radar_mark_x > 0.0 else 0.5
+                            else:
+                                r.radar_mark_x = (r.radar_mark_x - 0.8) if r.radar_mark_x < 0.0 else -0.8
+                    r.radar_mark_p = float(min(150.0, max(0.0, r.radar_mark_p + r.radar_mark_x)))
+                if r.radar_mark_p >= 100.0:
+                    any_enemy_vuln = True
+                    if (self.match_time_s - r.last_damaged_time_s) <= 4.0:
+                        any_enemy_in_combat = True
+            if any_enemy_vuln:
+                self.team_radar_vuln_accum_s[team] += tick_dt
+                total_earned = min(2, int(self.team_radar_vuln_accum_s[team] // 60.0))
+                already_granted = self.team_radar_double_vuln_used[team] + self.team_radar_double_vuln_chances[team]
+                if total_earned > already_granted:
+                    self.team_radar_double_vuln_chances[team] += total_earned - already_granted
+            # Auto-trigger Double Vulnerability when earned & enemies are actively fighting
+            if (
+                self.team_radar_double_vuln_chances[team] > 0
+                and self.team_radar_double_vuln_remaining_s[team] <= 0.0
+                and (any_enemy_in_combat or self.team_radar_double_vuln_chances[team] >= 2)
+            ):
+                self.trigger_radar_double_vuln(team)
 
     def _update_large_rune(self, dt: float) -> None:
         """RMUC 2027 §5.6.3 Large Power Rune (unlocks at 3:00, 4:15, 5:30; Table 5-22/5-23 buffs)."""
@@ -3961,7 +4139,8 @@ class RMUC2027SentryEnv:
         r.respawn_invuln_remaining_s = 0.0
         r.respawn_invuln_elapsed_s = 0.0
         r.respawn_progress_s = 0.0
-        r.respawn_required_s = float(round(10.0 + self.match_time_s / 10.0))
+        # §5.3.2: required bar = round(10 + elapsed/10) + 20 * cumulative_buybacks
+        r.respawn_required_s = float(round(10.0 + self.match_time_s / 10.0) + 20 * r.buyback_count)
         r.death_time_s = self.match_time_s
 
     def _update_teammate_respawn(self, dt: float) -> None:
@@ -3985,6 +4164,16 @@ class RMUC2027SentryEnv:
             if not r.alive:
                 if r.respawn_required_s <= 0.0:
                     self._begin_non_sentry_respawn(r)
+                # §5.3.2 Autonomous late-game buyback for key teammates when gold is plentiful & bar is long
+                if (
+                    self.config.enable_gold_economy
+                    and r.role != "sentry"
+                    and (self.match_time_s >= 180.0 or own_base_hp < 6000.0)
+                    and (r.respawn_required_s - r.respawn_progress_s) >= 15.0
+                    and self.team_gold.get(team, 0.0) >= self.buyback_cost(r) + 250.0
+                ):
+                    if self.try_buyback_respawn(r):
+                        continue
                 rate = 4.0 if (in_supply or own_base_hp < 4000.0) else 1.0
                 # §5.6.1 Table 5-19: Logistics factor λ slows respawn bar (required time = x / λ)
                 lam = self._logistics_factor(team)
@@ -4001,6 +4190,7 @@ class RMUC2027SentryEnv:
                     r.respawn_required_s = 0.0
                     r.respawn_count += 1
                     r.respawn_power_boost_s = 4.0
+                    r.radar_mark_x = 0.0  # §5.7.4: P preserved on respawn, x reset to 0
                     r.is_spinning = False
                     r.waypoints = []
                     if r.role == "sentry":
@@ -4013,6 +4203,9 @@ class RMUC2027SentryEnv:
             if r.respawn_invuln_remaining_s > 0.0:
                 r.respawn_invuln_elapsed_s += dt
                 r.respawn_invuln_remaining_s = max(0.0, r.respawn_invuln_remaining_s - dt)
+                # §5.3.2 Buyback: 3s weakened & invulnerability expire together if not already cleared at a buff zone
+                if r.weakened and (not r.needs_supply_heal) and r.respawn_invuln_remaining_s <= 0.0:
+                    r.weakened = False
             if r.weakened:
                 in_base = (
                     self.team_base_buff_disabled_s.get(team, 0.0) <= 0.0
@@ -4062,10 +4255,18 @@ class RMUC2027SentryEnv:
         ):
             eff_kind = "base_fixed"
 
-        # Apply structural damage (200 nominal per dart) & record authoritative hit event
+        # Apply official Table 5-2 dart structural damage & record authoritative hit event
+        dart_dmg_tbl = {
+            "outpost": 1000.0,
+            "base_fixed": 200.0,
+            "base_random_fixed": 300.0,
+            "base_random_moving": 800.0,
+            "base_end_moving": 1250.0,
+        }
+        dart_raw_dmg = float(dart_dmg_tbl.get(eff_kind, 200.0))
         dart_from = _semantic_anchor(self.arena, "dart_launch", shooter_team)
         if eff_kind == "outpost":
-            applied_dart = self.apply_outpost_damage(victim, 200.0)
+            applied_dart = self.apply_outpost_damage(victim, dart_raw_dmg)
             self.team_outpost_buff_disabled_s[victim] = 30.0
             if applied_dart > 0.0:
                 tx, ty = _objective_physical_center(self.arena, "outpost", victim)
@@ -4082,7 +4283,7 @@ class RMUC2027SentryEnv:
                     }
                 )
         else:
-            applied_dart = self.apply_base_damage(victim, 200.0, ignore_defense=True)
+            applied_dart = self.apply_base_damage(victim, dart_raw_dmg, ignore_defense=True)
             self.team_base_buff_disabled_s[victim] = 30.0
             if applied_dart > 0.0:
                 tx, ty = _objective_physical_center(self.arena, "base", victim)
@@ -4942,6 +5143,7 @@ class RMUC2027SentryEnv:
             self._update_teammate_respawn(dt)
         if self.config.enable_dart_blindness:
             self._update_dart_system(dt)
+            self._update_radar_marking(dt)
 
     def _opening_rune_point(self, team: str) -> Tuple[float, float]:
         """Point below central highland behind B2/R2 lobbing spots where infantry channels small/large rune (Option B)."""
