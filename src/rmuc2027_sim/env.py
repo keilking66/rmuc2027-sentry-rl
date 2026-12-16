@@ -31,7 +31,7 @@ from .semantic_queue import (
     encode_semantic_pair,
 )
 
-DEFAULT_ARENA_NPZ = Path("/home/zwz666/rmuc2027_sentry_rl/assets/rmuc2027/arena_25d_v1.npz")
+DEFAULT_ARENA_NPZ = Path(__file__).resolve().parents[2] / "assets" / "rmuc2027" / "arena_25d_v1.npz"
 
 # Module-level cache for loaded ArenaMap25D (landmark & A* caches live on arena.__dict__ to avoid id() leak/aliasing)
 _DEFAULT_ARENA_CACHE: Optional[ArenaMap25D] = None
@@ -507,7 +507,9 @@ class MatchConfig:
     sentry_step_limit_m: float = 0.06
     red_sentry_step_limit_m: float = 0.40
     red_sentry_step_probability: float = 0.50
+    red_sentry_bumpy_probability: float = 0.10
     sentry_block_all_stairs: bool = False
+    sentry_block_bumpy_road: bool = False
     red_sentry_forbid_tunnels_when_climbing: bool = False
     non_sentry_step_limit_m: Optional[float] = None
     enable_central_stairs_nav: bool = False
@@ -674,13 +676,15 @@ class MatchConfig:
             enable_robot_collision=True,
             enable_central_stairs_nav=True,
             enable_terrain_leap_buffs=True,
-            # Our sentry cannot climb ANY stairs (tunnels + continuous ramps only).
-            # Enemy sentry: 10% teams can climb stairs (1-step & 2-step) but CANNOT use tunnels;
-            # remaining 90% can ONLY use tunnels and CANNOT climb any stairs.
+            # Our sentry cannot climb ANY stairs and is forbidden from §4.4.1 Bumpy Road (tunnels + continuous ramps only).
+            # Enemy sentry: 10% stairs_only (no tunnels, no bumpy road), 10% bumpy_only (bumpy road + ramps;
+            # no tunnels, no stairs), 80% tunnel_only (no stairs, no bumpy road).
             sentry_step_limit_m=0.06,
             red_sentry_step_limit_m=0.23,
             red_sentry_step_probability=0.10,
+            red_sentry_bumpy_probability=0.10,
             sentry_block_all_stairs=True,
+            sentry_block_bumpy_road=True,
             red_sentry_forbid_tunnels_when_climbing=True,
             non_sentry_step_limit_m=None,
             heavy_lob_probability=0.70,
@@ -886,6 +890,19 @@ class RMUC2027SentryEnv:
             if (self.config.enable_capability_profiles and isinstance(self.arena, ArenaMap25D))
             else self.arena
         )
+        # Sentry-specific bumpy-road-masked views: our sentry (blue) and non-bumpy enemy sentries
+        # (80% tunnel_only, 10% stairs_only) are forbidden from §4.4.1 Bumpy Road, while enemy 10%
+        # bumpy_only sentries use _flat_only_arena (bumpy road open, tunnels & stairs blocked).
+        self._sentry_no_stairs_no_bumpy_arena: ArenaLike = (
+            self._sentry_no_stairs_arena.with_bumpy_road_blocked()
+            if (self.config.sentry_block_bumpy_road and isinstance(self._sentry_no_stairs_arena, ArenaMap25D))
+            else self._sentry_no_stairs_arena
+        )
+        self._sentry_no_tunnels_no_bumpy_arena: ArenaLike = (
+            self._sentry_no_tunnels_arena.with_bumpy_road_blocked()
+            if (self.config.sentry_block_bumpy_road and isinstance(self._sentry_no_tunnels_arena, ArenaMap25D))
+            else self._sentry_no_tunnels_arena
+        )
         # Per-team nav arenas that mask out enemy R57 Assembly Restricted Zone so A* naturally
         # routes around it instead of deadlocking at the restricted zone boundary.
         self._team_nav_arena: Dict[str, ArenaLike] = {"blue": self.arena, "red": self.arena}
@@ -908,6 +925,14 @@ class RMUC2027SentryEnv:
         self._team_sentry_no_tunnels_nav_arena: Dict[str, ArenaLike] = {
             "blue": self._sentry_no_tunnels_arena,
             "red": self._sentry_no_tunnels_arena,
+        }
+        self._team_sentry_no_stairs_no_bumpy_nav_arena: Dict[str, ArenaLike] = {
+            "blue": self._sentry_no_stairs_no_bumpy_arena,
+            "red": self._sentry_no_stairs_no_bumpy_arena,
+        }
+        self._team_sentry_no_tunnels_no_bumpy_nav_arena: Dict[str, ArenaLike] = {
+            "blue": self._sentry_no_tunnels_no_bumpy_arena,
+            "red": self._sentry_no_tunnels_no_bumpy_arena,
         }
         if self.config.enable_assembly_restricted_zone and isinstance(self.arena, ArenaMap25D):
             r_mask = float(self.config.restricted_assembly_radius_m) + 0.08
@@ -933,6 +958,14 @@ class RMUC2027SentryEnv:
                     )
                 if isinstance(self._sentry_no_tunnels_arena, ArenaMap25D):
                     self._team_sentry_no_tunnels_nav_arena[team] = self._sentry_no_tunnels_arena.with_restricted_circle(
+                        ax, ay, r_mask
+                    )
+                if isinstance(self._sentry_no_stairs_no_bumpy_arena, ArenaMap25D):
+                    self._team_sentry_no_stairs_no_bumpy_nav_arena[team] = self._sentry_no_stairs_no_bumpy_arena.with_restricted_circle(
+                        ax, ay, r_mask
+                    )
+                if isinstance(self._sentry_no_tunnels_no_bumpy_arena, ArenaMap25D):
+                    self._team_sentry_no_tunnels_no_bumpy_nav_arena[team] = self._sentry_no_tunnels_no_bumpy_arena.with_restricted_circle(
                         ax, ay, r_mask
                     )
         self.match_capability_profile: Optional[MatchCapabilityProfile] = None
@@ -1071,6 +1104,7 @@ class RMUC2027SentryEnv:
                 domain_randomization=self.config.domain_randomization,
                 enable_second_infantry=self.config.enable_second_infantry,
                 enemy_sentry_stairs_prob_override=self.config.red_sentry_step_probability,
+                enemy_sentry_bumpy_prob_override=self.config.red_sentry_bumpy_probability,
                 heavy_lob_prob_override=self.config.heavy_lob_probability,
                 blue_archetype_override=self.config.npc_archetype_blue,
                 red_archetype_override=self.config.npc_archetype_red,
@@ -1737,7 +1771,7 @@ class RMUC2027SentryEnv:
         return (cx, cy)
 
     def _robot_active_terrain_mode(self, robot: RobotState) -> str:
-        """Return effective terrain traversal mode ('tunnel_only' | 'stairs_only' | 'all_terrain') for a robot."""
+        """Return effective terrain traversal mode ('tunnel_only' | 'stairs_only' | 'bumpy_only' | 'flat_only' | 'all_terrain')."""
         if not self.config.enable_capability_profiles:
             if robot.role == "sentry":
                 if robot.team == "red" and self.red_sentry_can_cross_steps and self.config.red_sentry_forbid_tunnels_when_climbing:
@@ -1746,8 +1780,12 @@ class RMUC2027SentryEnv:
                     return "tunnel_only"
             return "all_terrain"
         if robot.robot_id == "red_sentry":
-            # Honor runtime test toggles of env.red_sentry_can_cross_steps seamlessly
-            return "stairs_only" if self.red_sentry_can_cross_steps else "tunnel_only"
+            # Honor runtime test toggles of env.red_sentry_can_cross_steps while preserving bumpy_only
+            if self.red_sentry_can_cross_steps:
+                return "stairs_only"
+            if str(robot.terrain_mode) == "bumpy_only":
+                return "bumpy_only"
+            return "tunnel_only"
         if robot.role == "hero_engineer" and robot.phase == HeroEngineerPhase.COMBAT:
             return str(robot.post_barrel_terrain_mode)
         return str(robot.terrain_mode)
@@ -1757,7 +1795,7 @@ class RMUC2027SentryEnv:
             return None
         if self.config.enable_capability_profiles:
             mode = self._robot_active_terrain_mode(robot)
-            if mode in ("tunnel_only", "flat_only"):
+            if mode in ("tunnel_only", "flat_only", "bumpy_only"):
                 return 0.06
             if robot.role == "hero_engineer" and robot.phase == HeroEngineerPhase.COMBAT and mode == "stairs_only":
                 return None  # Post-barrel stair-capable Heavy climbs 1/2/3-step stairs on _heavy_no_tunnels_arena
@@ -1845,15 +1883,24 @@ class RMUC2027SentryEnv:
         return bool(robot.role == "sentry" and robot.team == "red" and self.red_sentry_can_cross_steps)
 
     def _nav_arena_for_robot(self, robot: RobotState) -> ArenaLike:
-        """Return team- and chassis-specific nav arena (R57 mask; Heavy 3-step stairs; per-robot stairs/tunnel mode)."""
+        """Return team- and chassis-specific nav arena (R57 mask; Heavy 3-step stairs; per-robot stairs/tunnel/bumpy mode)."""
         if self.config.enable_capability_profiles:
             mode = self._robot_active_terrain_mode(robot)
-            if mode == "flat_only":
+            if mode in ("flat_only", "bumpy_only"):
                 return self._team_flat_only_nav_arena.get(robot.team, self._flat_only_arena)
             if robot.role == "hero_engineer" and robot.phase == HeroEngineerPhase.COMBAT and self.config.enable_heavy_base_lob:
                 if mode == "stairs_only":
                     return self._team_heavy_no_tunnels_nav_arena.get(robot.team, self._heavy_no_tunnels_arena)
                 return self._team_heavy_nav_arena.get(robot.team, self._heavy_nav_arena)
+            if robot.role == "sentry" and self.config.sentry_block_bumpy_road:
+                if mode == "tunnel_only":
+                    return self._team_sentry_no_stairs_no_bumpy_nav_arena.get(
+                        robot.team, self._sentry_no_stairs_no_bumpy_arena
+                    )
+                if mode == "stairs_only":
+                    return self._team_sentry_no_tunnels_no_bumpy_nav_arena.get(
+                        robot.team, self._sentry_no_tunnels_no_bumpy_arena
+                    )
             if mode == "tunnel_only":
                 return self._team_sentry_no_stairs_nav_arena.get(robot.team, self._sentry_no_stairs_arena)
             if mode == "stairs_only":
@@ -1863,8 +1910,16 @@ class RMUC2027SentryEnv:
             return self._team_heavy_nav_arena.get(robot.team, self._heavy_nav_arena)
         if robot.role == "sentry":
             if self._sentry_uses_stairs_mode(robot) and self.config.red_sentry_forbid_tunnels_when_climbing:
+                if self.config.sentry_block_bumpy_road:
+                    return self._team_sentry_no_tunnels_no_bumpy_nav_arena.get(
+                        robot.team, self._sentry_no_tunnels_no_bumpy_arena
+                    )
                 return self._team_sentry_no_tunnels_nav_arena.get(robot.team, self._sentry_no_tunnels_arena)
             if self.config.sentry_block_all_stairs:
+                if self.config.sentry_block_bumpy_road:
+                    return self._team_sentry_no_stairs_no_bumpy_nav_arena.get(
+                        robot.team, self._sentry_no_stairs_no_bumpy_arena
+                    )
                 return self._team_sentry_no_stairs_nav_arena.get(robot.team, self._sentry_no_stairs_arena)
         return self._team_nav_arena.get(robot.team, self.arena)
 
@@ -2254,7 +2309,16 @@ class RMUC2027SentryEnv:
             max_m = max(0.0, float(self.config.semantic_offset_max_m))
             cand_x = target[0] + sign * dx_n * max_m
             cand_y = target[1] + sign * dy_n * max_m
-            snapped = _snap_to_navigable(self.arena, cand_x, cand_y)
+            s_mode = self._robot_active_terrain_mode(sentry)
+            if s_mode == "bumpy_only":
+                snap_arena = self._flat_only_arena
+            elif s_mode == "stairs_only":
+                snap_arena = self._sentry_no_tunnels_no_bumpy_arena if self.config.sentry_block_bumpy_road else self._sentry_no_tunnels_arena
+            elif s_mode == "tunnel_only":
+                snap_arena = self._sentry_no_stairs_no_bumpy_arena if self.config.sentry_block_bumpy_road else self._sentry_no_stairs_arena
+            else:
+                snap_arena = self.arena
+            snapped = _snap_to_navigable(snap_arena, cand_x, cand_y)
             target = self._apply_safety_shield(team, snapped[0], snapped[1])
         self._plan_waypoints(self.robots[f"{team}_sentry"], target)
 

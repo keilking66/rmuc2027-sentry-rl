@@ -8,8 +8,10 @@ Centralizes:
      from official chassis power limits (45W..100W) and role chassis mass.
   3. Per-robot terrain traversal capabilities (sampled independently per robot from
      configured competition prior probabilities, allowing Infantry 1 & 2 to differ):
-       - Our Sentry (`blue_sentry`): fixed `tunnel_only` (no stairs ever)
-       - Enemy Sentry (`red_sentry`): 10% `stairs_only` (no tunnels) / 90% `tunnel_only`
+       - Our Sentry (`blue_sentry`): fixed `tunnel_only` (no stairs, no bumpy road ever)
+       - Enemy Sentry (`red_sentry`): 10% `stairs_only` (no tunnels, no bumpy road) /
+         10% `bumpy_only` (bumpy road + ramps only; no tunnels, no stairs) /
+         80% `tunnel_only` (no stairs, no bumpy road)
        - Infantry (`standard`, `standard_2`): 5% `all_terrain` / 70% `tunnel_only` / 25% `stairs_only`
        - Heavy (`hero_engineer`, two mutually exclusive builds):
            * 35%: pre-barrel `tunnel_only` -> post-barrel `flat_only` (neither tunnels nor stairs)
@@ -28,7 +30,7 @@ from typing import Any, Dict, Literal, Tuple
 
 import numpy as np
 
-TerrainMode = Literal["tunnel_only", "stairs_only", "all_terrain", "flat_only"]
+TerrainMode = Literal["tunnel_only", "stairs_only", "bumpy_only", "all_terrain", "flat_only"]
 InfantryChassisType = Literal["power", "hp"]
 InfantryLauncherType = Literal["burst", "cooling"]
 HeavyDoctrine = Literal["lob", "frontline"]
@@ -186,9 +188,11 @@ class CapabilityPriorConfig:
     """Prior probability table used to generate seed-deterministic robot & team capability profiles."""
 
     # Sentry terrain traversal:
-    # - Our sentry (blue): fixed tunnel_only (cannot climb any stairs)
-    # - Enemy sentry (red): 10% stairs_only (no tunnels), 90% tunnel_only (no stairs)
+    # - Our sentry (blue): fixed tunnel_only (cannot climb any stairs, forbidden on bumpy road)
+    # - Enemy sentry (red): 10% stairs_only (no tunnels/bumpy), 10% bumpy_only (no tunnels/stairs),
+    #   80% tunnel_only (no stairs/bumpy)
     enemy_sentry_stairs_prob: float = 0.10
+    enemy_sentry_bumpy_prob: float = 0.10
 
     # Infantry terrain traversal (sampled independently for standard & standard_2):
     # 5% all_terrain, 70% tunnel_only, 25% stairs_only (1/2-step stairs only, no tunnels)
@@ -326,6 +330,7 @@ def sample_match_capability_profiles(
     domain_randomization: bool = False,
     enable_second_infantry: bool = True,
     enemy_sentry_stairs_prob_override: float | None = None,
+    enemy_sentry_bumpy_prob_override: float | None = None,
     heavy_lob_prob_override: float | None = None,
     blue_archetype_override: str | None = None,
     red_archetype_override: str | None = None,
@@ -338,6 +343,11 @@ def sample_match_capability_profiles(
         float(enemy_sentry_stairs_prob_override)
         if enemy_sentry_stairs_prob_override is not None
         else float(p.enemy_sentry_stairs_prob)
+    )
+    enemy_sentry_bumpy_p = (
+        float(enemy_sentry_bumpy_prob_override)
+        if enemy_sentry_bumpy_prob_override is not None
+        else float(p.enemy_sentry_bumpy_prob)
     )
     heavy_lob_p = (
         float(heavy_lob_prob_override)
@@ -385,7 +395,13 @@ def sample_match_capability_profiles(
             else:
                 s_anti, s_non, s_vision = base_anti, base_non, team_vision
         else:
-            s_terrain = "stairs_only" if (float(rng.random()) < enemy_sentry_p) else "tunnel_only"
+            u_sentry = float(rng.random())
+            if u_sentry < enemy_sentry_p:
+                s_terrain = "stairs_only"
+            elif u_sentry < enemy_sentry_p + enemy_sentry_bumpy_p:
+                s_terrain = "bumpy_only"
+            else:
+                s_terrain = "tunnel_only"
             s_anti = float(base_anti * rng.uniform(0.95, 1.05))
             s_non = float(base_non * rng.uniform(0.95, 1.05))
             s_vision = team_vision

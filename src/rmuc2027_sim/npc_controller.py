@@ -136,6 +136,7 @@ class _UnitIntentState:
     anchor_t: float = -1.0
     last_pos_cap_sum: float = 0.0
     last_en_fort_prog: float = 0.0
+    last_switch_t: float = -1e9
     last_rune_prog: float = 0.0
     force_move_until_s: float = -1.0
 
@@ -779,6 +780,7 @@ class SquadNPCController:
             st.intent = chosen
             st.reason = reason
             st.commit_until_s = t + self.params.replan_min_commit_s
+            st.last_switch_t = t
             st.spot_enter_t = -1.0
         else:
             st.reason = reason
@@ -1377,7 +1379,22 @@ class SquadNPCController:
             options["attack_enemy_fortress"] = (u_af, reason_af, self._safe_point(env, *enemy_fortress_xy))
 
         # B2) Own Fortress Defense (STRICT Principle 1: ONLY when credible local threat exists!)
-        if credible_fortress:
+        # Enforce a >=2.2s dwell before switching a heavy into defend_fortress (fortress capture
+        # takes 10s), preventing <2s A->B->A target whipsaw without delaying genuine defense.
+        own_fort_xy = lm_team["fortress"]
+        dist_own_fort = math.hypot(he.x - own_fort_xy[0], he.y - own_fort_xy[1])
+        keep_brief_return = (
+            st.intent == "defend_fortress"
+            and (t - st.last_switch_t) < 2.2
+            and dist_own_fort > 3.0
+        )
+        if (
+            credible_fortress
+            and (
+                st.intent == "defend_fortress"
+                or ((t - st.last_switch_t) >= 2.2 and (t >= st.commit_until_s or own_fort_prog > 0.0))
+            )
+        ) or keep_brief_return:
             u_def = 0.74 + 0.20 * self.params.fortress_bias
             if own_fort_prog > 0.0:
                 u_def += 0.35
@@ -1387,7 +1404,9 @@ class SquadNPCController:
                 u_def += 0.15
             if (not can_still_lob) and int(getattr(env, "fortress_reserve_ammo", {}).get(self.team, 0)) >= 10:
                 u_def += 0.18
-            options["defend_fortress"] = (u_def, "heavy_defend_own_fortress", self._safe_point(env, *lm_team["fortress"]))
+            if keep_brief_return:
+                u_def = max(u_def, 1.35)
+            options["defend_fortress"] = (u_def, "heavy_defend_own_fortress", self._safe_point(env, *own_fort_xy))
 
         # B3) Break Enemy Outpost (ONLY if heavy has 42mm ammo)
         if has_42_ammo and bool(getattr(env.config, "enable_outpost_attack", False)) and enemy_outpost_hp > 0.0:

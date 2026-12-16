@@ -1282,6 +1282,8 @@ def test_v9_capability_profile_distributions_power_speed_spin_and_leveling(cad_a
     n = 1000
     counts = {
         "red_sentry_stairs": 0,
+        "red_sentry_bumpy": 0,
+        "red_sentry_tunnel": 0,
         "blue_sentry_stairs": 0,
         "inf_all": 0,
         "inf_tun": 0,
@@ -1298,8 +1300,15 @@ def test_v9_capability_profile_distributions_power_speed_spin_and_leveling(cad_a
         assert prof.robot("blue_sentry").terrain_mode == "tunnel_only"
         if prof.robot("blue_sentry").terrain_mode != "tunnel_only":
             counts["blue_sentry_stairs"] += 1
-        if prof.robot("red_sentry").terrain_mode == "stairs_only":
+        rs_mode = prof.robot("red_sentry").terrain_mode
+        if rs_mode == "stairs_only":
             counts["red_sentry_stairs"] += 1
+        elif rs_mode == "bumpy_only":
+            counts["red_sentry_bumpy"] += 1
+        elif rs_mode == "tunnel_only":
+            counts["red_sentry_tunnel"] += 1
+        else:
+            raise AssertionError(f"Unexpected red_sentry terrain_mode: {rs_mode}")
         for tm in ("blue", "red"):
             s1 = prof.robot(f"{tm}_standard")
             s2 = prof.robot(f"{tm}_standard_2")
@@ -1330,6 +1339,8 @@ def test_v9_capability_profile_distributions_power_speed_spin_and_leveling(cad_a
 
     assert counts["blue_sentry_stairs"] == 0
     assert 0.06 <= counts["red_sentry_stairs"] / n <= 0.14
+    assert 0.06 <= counts["red_sentry_bumpy"] / n <= 0.14
+    assert 0.74 <= counts["red_sentry_tunnel"] / n <= 0.86
     assert 0.03 <= counts["inf_all"] / (4 * n) <= 0.075
     assert 0.66 <= counts["inf_tun"] / (4 * n) <= 0.74
     assert 0.21 <= counts["inf_stairs"] / (4 * n) <= 0.29
@@ -1500,4 +1511,66 @@ def test_v9_sentry_respawn_forced_supply_heal_and_official_supply_rules() -> Non
     _, _, _, _, info_heal = env.step(int(TacticalAction.RETREAT_TO_SUPPLY))
     assert float(info_heal["supply_camp_penalty"]) == pytest.approx(0.0, abs=1e-9)
     assert ego.hp > 200.0
+
+
+def test_v9_sentry_bumpy_road_ban_and_enemy_bumpy_only_capability(cad_arena) -> None:
+    """Our sentry is forbidden from §4.4.1 Bumpy Road; 10% enemy sentries are bumpy_only (no tunnels, no stairs)."""
+    from rmuc2027_sim.map_25d import BUMPY_ROAD_BOUNDS, TUNNEL_BOUNDS
+
+    cfg = MatchConfig.v9_realistic(domain_randomization=False)
+    assert cfg.sentry_block_bumpy_road is True
+    assert cfg.red_sentry_step_probability == pytest.approx(0.10)
+    assert cfg.red_sentry_bumpy_probability == pytest.approx(0.10)
+
+    env = RMUC2027SentryEnv(arena=cad_arena, config=cfg, seed=5009)
+    env.reset(seed=5009)
+
+    def _in_boxes(x: float, y: float, boxes) -> bool:
+        return any((x0 <= x <= x1 and y0 <= y <= y1) for x0, x1, y0, y1 in boxes)
+
+    # 1) Blue sentry: stairs AND bumpy road are blocked, tunnels open, all key anchors reachable
+    bs = env.robots["blue_sentry"]
+    bs_nav = env._nav_arena_for_robot(bs)
+    assert bs_nav.metadata.get("stairs_blocked") is True
+    assert bs_nav.metadata.get("bumpy_road_blocked") is True
+    assert bs_nav.nav_blocked[bs_nav.world_to_grid(7.50, 8.20)]     # Blue bumpy road blocked
+    assert bs_nav.nav_blocked[bs_nav.world_to_grid(-7.50, -4.95)]   # Red bumpy road blocked
+    b_sup = _semantic_anchor(cad_arena, "supply", "blue")
+    for dst_name, dst in (
+        ("base", _semantic_anchor(cad_arena, "base", "blue")),
+        ("fortress", _semantic_anchor(cad_arena, "fortress", "blue")),
+        ("outpost", _semantic_anchor(cad_arena, "outpost", "blue")),
+        ("safe_central", env._safe_central_point("blue")),
+        ("enemy_base", _semantic_anchor(cad_arena, "enemy_base", "blue")),
+    ):
+        path = bs_nav.astar_path(b_sup, dst, max_step_m=env._step_limit(bs))
+        assert path, f"Blue sentry unreachable to {dst_name} with bumpy road blocked"
+        assert not any(_in_boxes(px, py, BUMPY_ROAD_BOUNDS) for px, py in path)
+
+    # 2) Red sentry with bumpy_only (10%): tunnels & stairs blocked, bumpy road PASSABLE & actively used
+    rs = env.robots["red_sentry"]
+    env.red_sentry_can_cross_steps = False
+    rs.terrain_mode = "bumpy_only"
+    assert env._robot_active_terrain_mode(rs) == "bumpy_only"
+    assert env._step_limit(rs) == pytest.approx(0.06)
+    rs_nav = env._nav_arena_for_robot(rs)
+    assert rs_nav.metadata.get("tunnels_blocked") is True
+    assert rs_nav.metadata.get("stairs_blocked") is True
+    assert rs_nav.metadata.get("bumpy_road_blocked") is not True
+    assert not rs_nav.nav_blocked[rs_nav.world_to_grid(-7.50, -4.95)]
+    r_sup = _semantic_anchor(cad_arena, "supply", "red")
+    r_cen = env._safe_central_point("red")
+    path_bumpy = rs_nav.astar_path(r_sup, r_cen, max_step_m=env._step_limit(rs))
+    assert path_bumpy, "Enemy bumpy_only sentry must reach safe central highland"
+    assert any(_in_boxes(px, py, BUMPY_ROAD_BOUNDS) for px, py in path_bumpy)
+    assert not any(_in_boxes(px, py, TUNNEL_BOUNDS) for px, py in path_bumpy)
+
+    # 3) Red sentry with stairs_only (10%): tunnels AND bumpy road blocked
+    env.red_sentry_can_cross_steps = True
+    rs.terrain_mode = "stairs_only"
+    rs_stairs_nav = env._nav_arena_for_robot(rs)
+    assert rs_stairs_nav.metadata.get("tunnels_blocked") is True
+    assert rs_stairs_nav.metadata.get("bumpy_road_blocked") is True
+    assert rs_stairs_nav.nav_blocked[rs_stairs_nav.world_to_grid(-7.50, -4.95)]
+
 

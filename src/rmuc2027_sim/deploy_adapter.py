@@ -319,6 +319,14 @@ class SentryPolicyAdapter:
             and isinstance(self.arena, ArenaMap25D)
         ):
             self.arena = self.arena.with_central_stairs_nav()
+        # Snap arena matching our real sentry chassis limits (no stairs, no §4.4.1 bumpy road)
+        snap_arena: ArenaLike = self.arena
+        if isinstance(snap_arena, ArenaMap25D):
+            if self.config.sentry_block_all_stairs:
+                snap_arena = snap_arena.with_stairs_blocked()
+            if self.config.sentry_block_bumpy_road:
+                snap_arena = snap_arena.with_bumpy_road_blocked()
+        self._sentry_snap_arena: ArenaLike = snap_arena
         self.obs_dim: int = int(obs_dim) if obs_dim is not None else OBS_DIM
         self.is_torchscript: bool = False
         self.is_hybrid: bool = False
@@ -648,7 +656,7 @@ class SentryPolicyAdapter:
             max_m = max(0.0, float(self.config.semantic_offset_max_m))
             cand_x = sx + sign * dx_n * max_m
             cand_y = sy + sign * dy_n * max_m
-            snapped = _snap_to_navigable(self.arena, cand_x, cand_y)
+            snapped = _snap_to_navigable(self._sentry_snap_arena, cand_x, cand_y)
             sx, sy, shielded2 = self.apply_safety_shield(float(snapped[0]), float(snapped[1]))
             shielded = shielded or shielded2
         elif not _arena_is_passable(self.arena, sx, sy):

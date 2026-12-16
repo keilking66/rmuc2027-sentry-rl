@@ -8,7 +8,7 @@ from scipy.ndimage import label
 
 from rmuc2027_sim.map_25d import ArenaMap25D
 
-ASSETS_DIR = Path("/home/zwz666/rmuc2027_sentry_rl/assets/rmuc2027")
+ASSETS_DIR = Path(__file__).resolve().parents[1] / "assets" / "rmuc2027"
 MAP_NPZ = ASSETS_DIR / "arena_25d_v1.npz"
 MAP_JSON = ASSETS_DIR / "arena_25d_v1.json"
 

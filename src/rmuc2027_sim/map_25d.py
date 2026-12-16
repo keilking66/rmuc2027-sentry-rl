@@ -68,6 +68,13 @@ ONE_STEP_STAIRS_BOUNDS = (
     (5.55, 6.05, 6.70, 7.40),      # Blue 1-step stair before bumpy road
 )
 
+# Official RMUC 2027 §4.4.1 Bumpy Road (起伏路段): 70mm periodic ridges (240mm pitch) on the
+# 0.20m highway deck between supply/ramp and the highway corridor. Symmetric around (0.0, 1.6243434).
+BUMPY_ROAD_BOUNDS = (
+    (-8.75, -6.35, -5.85, -3.80),  # Red bumpy road
+    (6.35, 8.75, 7.05, 9.10),      # Blue bumpy road
+)
+
 # Official RMUC 2027 competition rectangle (28.0 m x 15.0 m)
 DEFAULT_X_MIN = -14.0
 DEFAULT_X_MAX = 14.0
@@ -442,6 +449,33 @@ class ArenaMap25D:
             metadata={**dict(self.metadata), "stairs_blocked": True},
         )
         self.__dict__["_stairs_blocked_view"] = view
+        return view
+
+    def with_bumpy_road_blocked(self) -> "ArenaMap25D":
+        """Return a cached ArenaMap25D view with both Red/Blue §4.4.1 Bumpy Roads masked out."""
+        cached = self.__dict__.get("_bumpy_road_blocked_view")
+        if cached is not None:
+            return cached
+        new_nav = self.nav_blocked.copy()
+        xs_grid = self.x_min + (np.arange(self.cols) + 0.5) * self.resolution_m
+        ys_grid = self.y_min + (np.arange(self.rows) + 0.5) * self.resolution_m
+        for xmin, xmax, ymin, ymax in BUMPY_ROAD_BOUNDS:
+            mask = ((xs_grid >= xmin) & (xs_grid <= xmax))[None, :] & ((ys_grid >= ymin) & (ys_grid <= ymax))[:, None]
+            new_nav |= mask
+        view = ArenaMap25D(
+            x_min=self.x_min,
+            x_max=self.x_max,
+            y_min=self.y_min,
+            y_max=self.y_max,
+            resolution_m=self.resolution_m,
+            body_half_extent_m=self.body_half_extent_m,
+            floor_z_m=self.floor_z_m,
+            height_m=self.height_m,
+            occupancy_raw=self.occupancy_raw,
+            nav_blocked=new_nav,
+            metadata={**dict(self.metadata), "bumpy_road_blocked": True},
+        )
+        self.__dict__["_bumpy_road_blocked_view"] = view
         return view
 
     def with_central_stairs_nav(self) -> "ArenaMap25D":
@@ -1193,7 +1227,7 @@ def build_map_25d(
 
 
 if __name__ == "__main__":
-    base = Path("/home/zwz666/rmuc2027_sentry_rl/assets/rmuc2027")
+    base = Path(__file__).resolve().parents[2] / "assets" / "rmuc2027"
     arena = build_map_25d(
         mesh_npz_path=base / "field_meshes.npz",
         output_npz_path=base / "arena_25d_v1.npz",
