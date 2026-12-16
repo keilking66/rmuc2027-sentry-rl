@@ -1942,3 +1942,54 @@ def test_blue_infantry_pair_prior_and_official_radar_tiers() -> None:
     assert 0.30 <= radar_counts["weak"] / tot_r <= 0.46
     assert 0.22 <= radar_counts["mid"] / tot_r <= 0.38
     assert 0.14 <= radar_counts["strong"] / tot_r <= 0.27
+
+
+def test_official_section_58_victory_tiebreakers(cad_arena) -> None:
+    """RMUC 2027 §5.8 exact priority: Base kill -> Control score ONLY -> Total damage -> Total remaining HP -> Draw."""
+    env = _fresh_v9_env(cad_arena, seed=2044)
+    # 5) Exact draw when all equal
+    env.blue_base_hp = env.red_base_hp = 10000.0
+    env.blue_outpost_hp = env.red_outpost_hp = 1000.0
+    for r in env.robots.values():
+        r.hp = 200.0
+        r.alive = True
+    env.blue_control_score = env.red_control_score = 50.0
+    env.blue_mining_score = 999.0  # mining_score MUST NOT affect §5.8 outcome!
+    env.red_mining_score = 0.0
+    env.team_total_damage_dealt = {"blue": 500.0, "red": 500.0}
+    assert env.official_match_outcome()[0] == 0
+
+    # 4) Total remaining HP tiebreaker
+    env.robots["blue_standard"].hp = 250.0
+    oc, tier, _ = env.official_match_outcome()
+    assert oc == 1 and "总剩余血量" in tier
+
+    # 3) Total attack damage beats remaining HP
+    env.team_total_damage_dealt["red"] = 600.0
+    oc, tier, _ = env.official_match_outcome()
+    assert oc == -1 and "攻击伤害" in tier
+
+    # 2) Cumulative control score beats attack damage (ignoring mining_score)
+    env.blue_control_score = 60.0
+    oc, tier, _ = env.official_match_outcome()
+    assert oc == 1 and "控制度" in tier
+
+    # 1) Base kill beats everything
+    env.blue_base_hp = 0.0
+    oc, tier, _ = env.official_match_outcome()
+    assert oc == -1 and "基地摧毁" in tier
+
+
+def test_infantry_does_not_rush_fortress_before_3min_while_enemy_outpost_alive(cad_arena) -> None:
+    """Before t=180s with enemy outpost alive, infantry should NOT rush enemy fortress even with temp outpost control."""
+    env = _fresh_v9_env(cad_arena, seed=2045)
+    env.match_time_s = 90.0
+    env.position_owner["red_outpost_pos"] = "blue"
+    env.position_full_control["red_outpost_pos"] = False
+    env.red_outpost_hp = 800.0
+    env.outpost_owner["red_outpost_pos"] = "red"
+    ctrl = env.npc_controllers["blue"]
+    std = env.robots["blue_standard"]
+    std.ammo = 200
+    ctrl.select_infantry_target(env, slot=1)
+    assert ctrl.get_intent_state("blue_standard")["intent"] != "attack_enemy_fortress"

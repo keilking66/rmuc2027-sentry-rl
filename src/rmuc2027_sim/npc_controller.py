@@ -799,7 +799,7 @@ class SquadNPCController:
             _,
             _,
             _build_arena_landmarks,
-            _,
+            _heavy_lob_spots,
             _,
             _,
             _,
@@ -871,6 +871,18 @@ class SquadNPCController:
             return self._commit_interrupt(st, "retreat_supply", reason, target, t + 1.5)
 
         # --- Hard Interrupt 4: 17mm ammo depleted & replenishable -> nearest legal exchange zone ---
+        std1 = env.robots.get(f"{self.team}_standard")
+        std2 = env.robots.get(f"{self.team}_standard_2")
+        std1_alive = bool(std1 is not None and std1.alive)
+        std2_alive = bool(std2 is not None and std2.alive)
+        is_rune_carrier = (slot == 2) or (slot == 1 and not std2_alive)
+        large_rune_pending = (
+            is_rune_carrier
+            and bool(getattr(env.config, "enable_large_rune", False))
+            and int(getattr(env, "large_rune_tokens", {}).get(self.team, 0)) > 0
+            and float(getattr(env, "large_rune_buff_remaining_s", {}).get(self.team, 0.0)) <= 0.0
+            and hp_ratio >= max(0.24, self.params.retreat_hp_ratio * (1.0 - 0.20 * self.params.rune_priority))
+        )
         pending_ammo = int(getattr(r, "pending_remote_ammo", 0))
         using_fortress_reserve = (
             enable_fortress
@@ -879,25 +891,37 @@ class SquadNPCController:
         )
         can_replenish = self._can_replenish_17mm(env)
         stay_restock = (st.intent == "restock_ammo") and (r.ammo < 80) and (pending_ammo == 0) and can_replenish
-        trigger_restock = (r.ammo <= 15) and (pending_ammo == 0) and (not using_fortress_reserve) and can_replenish
+        # Do not abort an available Large Rune activation for restock when >= 5 rounds remain (rune needs 5 hits)
+        trigger_restock = (
+            (r.ammo <= (4 if large_rune_pending else 15))
+            and (pending_ammo == 0)
+            and (not using_fortress_reserve)
+            and can_replenish
+        )
         if stay_restock or trigger_restock:
             sx, sy = lm_team["supply"]
             target = self._safe_point(env, sx, sy)
             reason = "restock_supply"
+            best_d = math.hypot(r.x - sx, r.y - sy)
             if hp_ratio >= 0.70 and env._is_base_shielded(self.team):
                 ox, oy = lm_team["outpost"]
                 outpost_safe = not any((ex - ox) ** 2 + (ey - oy) ** 2 <= 20.25 for _, ex, ey in known_enemies)
-                if outpost_safe and math.hypot(r.x - ox, r.y - oy) < math.hypot(r.x - sx, r.y - sy):
+                d_out = math.hypot(r.x - ox, r.y - oy)
+                if outpost_safe and d_out < best_d:
                     target = self._safe_point(env, ox, oy)
                     reason = "restock_own_outpost"
+                    best_d = d_out
+            # §5.6.4.3: Stair-capable infantry can also restock non-remotely at own 制高点 (B3/R3) if closer & safe
+            if hp_ratio >= 0.70 and getattr(r, "terrain_mode", "all_terrain") in ("all_terrain", "stairs_only"):
+                hx, hy = _heavy_lob_spots(env.arena, self.team)[2]
+                hg_safe = not any((ex - hx) ** 2 + (ey - hy) ** 2 <= 20.25 for _, ex, ey in known_enemies)
+                d_hg = math.hypot(r.x - hx, r.y - hy)
+                if hg_safe and d_hg < best_d:
+                    target = self._safe_point(env, hx, hy)
+                    reason = "restock_own_highground"
             return self._commit_interrupt(st, "restock_ammo", reason, target, t + 2.0)
 
         # --- Hard Interrupt 5: Power Rune window (Opening small rune or Large rune token) ---
-        std1 = env.robots.get(f"{self.team}_standard")
-        std2 = env.robots.get(f"{self.team}_standard_2")
-        std1_alive = bool(std1 is not None and std1.alive)
-        std2_alive = bool(std2 is not None and std2.alive)
-        is_rune_carrier = (slot == 2) or (slot == 1 and not std2_alive)
         if is_rune_carrier and hp_ratio >= max(0.24, self.params.retreat_hp_ratio * (1.0 - 0.20 * self.params.rune_priority)):
             opening_rune_active = (
                 bool(getattr(env, "team_opening_rune_enabled", {}).get(self.team, False))
@@ -956,12 +980,22 @@ class SquadNPCController:
             )
             options["defend_fortress"] = (u_def, reason_def, self._safe_point(env, *lm_team["fortress"]))
 
-        # 2) Attack Enemy Fortress (Base Bloom at t>=180s or +3 Control/s base_pos)
+        # 2) Attack Enemy Fortress (Base Bloom at t>=180s or +3 Control/s base_pos once enemy outpost is down)
+        enemy_outpost_is_enemy = (
+            getattr(env, "outpost_owner", {}).get(f"{self.enemy_team}_outpost_pos", self.enemy_team)
+            == self.enemy_team
+        )
+        enemy_outpost_alive = enemy_outpost_is_enemy and (enemy_outpost_hp > 0.0)
         own_en_outpost_pos = env.position_owner.get(f"{self.enemy_team}_outpost_pos") == self.team
         fortress_unlock_s = float(getattr(env.config, "fortress_attack_unlock_s", 180.0))
         can_bloom = enable_fortress and own_en_outpost_pos and (t >= fortress_unlock_s) and (not enemy_base_open)
-        can_cap_base_pos = enable_fortress and own_en_outpost_pos and (
-            env.position_owner.get(f"{self.enemy_team}_base_pos") != self.team
+        # Avoid rushing into enemy fortress (75% vulnerability!) before 3:00 while enemy outpost is still alive,
+        # unless already >=3s into capturing it; prioritize destroying enemy outpost first.
+        can_cap_base_pos = (
+            enable_fortress
+            and own_en_outpost_pos
+            and (env.position_owner.get(f"{self.enemy_team}_base_pos") != self.team)
+            and ((not enemy_outpost_alive) or (t >= fortress_unlock_s) or (en_fort_prog >= 3.0))
         )
         if (can_bloom or can_cap_base_pos) and (hp_ratio >= 0.22 or en_fort_prog >= 3.0):
             u_af = 0.70 + 0.24 * self.params.fortress_bias + 0.14 * self.params.push_bias + blind_bonus
@@ -1042,7 +1076,10 @@ class SquadNPCController:
                 else:
                     tx, ty = r.x, r.y
                 reason_ch = "counter_base_lobber" if lob_counter_pressure else "disrupt_enemy_heavy"
-                options["counter_heavy"] = (u_ch, reason_ch, self._safe_point(env, tx, ty))
+                cand_ch = self._safe_point(env, tx, ty)
+                own_fx_ch, own_fy_ch = lm_team["fortress"]
+                if credible_fortress or math.hypot(cand_ch[0] - own_fx_ch, cand_ch[1] - own_fy_ch) > 2.4:
+                    options["counter_heavy"] = (u_ch, reason_ch, cand_ch)
                 break
 
         # 6) Squad Coordinated Focus-Fire (Principle 4)

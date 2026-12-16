@@ -1068,6 +1068,8 @@ class RMUC2027SentryEnv:
         self._radar_rng: np.random.Generator = np.random.default_rng(self._base_seed)
         self.blue_control_score: float = 0.0
         self.red_control_score: float = 0.0
+        # §5.8 Tiebreaker #3: cumulative team attack damage dealt (robots + outpost + base + dart shock)
+        self.team_total_damage_dealt: Dict[str, float] = {"blue": 0.0, "red": 0.0}
 
         # Max historical deficits M (base HP) and N (control score) per team
         self.max_base_hp_deficit: Dict[str, float] = {"blue": 0.0, "red": 0.0}
@@ -1328,6 +1330,7 @@ class RMUC2027SentryEnv:
         self._radar_rng = np.random.default_rng(np.random.SeedSequence([self._base_seed, 9274]))
         self.blue_control_score = 0.0
         self.red_control_score = 0.0
+        self.team_total_damage_dealt = {"blue": 0.0, "red": 0.0}
         self.max_base_hp_deficit = {"blue": 0.0, "red": 0.0}
         self.max_control_deficit = {"blue": 0.0, "red": 0.0}
         self.restricted_zone_violations = 0
@@ -2626,17 +2629,11 @@ class RMUC2027SentryEnv:
             # Without Sentry respawn: Sentry alive -> Base kill -> Total Score.
             if terminated or truncated:
                 if self.config.enable_sentry_respawn:
-                    if base_kill_terminal:
-                        reward += 20.0 if self.red_base_hp <= 0.0 else -20.0
-                    else:
-                        blue_total_score = self.blue_control_score + self.blue_mining_score
-                        red_total_score = self.red_control_score + self.red_mining_score
-                        if blue_total_score > red_total_score:
-                            reward += 20.0
-                        elif blue_total_score < red_total_score:
-                            reward -= 20.0
-                        elif self.blue_base_hp != self.red_base_hp:
-                            reward += 20.0 if self.blue_base_hp > self.red_base_hp else -20.0
+                    oc, _, _ = self.official_match_outcome()
+                    if oc > 0:
+                        reward += 20.0
+                    elif oc < 0:
+                        reward -= 20.0
                 else:
                     b_a = ego.alive
                     r_a = enemy_sentry.alive
@@ -3204,10 +3201,53 @@ class RMUC2027SentryEnv:
         if target_team == "blue":
             self.blue_base_hp = max(0.0, self.blue_base_hp - dmg)
             self.base_min_hp["blue"] = min(self.base_min_hp["blue"], self.blue_base_hp)
+            self.team_total_damage_dealt["red"] += dmg
         else:
             self.red_base_hp = max(0.0, self.red_base_hp - dmg)
             self.base_min_hp["red"] = min(self.base_min_hp["red"], self.red_base_hp)
+            self.team_total_damage_dealt["blue"] += dmg
         return dmg
+
+    def team_remaining_total_hp(self, team: str) -> float:
+        """§5.8 Tiebreaker #4: Total remaining HP of a team (base + owned outpost(s) + alive ground robots)."""
+        total = float(self.blue_base_hp if team == "blue" else self.red_base_hp)
+        for side in ("blue", "red"):
+            if self.outpost_owner.get(f"{side}_outpost_pos", side) == team:
+                total += float(self.blue_outpost_hp if side == "blue" else self.red_outpost_hp)
+        for r in self.robots.values():
+            if r.team == team and r.alive:
+                total += max(0.0, float(r.hp))
+        return total
+
+    def official_match_outcome(self) -> Tuple[int, str, str]:
+        """RMUC 2027 §5.8 exact victory priority: +1 Blue, -1 Red, 0 Draw, with (tier, reason)."""
+        b_dead = self.blue_base_hp <= 0.0
+        r_dead = self.red_base_hp <= 0.0
+        if b_dead != r_dead:
+            return (
+                (1, "T1·基地摧毁", "红方基地被摧毁")
+                if r_dead
+                else (-1, "T1·基地摧毁", "蓝方基地被摧毁")
+            )
+        if b_dead and r_dead and self.blue_base_hp != self.red_base_hp:
+            oc = 1 if self.blue_base_hp > self.red_base_hp else -1
+            return (oc, "T1·基地剩余血量", f"蓝基地 {self.blue_base_hp:.0f} vs 红基地 {self.red_base_hp:.0f}")
+        b_ctrl = round(float(self.blue_control_score), 3)
+        r_ctrl = round(float(self.red_control_score), 3)
+        if b_ctrl != r_ctrl:
+            oc = 1 if b_ctrl > r_ctrl else -1
+            return (oc, "T2·累计控制度", f"蓝 {b_ctrl:.1f} vs 红 {r_ctrl:.1f}")
+        b_dmg = round(float(self.team_total_damage_dealt.get("blue", 0.0)), 1)
+        r_dmg = round(float(self.team_total_damage_dealt.get("red", 0.0)), 1)
+        if b_dmg != r_dmg:
+            oc = 1 if b_dmg > r_dmg else -1
+            return (oc, "T3·全队攻击伤害", f"蓝 {b_dmg:.0f} vs 红 {r_dmg:.0f}")
+        b_hp = round(self.team_remaining_total_hp("blue"), 1)
+        r_hp = round(self.team_remaining_total_hp("red"), 1)
+        if b_hp != r_hp:
+            oc = 1 if b_hp > r_hp else -1
+            return (oc, "T4·全队总剩余血量", f"蓝 {b_hp:.0f} vs 红 {r_hp:.0f}")
+        return (0, "T5·平局", "各项指标完全一致")
 
     def _is_on_own_highground(self, robot: RobotState) -> bool:
         """Check whether `robot` is standing on its own 制高点 (0.40m elevated platform, §5.6.4.3)."""
@@ -3583,7 +3623,7 @@ class RMUC2027SentryEnv:
             in_supply = (r.x - sx) ** 2 + (r.y - sy) ** 2 <= 4.84
             in_base = (
                 self.team_base_buff_disabled_s.get(team, 0.0) <= 0.0
-                and (r.x - bx) ** 2 + (r.y - by) ** 2 <= 4.84
+                and (r.x - bx) ** 2 + (r.y - by) ** 2 <= 2.25
             )
             in_own_outpost = (
                 self.team_outpost_buff_disabled_s.get(team, 0.0) <= 0.0
@@ -3628,7 +3668,12 @@ class RMUC2027SentryEnv:
                             self.team_17mm_bought[team] += rounds
                             r.ammo += rounds
             # 6) Remote Gold -> Ammo exchange when out of combat >= 6s (17mm: 150G/100, 42mm: 150G/10, 6s delay)
-            elif r.pending_remote_ammo == 0 and (self.match_time_s - r.last_damaged_time_s) >= 6.0:
+            # Skip wasteful 150G remote order if the robot is already nearly at own Supply to restock for 100G.
+            elif (
+                r.pending_remote_ammo == 0
+                and (self.match_time_s - r.last_damaged_time_s) >= 6.0
+                and ((r.x - sx) ** 2 + (r.y - sy) ** 2 > 64.0)
+            ):
                 if r.role == "hero_engineer" and r.phase == HeroEngineerPhase.COMBAT and r.ammo <= 5:
                     if (
                         self.team_gold[team] >= 150.0
@@ -4160,6 +4205,12 @@ class RMUC2027SentryEnv:
         # §5.3.2: required bar = round(10 + elapsed/10) + 20 * cumulative_buybacks
         r.respawn_required_s = float(round(10.0 + self.match_time_s / 10.0) + 20 * r.buyback_count)
         r.death_time_s = self.match_time_s
+        # Clear any stale pre-death NPC intent/commit (e.g. old defend_fortress) so respawn starts fresh
+        ctrl = self.npc_controllers.get(r.team)
+        if ctrl is not None and r.robot_id in ctrl._units:
+            ctrl._units[r.robot_id].intent = "idle"
+            ctrl._units[r.robot_id].reason = "respawning"
+            ctrl._units[r.robot_id].commit_until_s = -1.0
 
     def _update_teammate_respawn(self, dt: float) -> None:
         """§5.3.2 Independent referee respawn, weakened state, and 30s/10s invulnerability lifecycle."""
@@ -4346,7 +4397,10 @@ class RMUC2027SentryEnv:
             self.base_armor_open[victim] = True
             for r in self.robots.values():
                 if r.team == victim and r.alive:
+                    shock_dmg = min(r.hp, hp_shock_ratio * r.max_hp)
                     r.hp = max(0.0, r.hp - hp_shock_ratio * r.max_hp)
+                    # §5.7.3: Dart moving-target HP shock counts toward shooter team's total damage dealt
+                    self.team_total_damage_dealt[shooter_team] += shock_dmg
                     r.last_damaged_time_s = self.match_time_s
                     if r.hp <= 0.0:
                         r.alive = False
@@ -5105,7 +5159,9 @@ class RMUC2027SentryEnv:
                             dmg *= max(0.0, 1.0 - self.config.small_rune_defense_buff)
 
                 if dmg > 0.0:
+                    applied_rob = min(target.hp, dmg)
                     target.hp = max(0.0, target.hp - dmg)
+                    self.team_total_damage_dealt[shooter.team] += applied_rob
                     target.last_damaged_time_s = self.match_time_s
                     if shooter.role == "standard":
                         self._grant_infantry_xp(shooter, 4.0 * dmg)
@@ -5391,6 +5447,10 @@ class RMUC2027SentryEnv:
             self.blue_outpost_hp = new_hp
         else:
             self.red_outpost_hp = new_hp
+        if applied > 0.0:
+            prev_owner_dmg = self.outpost_owner.get(pos_name, target_side)
+            atk_dmg = "red" if prev_owner_dmg == "blue" else "blue"
+            self.team_total_damage_dealt[atk_dmg] += applied
 
         if cur_hp > 0.0 and new_hp <= 0.0:
             # §5.6.1: Outpost armor permanently stops rotating upon first destruction

@@ -189,12 +189,14 @@ def encode_arena_bg_data_uri(arena: Any, map_w: int = MAP_W, map_h: int = MAP_H)
 
 
 def _decide_outcome(env: RMUC2027SentryEnv) -> int:
-    """Exact RMUC 2027 outcome: +1 Blue win, -1 Red win, 0 exact draw."""
-    if not getattr(env.config, "enable_sentry_respawn", False):
-        b_a = env.robots["blue_sentry"].alive
-        r_a = env.robots["red_sentry"].alive
-        if b_a != r_a:
-            return 1 if b_a else -1
+    """Exact RMUC 2027 §5.8 outcome: +1 Blue win, -1 Red win, 0 exact draw."""
+    if getattr(env.config, "enable_sentry_respawn", False):
+        oc, _, _ = env.official_match_outcome()
+        return oc
+    b_a = env.robots["blue_sentry"].alive
+    r_a = env.robots["red_sentry"].alive
+    if b_a != r_a:
+        return 1 if b_a else -1
     if (env.blue_base_hp <= 0.0) != (env.red_base_hp <= 0.0):
         return 1 if env.red_base_hp <= 0.0 else -1
     b_tot = float(env.blue_control_score + env.blue_mining_score)
@@ -214,29 +216,35 @@ def _match_won_blue(env: RMUC2027SentryEnv) -> bool:
 
 
 def _describe_winner(env: RMUC2027SentryEnv) -> Dict[str, Any]:
-    """Return structured 3-tier match outcome matching `_decide_outcome`."""
-    outcome = _decide_outcome(env)
-    blue_won = outcome > 0
+    """Return structured RMUC 2027 §5.8 match outcome matching `_decide_outcome`."""
     sentry_respawn = bool(getattr(env.config, "enable_sentry_respawn", False))
-    b_a = bool(env.robots["blue_sentry"].alive)
-    r_a = bool(env.robots["red_sentry"].alive)
-    b_base_dead = env.blue_base_hp <= 0.0
-    r_base_dead = env.red_base_hp <= 0.0
-    b_tot = float(env.blue_control_score + env.blue_mining_score)
-    r_tot = float(env.red_control_score + env.red_mining_score)
-
-    if (not sentry_respawn) and (b_a != r_a):
-        tier = "T1·哨兵存活"
-        reason = "蓝方哨兵存活（红方哨兵阵亡）" if blue_won else "红方哨兵存活（蓝方哨兵阵亡）"
-    elif b_base_dead != r_base_dead:
-        tier = "T1·基地摧毁" if sentry_respawn else "T2·基地摧毁"
-        reason = "红方基地被摧毁" if blue_won else "蓝方基地被摧毁"
-    elif b_tot != r_tot:
-        tier = "T2·控图+采矿总分" if sentry_respawn else "T3·控图+采矿总分"
-        reason = f"蓝 {b_tot:.1f} vs 红 {r_tot:.1f}"
+    if sentry_respawn:
+        outcome, tier, reason = env.official_match_outcome()
+        blue_won = outcome > 0
+        b_tot = float(env.blue_control_score)
+        r_tot = float(env.red_control_score)
     else:
-        tier = "T3·基地剩余血量"
-        reason = f"蓝基地 {env.blue_base_hp:.0f} vs 红基地 {env.red_base_hp:.0f}"
+        outcome = _decide_outcome(env)
+        blue_won = outcome > 0
+        b_a = bool(env.robots["blue_sentry"].alive)
+        r_a = bool(env.robots["red_sentry"].alive)
+        b_base_dead = env.blue_base_hp <= 0.0
+        r_base_dead = env.red_base_hp <= 0.0
+        b_tot = float(env.blue_control_score + env.blue_mining_score)
+        r_tot = float(env.red_control_score + env.red_mining_score)
+
+        if b_a != r_a:
+            tier = "T1·哨兵存活"
+            reason = "蓝方哨兵存活（红方哨兵阵亡）" if blue_won else "红方哨兵存活（蓝方哨兵阵亡）"
+        elif b_base_dead != r_base_dead:
+            tier = "T2·基地摧毁"
+            reason = "红方基地被摧毁" if blue_won else "蓝方基地被摧毁"
+        elif b_tot != r_tot:
+            tier = "T3·控图+采矿总分"
+            reason = f"蓝 {b_tot:.1f} vs 红 {r_tot:.1f}"
+        else:
+            tier = "T3·基地剩余血量"
+            reason = f"蓝基地 {env.blue_base_hp:.0f} vs 红基地 {env.red_base_hp:.0f}"
 
     if outcome > 0:
         winner_team, winner_label = "blue", "蓝方胜利"
