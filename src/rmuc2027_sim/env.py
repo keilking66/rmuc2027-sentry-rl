@@ -1210,6 +1210,9 @@ class RMUC2027SentryEnv:
         self.team_darts_remaining = {"blue": 4, "red": 4}
         self.team_dart_hits_taken = {"blue": 0, "red": 0}
         self.dart_events: List[Dict[str, Any]] = []
+        # Table 5-12 team level cap (5 until assembly L2, 7 until L3, then 10) & §5.6.3 small-rune XP bonus ledger
+        self.team_level_cap: Dict[str, int] = {"blue": 5, "red": 5}
+        self.team_small_rune_bonus_xp: Dict[str, float] = {"blue": 0.0, "red": 0.0}
         self.terrain_leap_events: List[Dict[str, Any]] = []
         self._step_ego_terrain_buff_reward: float = 0.0
         self._step_ego_buffed_dmg: float = 0.0
@@ -2813,6 +2816,7 @@ class RMUC2027SentryEnv:
                 ):
                     he.assembly_progress_s -= self.config.heavy_assembly_level_duration_s
                     he.assembly_level += 1
+                    self._apply_heavy_assembly_level_progression(he, team)
                     # §5.6.4.7: each successful assembly level refreshes cumulative 45s invulnerability timer to 0
                     he.assembly_invuln_used_s = 0.0
                     hp_table = {1: 450.0, 2: 500.0, 3: 600.0, 4: 600.0}
@@ -2902,6 +2906,7 @@ class RMUC2027SentryEnv:
                         ):
                             he.assembly_progress_s -= self.config.heavy_assembly_level_duration_s
                             he.assembly_level += 1
+                            self._apply_heavy_assembly_level_progression(he, team)
                             # HP progression: 400 -> 450 -> 500 -> 600
                             hp_table = {1: 450.0, 2: 500.0, 3: 600.0, 4: 600.0}
                             new_max = hp_table[he.assembly_level]
@@ -3594,6 +3599,8 @@ class RMUC2027SentryEnv:
                         self.large_rune_channel_progress_s[team] = 0.0
                         self.large_rune_window_remaining_s[team] = 0.0
                         self.large_rune_tokens[team] = max(0, self.large_rune_tokens[team] - 1)
+                        # §5.6.3: Large Power Rune activation splits 750 XP across the team's alive Infantry
+                        self._distribute_team_infantry_xp(team, 750.0)
                 if self.large_rune_window_remaining_s[team] <= 0.0 and self.large_rune_buff_remaining_s[team] <= 0.0:
                     # Window expired without completing activation -> consume token
                     self.large_rune_channel_progress_s[team] = 0.0
@@ -3740,12 +3747,51 @@ class RMUC2027SentryEnv:
                     return True
         return False
 
+    # RMUC 2027 Table 5-12: first completion of assembly level N -> Heavy robot level / team level cap
+    HEAVY_LEVEL_BY_ASSEMBLY: Dict[int, int] = {1: 5, 2: 7, 3: 10, 4: 10}
+    TEAM_LEVEL_CAP_BY_ASSEMBLY: Dict[int, int] = {0: 5, 1: 5, 2: 7, 3: 10, 4: 10}
+
+    def _apply_heavy_assembly_level_progression(self, he: RobotState, team: str) -> None:
+        """Table 5-12: raise Heavy level (5/7/10) and unlock team level cap (5 -> 7 -> 10), then re-level infantry."""
+        lv = int(he.assembly_level)
+        he.level = max(int(he.level), self.HEAVY_LEVEL_BY_ASSEMBLY.get(lv, int(he.level)))
+        new_cap = self.TEAM_LEVEL_CAP_BY_ASSEMBLY.get(lv, 10)
+        if new_cap > self.team_level_cap.get(team, 5):
+            self.team_level_cap[team] = new_cap
+            for r in self.robots.values():
+                if r.team == team and r.role == "standard":
+                    self._refresh_infantry_level(r)
+
+    def _distribute_team_infantry_xp(self, team: str, total_xp: float) -> None:
+        """Split `total_xp` evenly across the team's alive Infantry (rounded to 0.1 per official convention)."""
+        alive_std = [r for r in self.robots.values() if r.team == team and r.role == "standard" and r.alive]
+        if not alive_std or total_xp <= 0.0:
+            return
+        share = round(float(total_xp) / len(alive_std), 1)
+        for r in alive_std:
+            self._grant_infantry_xp(r, share)
+
     def _grant_infantry_xp(self, robot: RobotState, xp_delta: float) -> None:
         """Apply RMUC 2027 §5.5.1 / §5.5.2 infantry experience & level-up (Tables 5-15, 5-17, 5-18)."""
         if (not self.config.enable_capability_profiles) or robot.role != "standard" or xp_delta <= 0.0:
             return
-        robot.xp += float(xp_delta)
-        new_lv = level_from_xp(robot.xp)
+        xp_delta = float(xp_delta)
+        # §5.6.3: during an active Small Power Rune buff, infantry earn +100% XP (<=1200 bonus per activation per team)
+        team = robot.team
+        if self.rune_buff_remaining_s.get(team, 0.0) > 0.0 and self.team_dart_buff_suppressed_s.get(team, 0.0) <= 0.0:
+            room = max(0.0, 1200.0 - self.team_small_rune_bonus_xp.get(team, 0.0))
+            bonus = min(xp_delta, room)
+            if bonus > 0.0:
+                self.team_small_rune_bonus_xp[team] = self.team_small_rune_bonus_xp.get(team, 0.0) + bonus
+                xp_delta += bonus
+        robot.xp += xp_delta
+        self._refresh_infantry_level(robot)
+
+    def _refresh_infantry_level(self, robot: RobotState) -> None:
+        """Recompute infantry level from XP under the team level cap (Table 5-12) and apply Table 5-17/5-18 stats."""
+        if (not self.config.enable_capability_profiles) or robot.role != "standard":
+            return
+        new_lv = min(level_from_xp(robot.xp), int(self.team_level_cap.get(robot.team, 10)))
         if new_lv > robot.level:
             old_max_hp = robot.max_hp
             st = infantry_stats_for_level(robot.chassis_type, robot.launcher_type, new_lv)
@@ -3962,6 +4008,11 @@ class RMUC2027SentryEnv:
 
         self.team_dart_hits_taken[victim] = self.team_dart_hits_taken.get(victim, 0) + 1
         hit_idx = self.team_dart_hits_taken[victim]
+
+        # §5.7.3: base hits split 200 (fixed) / 600 (random fixed) / 2500 (random/end moving) XP across shooter's Infantry
+        dart_xp_tbl = {"base_fixed": 200.0, "base_random_fixed": 600.0, "base_random_moving": 2500.0, "base_end_moving": 2500.0}
+        if eff_kind in dart_xp_tbl:
+            self._distribute_team_infantry_xp(shooter_team, dart_xp_tbl[eff_kind])
         if eff_kind in ("base_random_moving", "base_end_moving"):
             blind_s = 10.0
             self.team_dart_blind_remaining_s[victim] += blind_s
@@ -4793,6 +4844,7 @@ class RMUC2027SentryEnv:
                 if self.rune_channel_progress_s[team] >= self.config.opening_rune_channel_s:
                     self.rune_activated[team] = True
                     self.rune_buff_remaining_s[team] = self.config.small_rune_duration_s
+                    self.team_small_rune_bonus_xp[team] = 0.0
 
     def _infantry_tactical_target(self, team: str, *, slot: int) -> Tuple[float, float]:
         """Deconflicted strategic targets for Infantry 1 & 2 (Utility AI in V9; heuristic rules in V8)."""

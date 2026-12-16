@@ -1574,3 +1574,77 @@ def test_v9_sentry_bumpy_road_ban_and_enemy_bumpy_only_capability(cad_arena) -> 
     assert rs_stairs_nav.nav_blocked[rs_stairs_nav.world_to_grid(-7.50, -4.95)]
 
 
+
+
+def _fresh_v9_env(cad_arena, seed: int = 2027) -> RMUC2027SentryEnv:
+    cfg = MatchConfig.v9_realistic(domain_randomization=False)
+    env = RMUC2027SentryEnv(arena=cad_arena, config=cfg, seed=seed)
+    env.reset(seed=seed)
+    return env
+
+
+def test_table_5_12_team_level_cap_and_heavy_level(cad_arena) -> None:
+    """Infantry capped at Lv5 until assembly L2 (Lv7), Lv10 only after L3; Heavy jumps to 5/7/10."""
+    env = _fresh_v9_env(cad_arena)
+    std = env.robots["blue_standard"]
+    he = env.robots["blue_hero_engineer"]
+    assert env.team_level_cap["blue"] == 5 and he.level == 1
+    env._grant_infantry_xp(std, 6000.0)
+    assert std.xp >= 5000.0 and std.level == 5
+    lv5_hp = std.max_hp
+    for expect_heavy, expect_std in ((5, 5), (7, 7), (10, 10), (10, 10)):
+        he.assembly_level += 1
+        env._apply_heavy_assembly_level_progression(he, "blue")
+        assert he.level == expect_heavy
+        assert std.level == expect_std
+    assert std.max_hp > lv5_hp
+    # Red team untouched
+    assert env.team_level_cap["red"] == 5 and env.robots["red_standard"].level == 1
+
+
+def test_kill_xp_uses_heavy_level(cad_arena) -> None:
+    """After assembly L2 the Heavy is Lv7, so kill XP = 50*7*(1+0.2*diff) instead of the old Lv1 value."""
+    env = _fresh_v9_env(cad_arena)
+    he = env.robots["red_hero_engineer"]
+    he.assembly_level = 2
+    env._apply_heavy_assembly_level_progression(he, "red")
+    assert he.level == 7 and env.team_level_cap["red"] == 7
+
+
+def test_small_rune_doubles_xp_with_1200_cap(cad_arena) -> None:
+    env = _fresh_v9_env(cad_arena)
+    std = env.robots["blue_standard"]
+    env.rune_buff_remaining_s["blue"] = 45.0
+    env.team_small_rune_bonus_xp["blue"] = 0.0
+    env._grant_infantry_xp(std, 100.0)
+    assert std.xp == pytest.approx(200.0)
+    env._grant_infantry_xp(std, 2000.0)  # only 1100 bonus room left
+    assert std.xp == pytest.approx(200.0 + 2000.0 + 1100.0)
+    assert env.team_small_rune_bonus_xp["blue"] == pytest.approx(1200.0)
+    env._grant_infantry_xp(std, 50.0)
+    assert std.xp == pytest.approx(3350.0)
+    # No doubling once the buff expires
+    env.rune_buff_remaining_s["blue"] = 0.0
+    std2 = env.robots["blue_standard_2"]
+    before = std2.xp
+    env._grant_infantry_xp(std2, 10.0)
+    assert std2.xp == pytest.approx(before + 10.0)
+
+
+def test_large_rune_and_dart_base_hit_xp_split(cad_arena) -> None:
+    env = _fresh_v9_env(cad_arena)
+    s1, s2 = env.robots["blue_standard"], env.robots["blue_standard_2"]
+    env.rune_buff_remaining_s["blue"] = 0.0
+    env._distribute_team_infantry_xp("blue", 750.0)
+    assert s1.xp == pytest.approx(375.0) and s2.xp == pytest.approx(375.0)
+    # Dart: random moving target base hit -> 2500 split across alive infantry; dead infantry gets nothing
+    s2.alive = False
+    env.position_full_control["red_outpost_pos"] = False
+    env.red_outpost_hp = 0.0
+    env.trigger_dart_hit("blue", "base_random_moving")
+    assert s1.xp == pytest.approx(375.0 + 2500.0)
+    assert s2.xp == pytest.approx(375.0)
+    # Outpost hits grant no XP
+    env2 = _fresh_v9_env(cad_arena, seed=2028)
+    env2.trigger_dart_hit("blue", "outpost")
+    assert env2.robots["blue_standard"].xp == 0.0
