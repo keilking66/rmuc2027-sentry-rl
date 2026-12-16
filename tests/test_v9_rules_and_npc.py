@@ -358,7 +358,8 @@ def test_v9_section_532_non_sentry_respawn_weakened_and_invuln() -> None:
         assert he.respawn_invuln_remaining_s == pytest.approx(30.0)
 
         # 4) Accelerated 4x respawn Mode B: Infantry dead away from supply with own base_hp < 4000
-        env.match_time_s = 250.0  # round(10 + 250/10) = 35s -> 8.75s at 4x
+        # §5.6.1 Table 5-19: base_hp=3900 -> Δ=6100 -> λ = 1 - 6100/20000 = 0.695 -> 4*0.695=2.78/s (12.59s wall)
+        env.match_time_s = 250.0  # round(10 + 250/10) = 35s
         if team == "blue":
             env.blue_base_hp = 3900.0
         else:
@@ -368,9 +369,9 @@ def test_v9_section_532_non_sentry_respawn_weakened_and_invuln() -> None:
         std.hp = 0.0
         env._begin_non_sentry_respawn(std)
         assert std.respawn_required_s == pytest.approx(35.0)
-        env._update_teammate_respawn(8.5)  # 34.0 < 35.0
+        env._update_teammate_respawn(12.5)  # 34.75 < 35.0
         assert std.alive is False
-        env._update_teammate_respawn(0.3)  # 35.2 >= 35.0
+        env._update_teammate_respawn(0.2)  # 35.306 >= 35.0
         assert std.alive is True
         assert std.hp == pytest.approx(0.10 * std.max_hp)
         assert std.weakened is True
@@ -1648,3 +1649,155 @@ def test_large_rune_and_dart_base_hit_xp_split(cad_arena) -> None:
     env2 = _fresh_v9_env(cad_arena, seed=2028)
     env2.trigger_dart_hit("blue", "outpost")
     assert env2.robots["blue_standard"].xp == 0.0
+
+
+def test_official_outpost_rebuild_both_paths_and_base_defense(cad_arena) -> None:
+    """Table 5-21 & Q&A #192/#316/#416/#443/#454: Both rebuild paths give 500 HP & control base 100% defense."""
+    env = _fresh_v9_env(cad_arena, seed=2035)
+    for r in env.robots.values():
+        r.alive = False
+    bs = env.robots["blue_sentry"]
+    rs = env.robots["red_sentry"]
+    bs.alive = True
+    rs.alive = True
+    rox, roy = env.landmarks["red"]["outpost"]
+    # Move red away, blue occupies red_outpost_pos for 5s -> Blue Temp Control (Rule 1)
+    rs.x, rs.y = env.landmarks["red"]["supply"]
+    bs.x, bs.y = rox, roy
+    for _ in range(10):
+        env._update_battlefield_control(0.5)
+    assert env.position_owner["red_outpost_pos"] == "blue"
+    assert env.position_full_control["red_outpost_pos"] is False
+    assert env._is_base_shielded("red") is False
+
+    # Path 1 (Rule 4 & Q&A #192): Blue destroys Red outpost while holding Temp Control -> Blue Full + Rebuild 500 HP
+    env.apply_outpost_damage("red", 1000.0)
+    assert env.position_owner["red_outpost_pos"] == "blue"
+    assert env.position_full_control["red_outpost_pos"] is True
+    assert env.outpost_owner["red_outpost_pos"] == "blue"
+    assert env.red_outpost_hp == pytest.approx(500.0)
+    assert env.outpost_spinning["red_outpost_pos"] is False
+    # Red base is STILL unshielded because red_outpost_pos is owned by Blue (Q&A #316)
+    assert env._is_base_shielded("red") is False
+
+    # Path 2 (Rule 3 -> Rule 2 & Q&A #192/#416): Red destroys Blue's rebuilt 500 HP outpost -> Blue Temp (0 HP)
+    env.apply_outpost_damage("red", 500.0)
+    assert env.position_owner["red_outpost_pos"] == "blue"
+    assert env.position_full_control["red_outpost_pos"] is False
+    assert env.red_outpost_hp == pytest.approx(0.0)
+    # While Blue stays on point (Q&A #443/#454), stays Blue Temp Control and does NOT rebuild
+    for _ in range(12):
+        env._update_battlefield_control(0.5)
+    assert env.position_owner["red_outpost_pos"] == "blue"
+    assert env.position_full_control["red_outpost_pos"] is False
+    assert env.red_outpost_hp == pytest.approx(0.0)
+    # Blue leaves for 5s -> flips to Red Full Control + Rebuild 500 HP + Red base REGAINS 100% defense (Q&A #416)
+    bs.x, bs.y = env.landmarks["blue"]["supply"]
+    for _ in range(10):
+        env._update_battlefield_control(0.5)
+    assert env.position_owner["red_outpost_pos"] == "red"
+    assert env.position_full_control["red_outpost_pos"] is True
+    assert env.outpost_owner["red_outpost_pos"] == "red"
+    assert env.red_outpost_hp == pytest.approx(500.0)
+    assert env._is_base_shielded("red") is True
+    assert env.apply_base_damage("red", 200.0) == pytest.approx(0.0)
+
+
+def test_official_outpost_healing_and_logistics_factor(cad_arena) -> None:
+    """§5.3.1 & Table 5-19 & Q&A #48/#308: Outpost heals at 50% supply rate * λ, even in combat."""
+    env = _fresh_v9_env(cad_arena, seed=2036)
+    std = env.robots["blue_standard"]
+    env.blue_base_hp = 5000.0  # Δ=5000 -> λ = 0.75
+    assert env._logistics_factor("blue") == pytest.approx(0.75)
+
+    # Stand on own fully-controlled outpost while IN COMBAT (last_damaged_time_s = match_time_s)
+    box, boy = env.landmarks["blue"]["outpost"]
+    std.x, std.y = box, boy
+    std.hp = 100.0
+    std.last_damaged_time_s = env.match_time_s
+    # Expected rate: 0.5 * 0.10 * max_hp * 0.75 = 0.0375 * max_hp per second
+    for r in env.robots.values():
+        if r.robot_id != "blue_standard":
+            r.alive = False
+    std.waypoints = []
+    std.target_xy = (box, boy)
+    env._physics_substep(0.5)
+    expected_gain = 0.5 * 0.10 * std.max_hp * 0.75 * 0.5
+    assert std.hp == pytest.approx(100.0 + expected_gain, abs=0.5)
+
+
+def test_official_outpost_rotation_stop_conditions(cad_arena) -> None:
+    """§5.6.1 & Q&A #182: Outpost stops spinning at t>=180s or when opponent base armor opens."""
+    env = _fresh_v9_env(cad_arena, seed=2037)
+    assert env.outpost_spinning["blue_outpost_pos"] is True
+    assert env.outpost_spinning["red_outpost_pos"] is True
+    p_spin = env._outpost_hit_probability(env.robots["blue_sentry"], pos_side="red")
+    # Opponent (red) base armor opens -> blue outpost stops spinning
+    env.base_armor_open["red"] = True
+    env._update_battlefield_control(0.1)
+    assert env.outpost_spinning["blue_outpost_pos"] is False
+    assert env.outpost_spinning["red_outpost_pos"] is True
+    # Match reaches 3:00 -> red outpost also stops spinning, hit prob rises
+    env.match_time_s = 180.0
+    env._update_battlefield_control(0.1)
+    assert env.outpost_spinning["red_outpost_pos"] is False
+    p_stop = env._outpost_hit_probability(env.robots["blue_sentry"], pos_side="red")
+    assert p_stop > p_spin
+
+
+def test_official_dart_ignores_base_defense_and_invuln_shock(cad_arena) -> None:
+    """Q&A #508 & #309: Dart hits base for full 200 dmg even under 100% defense; HP shock ignores invulnerability."""
+    env = _fresh_v9_env(cad_arena, seed=2038)
+    assert env._is_base_shielded("red") is True
+    ev = env.trigger_dart_hit("blue", "base_fixed")
+    assert ev["target_kind"] == "base_fixed"
+    assert env.red_base_hp == pytest.approx(env.config.base_max_hp - 200.0)
+
+    # Make red_sentry invulnerable and verify base_random_moving 20% shock STILL deducts HP (Q&A #309)
+    rs = env.robots["red_sentry"]
+    rs.respawn_invuln_remaining_s = 20.0
+    assert env._is_robot_invulnerable(rs) is True
+    hp_before = rs.hp
+    env.trigger_dart_hit("blue", "base_random_moving")
+    assert rs.hp == pytest.approx(hp_before - 0.20 * rs.max_hp)
+
+
+def test_heavy_lob_mode_a_no_robot_shooting_and_42mm_shield(cad_arena) -> None:
+    """Choice (a): Heavy at lob spot with vulnerable base only lobs base (never shoots nearby robots); 42mm shield."""
+    env = _fresh_v9_env(cad_arena, seed=2039)
+    he = env.robots["blue_hero_engineer"]
+    assert env.is_42mm_damage_shielded("blue") is True  # locked before assembly
+
+    he.phase = HeroEngineerPhase.COMBAT
+    he.launcher_unlocked = True
+    he.ammo = 20
+    he.fire_cooldown_s = 0.0
+    env.team_heavy_lob_enabled["blue"] = True
+    env.team_heavy_lob_spot_idx["blue"] = 0
+    sx, sy = _heavy_lob_spots(env.arena, "blue")[0]
+    he.x, he.y = sx, sy
+    he.target_xy = (sx, sy)
+    he.waypoints = []
+
+    # Place an enemy infantry right next to Heavy (within 3m)
+    rstd = env.robots["red_standard"]
+    rstd.x, rstd.y = sx + 2.0, sy
+    rstd.target_xy = (rstd.x, rstd.y)
+    rstd.waypoints = []
+    rstd.ammo = 0  # don't shoot back
+    for r in env.robots.values():
+        if r.robot_id not in ("blue_hero_engineer", "red_standard"):
+            r.alive = False
+
+    # Enemy base vulnerable -> Heavy lobs base, NEVER shoots rstd
+    env.position_full_control["red_outpost_pos"] = False
+    assert env.can_heavy_lob_enemy_base(he) is True
+    rstd_hp0 = rstd.hp
+    env._physics_substep(0.1)
+    assert he.heat == pytest.approx(100.0)  # fired 1x 42mm lob at base
+    assert rstd.hp == pytest.approx(rstd_hp0)  # did NOT shoot nearby robot
+    assert env.is_42mm_damage_shielded("blue") is False  # just fired valid 42mm
+
+    # After 4s idle -> 42mm shielded (§5.1.1)
+    env.match_time_s += 4.1
+    assert env.is_42mm_damage_shielded("blue") is True

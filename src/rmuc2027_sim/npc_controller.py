@@ -528,7 +528,7 @@ class SquadNPCController:
             active_gain = True
         elif st.intent == "heavy_base_lob" and r.ammo > 0:
             enemy_base_hp = float(env.red_base_hp if self.team == "blue" else env.blue_base_hp)
-            if enemy_base_hp > 0.0 and not env.position_full_control.get(f"{self.enemy_team}_outpost_pos", True):
+            if enemy_base_hp > 0.0 and not env._is_base_shielded(self.enemy_team):
                 active_gain = True
         elif st.intent in ("contest_central", "heavy_frontline") and pos_cap_sum > st.last_pos_cap_sum + 1e-4:
             active_gain = True
@@ -663,7 +663,7 @@ class SquadNPCController:
         best_xy = (sx, sy)
         best_d = d_sup
         candidates: List[Tuple[float, float]] = [lm_team["base"]]
-        if env.position_full_control.get(f"{self.team}_outpost_pos", False):
+        if env._is_base_shielded(self.team):
             candidates.append(lm_team["outpost"])
         for cx, cy in candidates:
             if any((ex - cx) ** 2 + (ey - cy) ** 2 <= 20.25 for _, ex, ey in known_enemies):
@@ -884,7 +884,7 @@ class SquadNPCController:
             sx, sy = lm_team["supply"]
             target = self._safe_point(env, sx, sy)
             reason = "restock_supply"
-            if hp_ratio >= 0.70 and env.position_full_control.get(f"{self.team}_outpost_pos", False):
+            if hp_ratio >= 0.70 and env._is_base_shielded(self.team):
                 ox, oy = lm_team["outpost"]
                 outpost_safe = not any((ex - ox) ** 2 + (ey - oy) ** 2 <= 20.25 for _, ex, ey in known_enemies)
                 if outpost_safe and math.hypot(r.x - ox, r.y - oy) < math.hypot(r.x - sx, r.y - sy):
@@ -985,7 +985,7 @@ class SquadNPCController:
             enable_fortress
             and (not out_of_ammo)
             and enemy_base_open
-            and (not env.position_full_control.get(f"{self.enemy_team}_outpost_pos", True))
+            and (not env._is_base_shielded(self.enemy_team))
             and enemy_base_hp > 0.0
         ):
             u_base = 0.76 + 0.24 * self.params.push_bias + blind_bonus
@@ -997,14 +997,18 @@ class SquadNPCController:
             target_base = base_cands[(st.candidate_idx + (slot - 1)) % len(base_cands)]
             options["attack_open_base"] = (u_base, "enemy_base_armor_open", target_base)
 
-        # 4) Enemy Outpost Pressure
-        if bool(getattr(env.config, "enable_outpost_attack", False)) and (not out_of_ammo) and enemy_outpost_hp > 0.0:
+        # 4) Enemy Outpost Pressure (only if that outpost is actually owned by enemy_team)
+        enemy_outpost_is_enemy = (
+            getattr(env, "outpost_owner", {}).get(f"{self.enemy_team}_outpost_pos", self.enemy_team)
+            == self.enemy_team
+        )
+        if bool(getattr(env.config, "enable_outpost_attack", False)) and (not out_of_ammo) and enemy_outpost_is_enemy and enemy_outpost_hp > 0.0:
             u_out = 0.60 + 0.26 * self.params.push_bias + blind_bonus
             if is_lead_attacker:
                 u_out += 0.18
             else:
                 u_out -= 0.14
-            if env.position_full_control.get(f"{self.enemy_team}_outpost_pos", True):
+            if env._is_base_shielded(self.enemy_team):
                 u_out += 0.16
             if enemy_outpost_hp < 0.50 * outpost_max_hp:
                 u_out += 0.14
@@ -1270,7 +1274,7 @@ class SquadNPCController:
         lob_enabled = bool(getattr(env, "team_heavy_lob_enabled", {}).get(self.team, False))
         enemy_outpost_hp = float(env.red_outpost_hp if self.team == "blue" else env.blue_outpost_hp)
         enemy_base_hp = float(env.red_base_hp if self.team == "blue" else env.blue_base_hp)
-        enemy_base_shielded = bool(env.position_full_control.get(f"{self.enemy_team}_outpost_pos", True))
+        enemy_base_shielded = env._is_base_shielded(self.enemy_team)
 
         # --- Branch A: Heavy Base-Lobbing mode (ONLY when enabled AND can_still_lob!) ---
         if enable_lob and lob_enabled and can_still_lob and enemy_base_hp > 0.0:

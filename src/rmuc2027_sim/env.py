@@ -818,6 +818,9 @@ class RobotState:
     chassis_power_w: float = 60.0
     respawn_power_boost_s: float = 0.0
     terrain_xp_claimed: set[str] = field(default_factory=set)
+    # §5.1.1 / §5.4.2: 42mm firing & death timestamps for 42mm damage shielding
+    last_42mm_fire_time_s: float = -1e9
+    death_time_s: float = -1e9
 
 
 class RMUC2027SentryEnv:
@@ -1046,6 +1049,9 @@ class RMUC2027SentryEnv:
         self.position_owner: Dict[str, str] = {}
         self.position_full_control: Dict[str, bool] = {}
         self.position_capture_progress_s: Dict[str, float] = {}
+        # §5.6.1 Outpost rebuild owner & rotating armor state per pedestal ("blue_outpost_pos" / "red_outpost_pos")
+        self.outpost_owner: Dict[str, str] = {"blue_outpost_pos": "blue", "red_outpost_pos": "red"}
+        self.outpost_spinning: Dict[str, bool] = {"blue_outpost_pos": True, "red_outpost_pos": True}
         self.blue_control_score: float = 0.0
         self.red_control_score: float = 0.0
 
@@ -1291,6 +1297,14 @@ class RMUC2027SentryEnv:
             "red_base_pos": True,
         }
         self.position_capture_progress_s = {k: 0.0 for k in self.position_owner}
+        self.outpost_owner = {
+            "blue_outpost_pos": "blue",
+            "red_outpost_pos": "red",
+        }
+        self.outpost_spinning = {
+            "blue_outpost_pos": True,
+            "red_outpost_pos": True,
+        }
         self.blue_control_score = 0.0
         self.red_control_score = 0.0
         self.max_base_hp_deficit = {"blue": 0.0, "red": 0.0}
@@ -3000,12 +3014,23 @@ class RMUC2027SentryEnv:
             self.__dict__["_battlefield_pos_points"] = pos_points
 
         alive_robots = [r for r in self.robots.values() if r.alive]
+        # §5.6.1 & Q&A #182: Outpost armor permanently stops rotating after 3:00 or when opponent base armor opens
+        if self.match_time_s >= 180.0:
+            self.outpost_spinning["blue_outpost_pos"] = False
+            self.outpost_spinning["red_outpost_pos"] = False
+        if self.base_armor_open.get("red", False):
+            self.outpost_spinning["blue_outpost_pos"] = False
+        if self.base_armor_open.get("blue", False):
+            self.outpost_spinning["red_outpost_pos"] = False
+
         for pos_name, (p1x, p1y), (p2x, p2y) in pos_points:
             owner = self.position_owner[pos_name]
-            attacker = "red" if owner == "blue" else "blue"
+            other = "red" if owner == "blue" else "blue"
+            is_outpost = pos_name.endswith("_outpost_pos")
+            initial_owner = "blue" if pos_name.startswith("blue_") else "red"
 
             owner_present = False
-            attacker_present = False
+            other_present = False
             for r in alive_robots:
                 dx1 = r.x - p1x
                 dy1 = r.y - p1y
@@ -3013,7 +3038,7 @@ class RMUC2027SentryEnv:
                     if r.team == owner:
                         owner_present = True
                     else:
-                        attacker_present = True
+                        other_present = True
                     continue
                 dx2 = r.x - p2x
                 dy2 = r.y - p2y
@@ -3021,19 +3046,43 @@ class RMUC2027SentryEnv:
                     if r.team == owner:
                         owner_present = True
                     else:
-                        attacker_present = True
+                        other_present = True
 
-            if attacker_present and not owner_present:
-                self.position_capture_progress_s[pos_name] += dt
-                if self.position_capture_progress_s[pos_name] >= self.config.capture_duration_s:
-                    self.position_owner[pos_name] = attacker
-                    self.position_full_control[pos_name] = False
-                    self.position_capture_progress_s[pos_name] = 0.0
-            elif not attacker_present:
-                self.position_capture_progress_s[pos_name] = max(
-                    0.0, self.position_capture_progress_s[pos_name] - dt
-                )
-            # If both present (contested): progress pauses
+            if self.position_full_control[pos_name]:
+                # Table 5-21 Rule 1: Other team's continuous 5s activation turns Owner's Full -> Other's Temp Control
+                if other_present and not owner_present:
+                    self.position_capture_progress_s[pos_name] += dt
+                    if self.position_capture_progress_s[pos_name] >= self.config.capture_duration_s:
+                        self.position_owner[pos_name] = other
+                        self.position_full_control[pos_name] = False
+                        self.position_capture_progress_s[pos_name] = 0.0
+                elif not other_present:
+                    self.position_capture_progress_s[pos_name] = max(
+                        0.0, self.position_capture_progress_s[pos_name] - dt
+                    )
+                # Both present -> progress pauses
+            else:
+                # Table 5-21 Rule 2: Owner absent for 5s turns Owner's Temp -> Other's Full Control
+                # Table 5-20: Base positions only support Full Control for their initial_owner.
+                can_other_full = is_outpost or (other == initial_owner)
+                if can_other_full:
+                    if not owner_present:
+                        self.position_capture_progress_s[pos_name] += dt
+                        if self.position_capture_progress_s[pos_name] >= self.config.capture_duration_s:
+                            self.position_owner[pos_name] = other
+                            self.position_full_control[pos_name] = True
+                            self.position_capture_progress_s[pos_name] = 0.0
+                            # §5.6.1 & Q&A #192 Path 2: Outpost destroyed & flipped to other's Full -> Rebuild 500 HP
+                            if is_outpost:
+                                side = initial_owner
+                                cur_hp = self.blue_outpost_hp if side == "blue" else self.red_outpost_hp
+                                if cur_hp <= 0.0:
+                                    self._rebuild_outpost(side, other)
+                    elif not other_present:
+                        self.position_capture_progress_s[pos_name] = max(
+                            0.0, self.position_capture_progress_s[pos_name] - dt
+                        )
+                    # Both present -> progress pauses
 
         # Control Score accumulation:
         # Both Outpost Positions -> +1 Control/s; Both Base Positions -> +3 Control/s
@@ -3080,19 +3129,57 @@ class RMUC2027SentryEnv:
         elif red_on_buff and not blue_on_buff:
             self.central_buff_owner = -1
 
-    def apply_base_damage(self, target_team: str, raw_damage: float) -> float:
+    def _rebuild_outpost(self, side: str, new_owner: str) -> None:
+        """§5.6.1 & Q&A #192/#416: Rebuild outpost on `side` pedestal as `new_owner`'s with 500 HP (non-spinning)."""
+        pos_name = f"{side}_outpost_pos"
+        self.outpost_owner[pos_name] = new_owner
+        self.outpost_spinning[pos_name] = False
+        if side == "blue":
+            self.blue_outpost_hp = 500.0
+        else:
+            self.red_outpost_hp = 500.0
+
+    def _is_base_shielded(self, target_team: str) -> bool:
+        """§5.6.1 & Q&A #316/#416: Base has 100% defense iff own outpost position is in own Full Control."""
+        pos_name = f"{target_team}_outpost_pos"
+        return (
+            self.position_owner.get(pos_name) == target_team
+            and bool(self.position_full_control.get(pos_name, False))
+        )
+
+    def _logistics_factor(self, team: str) -> float:
+        """§5.6.1 Table 5-19: Logistics factor λ = 1 - (base_hp_lost / 20000), clamped to [0.5, 1.0]."""
+        base_hp = self.blue_base_hp if team == "blue" else self.red_base_hp
+        lost = max(0.0, float(self.config.base_max_hp) - float(base_hp))
+        return float(max(0.5, min(1.0, 1.0 - lost / 20000.0)))
+
+    def is_42mm_damage_shielded(self, shooter_team: str) -> bool:
+        """§5.1.1 & §5.4.2 & Q&A #59: Check whether enemy armor currently shields 42mm damage from `shooter_team`."""
+        he = self.robots.get(f"{shooter_team}_hero_engineer")
+        if he is None or not he.launcher_unlocked:
+            return True
+        if not he.alive:
+            return (self.match_time_s - he.death_time_s) >= 3.0
+        if he.ammo <= 0:
+            return True
+        if (self.match_time_s - he.last_42mm_fire_time_s) >= 4.0:
+            return True
+        return False
+
+    def apply_base_damage(self, target_team: str, raw_damage: float, *, ignore_defense: bool = False) -> float:
         """Apply damage to a team's base, respecting Full Outpost Control 100% defense and rune/assembly defense."""
-        if self.position_full_control[f"{target_team}_outpost_pos"]:
-            return 0.0
         dmg = max(0.0, float(raw_damage))
-        def_buff = 0.0
-        if self.rune_buff_remaining_s.get(target_team, 0.0) > 0.0:
-            def_buff = max(def_buff, float(self.config.small_rune_defense_buff))
-        if self.large_rune_buff_remaining_s.get(target_team, 0.0) > 0.0:
-            def_buff = max(def_buff, float(self.large_rune_def_buff.get(target_team, 0.0)))
-        if self.config.enable_gold_economy:
-            def_buff = max(def_buff, float(self.team_assembly_def_buff.get(target_team, 0.0)))
-        dmg *= max(0.0, 1.0 - def_buff)
+        if not ignore_defense:
+            if self._is_base_shielded(target_team):
+                return 0.0
+            def_buff = 0.0
+            if self.rune_buff_remaining_s.get(target_team, 0.0) > 0.0:
+                def_buff = max(def_buff, float(self.config.small_rune_defense_buff))
+            if self.large_rune_buff_remaining_s.get(target_team, 0.0) > 0.0:
+                def_buff = max(def_buff, float(self.large_rune_def_buff.get(target_team, 0.0)))
+            if self.config.enable_gold_economy:
+                def_buff = max(def_buff, float(self.team_assembly_def_buff.get(target_team, 0.0)))
+            dmg *= max(0.0, 1.0 - def_buff)
         if target_team == "blue":
             self.blue_base_hp = max(0.0, self.blue_base_hp - dmg)
             self.base_min_hp["blue"] = min(self.base_min_hp["blue"], self.blue_base_hp)
@@ -3468,7 +3555,7 @@ class RMUC2027SentryEnv:
             )
             in_own_outpost = (
                 self.team_outpost_buff_disabled_s.get(team, 0.0) <= 0.0
-                and self.position_full_control.get(f"{team}_outpost_pos", False)
+                and self._is_base_shielded(team)
                 and (r.x - ox) ** 2 + (r.y - oy) ** 2 <= 4.84
             )
             in_highground = self._is_on_own_highground(r)
@@ -3618,7 +3705,7 @@ class RMUC2027SentryEnv:
 
         if self.team_heavy_lob_enabled.get(team, False):
             # If enemy base is still 100% protected by Full Outpost Control, first help break enemy outpost
-            if self.position_full_control.get(f"{enemy_team}_outpost_pos", True):
+            if self._is_base_shielded(enemy_team):
                 if self.config.enable_outpost_attack and enemy_outpost_hp > 0.0:
                     ox, oy = _objective_physical_center(self.arena, "outpost", enemy_team)
                     sign = 1.0 if team == "blue" else -1.0
@@ -3689,7 +3776,7 @@ class RMUC2027SentryEnv:
             return False
         enemy_team = "red" if shooter.team == "blue" else "blue"
         enemy_base_hp = self.red_base_hp if shooter.team == "blue" else self.blue_base_hp
-        if enemy_base_hp <= 0.0 or self.position_full_control.get(f"{enemy_team}_outpost_pos", True):
+        if enemy_base_hp <= 0.0 or self._is_base_shielded(enemy_team):
             return False
         spots = _heavy_lob_spots(self.arena, shooter.team)
         sx, sy = spots[self.team_heavy_lob_spot_idx.get(shooter.team, 0) % len(spots)]
@@ -3703,7 +3790,7 @@ class RMUC2027SentryEnv:
             return False
         enemy_team = "red" if shooter.team == "blue" else "blue"
         enemy_base_hp = self.red_base_hp if shooter.team == "blue" else self.blue_base_hp
-        if enemy_base_hp <= 0.0 or self.position_full_control.get(f"{enemy_team}_outpost_pos", True):
+        if enemy_base_hp <= 0.0 or self._is_base_shielded(enemy_team):
             return False
         if self.config.require_base_open_for_flat_attack and not self.base_armor_open.get(enemy_team, False):
             return False
@@ -3875,6 +3962,7 @@ class RMUC2027SentryEnv:
         r.respawn_invuln_elapsed_s = 0.0
         r.respawn_progress_s = 0.0
         r.respawn_required_s = float(round(10.0 + self.match_time_s / 10.0))
+        r.death_time_s = self.match_time_s
 
     def _update_teammate_respawn(self, dt: float) -> None:
         """§5.3.2 Independent referee respawn, weakened state, and 30s/10s invulnerability lifecycle."""
@@ -3898,7 +3986,9 @@ class RMUC2027SentryEnv:
                 if r.respawn_required_s <= 0.0:
                     self._begin_non_sentry_respawn(r)
                 rate = 4.0 if (in_supply or own_base_hp < 4000.0) else 1.0
-                r.respawn_progress_s += rate * dt
+                # §5.6.1 Table 5-19: Logistics factor λ slows respawn bar (required time = x / λ)
+                lam = self._logistics_factor(team)
+                r.respawn_progress_s += rate * lam * dt
                 if r.respawn_progress_s >= r.respawn_required_s:
                     r.alive = True
                     r.hp = max(1.0, 0.10 * r.max_hp)
@@ -3928,11 +4018,18 @@ class RMUC2027SentryEnv:
                     self.team_base_buff_disabled_s.get(team, 0.0) <= 0.0
                     and (r.x - bx) ** 2 + (r.y - by) ** 2 <= 4.84
                 )
-                in_outpost = (
-                    self.team_outpost_buff_disabled_s.get(team, 0.0) <= 0.0
-                    and self.position_full_control.get(f"{team}_outpost_pos", False)
-                    and (r.x - ox) ** 2 + (r.y - oy) ** 2 <= 4.84
-                )
+                in_outpost = False
+                for op_side in ("blue", "red"):
+                    op_pos = f"{op_side}_outpost_pos"
+                    if (
+                        self.team_outpost_buff_disabled_s.get(op_side, 0.0) <= 0.0
+                        and self.position_owner.get(op_pos) == team
+                        and self.position_full_control.get(op_pos, False)
+                    ):
+                        px, py = lm[op_side]["outpost"]
+                        if (r.x - px) ** 2 + (r.y - py) ** 2 <= 4.84:
+                            in_outpost = True
+                            break
                 if in_supply or in_base or in_outpost:
                     r.weakened = False
                     if r.respawn_invuln_elapsed_s >= 10.0:
@@ -3956,23 +4053,19 @@ class RMUC2027SentryEnv:
         if self.team_darts_remaining.get(shooter_team, 0) > 0:
             self.team_darts_remaining[shooter_team] -= 1
 
-        # Redirect target per official rules if outpost is already destroyed or still fully shielding base
+        # Redirect outpost target to base_fixed if victim's outpost is already destroyed or owned by shooter.
+        # Q&A #508: Dart damage ignores defense buffs, so base_* hits land directly on base even under 100% defense.
         victim_outpost_hp = self.blue_outpost_hp if victim == "blue" else self.red_outpost_hp
         eff_kind = target_kind
-        if eff_kind == "outpost" and victim_outpost_hp <= 0.0:
+        if eff_kind == "outpost" and (
+            victim_outpost_hp <= 0.0 or self.outpost_owner.get(f"{victim}_outpost_pos", victim) != victim
+        ):
             eff_kind = "base_fixed"
-        elif eff_kind != "outpost" and self.position_full_control.get(f"{victim}_outpost_pos", False) and victim_outpost_hp > 0.0:
-            eff_kind = "outpost"
 
         # Apply structural damage (200 nominal per dart) & record authoritative hit event
         dart_from = _semantic_anchor(self.arena, "dart_launch", shooter_team)
         if eff_kind == "outpost":
-            if victim == "blue":
-                applied_dart = min(self.blue_outpost_hp, 200.0)
-                self.blue_outpost_hp = max(0.0, self.blue_outpost_hp - 200.0)
-            else:
-                applied_dart = min(self.red_outpost_hp, 200.0)
-                self.red_outpost_hp = max(0.0, self.red_outpost_hp - 200.0)
+            applied_dart = self.apply_outpost_damage(victim, 200.0)
             self.team_outpost_buff_disabled_s[victim] = 30.0
             if applied_dart > 0.0:
                 tx, ty = _objective_physical_center(self.arena, "outpost", victim)
@@ -3989,7 +4082,7 @@ class RMUC2027SentryEnv:
                     }
                 )
         else:
-            applied_dart = self.apply_base_damage(victim, 200.0)
+            applied_dart = self.apply_base_damage(victim, 200.0, ignore_defense=True)
             self.team_base_buff_disabled_s[victim] = 30.0
             if applied_dart > 0.0:
                 tx, ty = _objective_physical_center(self.arena, "base", victim)
@@ -4027,12 +4120,13 @@ class RMUC2027SentryEnv:
                 self.team_dart_blind_remaining_s[victim],
             )
 
-        # Random/end moving target hits trigger team HP shock (20%/50%) and immediate base armor bloom
+        # Random/end moving target hits trigger team HP shock (20%/50%) and immediate base armor bloom.
+        # Q&A #309: Dart HP shock is a direct HP deduction (not damage), so it ignores invulnerability.
         hp_shock_ratio = 0.20 if eff_kind == "base_random_moving" else (0.50 if eff_kind == "base_end_moving" else 0.0)
         if hp_shock_ratio > 0.0:
             self.base_armor_open[victim] = True
             for r in self.robots.values():
-                if r.team == victim and r.alive and not self._is_robot_invulnerable(r):
+                if r.team == victim and r.alive:
                     r.hp = max(0.0, r.hp - hp_shock_ratio * r.max_hp)
                     r.last_damaged_time_s = self.match_time_s
                     if r.hp <= 0.0:
@@ -4505,15 +4599,22 @@ class RMUC2027SentryEnv:
             # Supply zone heal + ammo replenishment (V4: sentry cap + cooldown + anti-camping penalty)
             sx, sy = supply_by_team[r.team]
             supply_dist = math.hypot(r.x - sx, r.y - sy)
+            lam_heal = (
+                self._logistics_factor(r.team)
+                if (self.config.enable_teammate_respawn or self.config.enable_official_sentry_supply_heal)
+                else 1.0
+            )
+            in_supply_heal = False
             if r.role == "sentry":
                 if supply_dist < 2.2:
+                    in_supply_heal = True
                     if self.config.enable_official_sentry_supply_heal:
-                        # RMUC 2027 §5.3.1: continuous 10% Max HP/s (25%/s after 4:00 when out of combat >= 6s)
+                        # RMUC 2027 §5.3.1 & Table 5-19: continuous 10% Max HP/s * λ (25%/s * λ after 4:00 & OOC >= 6s)
                         post_4m_ooc = (
                             self.match_time_s >= 240.0
                             and (self.match_time_s - r.last_damaged_time_s) >= 6.0
                         )
-                        heal_rate = (0.25 if post_4m_ooc else 0.10) * r.max_hp
+                        heal_rate = (0.25 if post_4m_ooc else 0.10) * r.max_hp * lam_heal
                         r.hp = min(r.max_hp, r.hp + heal_rate * dt)
                         if (not enable_gold) and r.ammo < r.max_ammo:
                             r.ammo = min(r.max_ammo, r.ammo + max(1, int(40 * dt)))
@@ -4526,7 +4627,7 @@ class RMUC2027SentryEnv:
                                     self.config.supply_camp_penalty_per_s * dt
                                 )
                     else:
-                        heal_rate = 0.10 * r.max_hp  # RMUC 2027: 10% Max HP/s
+                        heal_rate = 0.10 * r.max_hp * lam_heal  # RMUC 2027: 10% Max HP/s * λ
                         if (
                             self.match_time_s + 1e-9 >= r.supply_cooldown_until_s
                             and r.hp < r.max_hp
@@ -4551,16 +4652,42 @@ class RMUC2027SentryEnv:
                                     self.config.supply_camp_penalty_per_s * dt
                                 )
             elif supply_dist < 2.0:
-                # §5.3.1: 10% Max HP/s (25%/s after 4:00 when out of combat >= 6s)
+                in_supply_heal = True
+                # §5.3.1 & Table 5-19: 10% Max HP/s * λ (25%/s * λ after 4:00 when out of combat >= 6s)
                 post_4m_ooc = (
                     self.config.enable_teammate_respawn
                     and self.match_time_s >= 240.0
                     and (self.match_time_s - r.last_damaged_time_s) >= 6.0
                 )
-                heal_rate = (0.25 if post_4m_ooc else 0.10) * r.max_hp
+                heal_rate = (0.25 if post_4m_ooc else 0.10) * r.max_hp * lam_heal
                 r.hp = min(r.max_hp, r.hp + heal_rate * dt)
                 if (not enable_gold) and r.ammo < r.max_ammo:
                     r.ammo = min(r.max_ammo, r.ammo + max(1, int(40 * dt)))
+
+            # RMUC 2027 §5.3.1 & Q&A #48/#308: Outpost buff point heals at 50% of current Supply Zone rate
+            # (inherits 10% / post-4:00-OOC-25% and logistics factor λ, works even in combat)
+            if (
+                not in_supply_heal
+                and r.hp < r.max_hp
+                and (self.config.enable_teammate_respawn or self.config.enable_official_sentry_supply_heal)
+            ):
+                lm_op = _build_arena_landmarks(self.arena)
+                for op_side in ("blue", "red"):
+                    op_pos = f"{op_side}_outpost_pos"
+                    if (
+                        self.team_outpost_buff_disabled_s.get(op_side, 0.0) <= 0.0
+                        and self.position_owner.get(op_pos) == r.team
+                        and self.position_full_control.get(op_pos, False)
+                    ):
+                        ox_h, oy_h = lm_op[op_side]["outpost"]
+                        if (r.x - ox_h) ** 2 + (r.y - oy_h) ** 2 <= 4.84:
+                            post_4m_ooc = (
+                                self.match_time_s >= 240.0
+                                and (self.match_time_s - r.last_damaged_time_s) >= 6.0
+                            )
+                            outpost_heal_rate = 0.5 * (0.25 if post_4m_ooc else 0.10) * r.max_hp * lam_heal
+                            r.hp = min(r.max_hp, r.hp + outpost_heal_rate * dt)
+                            break
 
             # RMUC 2027 §5.6.4.3: Non-remote ammo replenishment while on own 制高点 (free only when gold economy off)
             if (not enable_gold) and enable_lob and r.ammo < r.max_ammo and self._is_on_own_highground(r):
@@ -4595,61 +4722,30 @@ class RMUC2027SentryEnv:
 
             shooter_atk_mult = self._robot_combat_modifiers(shooter)[0] if enable_large_rune else 1.0
 
-            target = self._select_combat_target(shooter)
+            # Heavy lobbing constraint (a): when stationed at lob spot with enemy base lob-eligible,
+            # Heavy robot focuses exclusively on lobbing the enemy base and does NOT shoot other robots.
+            heavy_lobbing_now = self.can_heavy_lob_enemy_base(shooter)
+            target = None if heavy_lobbing_now else self._select_combat_target(shooter)
+            target_outpost_side = (
+                None
+                if heavy_lobbing_now
+                else (self._target_outpost_side(shooter) if self.config.enable_outpost_attack else None)
+            )
             prefer_outpost = (
-                self.config.enable_outpost_attack
+                target_outpost_side is not None
                 and self.config.enable_semantic_queue
                 and shooter.role == "sentry"
                 and (self.current_semantic_context.get(shooter.team) or {}).get("priority") == "outpost"
-                and self.can_attack_enemy_outpost(shooter)
             )
             if target is None or prefer_outpost:
-                if self.config.enable_outpost_attack and self.can_attack_enemy_outpost(shooter):
-                    rng = self._robot_rngs[rid]
-                    enemy_team = "red" if shooter.team == "blue" else "blue"
-                    hit_prob = self._outpost_hit_probability(shooter)
-                    if self._consume_ammo(shooter):
-                        shooter.heat += shot_heat
-                        shooter.fire_cooldown_s = shooter.fire_interval_s / max(0.1, self.config.outpost_fire_rate_mult)
-                        if shooter.role == "standard":
-                            self._grant_infantry_xp(shooter, 1.0)
-                        if rng.random() < hit_prob:
-                            dmg = shooter.damage_per_shot * shooter_atk_mult
-                            def_b = 0.0
-                            if self.rune_buff_remaining_s.get(enemy_team, 0.0) > 0.0:
-                                def_b = max(def_b, self.config.small_rune_defense_buff)
-                            if self.large_rune_buff_remaining_s.get(enemy_team, 0.0) > 0.0:
-                                def_b = max(def_b, self.large_rune_def_buff.get(enemy_team, 0.0))
-                            if enable_gold:
-                                def_b = max(def_b, self.team_assembly_def_buff.get(enemy_team, 0.0))
-                            dmg *= max(0.0, 1.0 - def_b)
-                            applied_out = self.apply_outpost_damage(enemy_team, dmg)
-                            if applied_out > 0.0:
-                                if shooter.role == "standard":
-                                    self._grant_infantry_xp(shooter, 2.0 * applied_out)
-                                ox_t, oy_t = _objective_physical_center(self.arena, "outpost", enemy_team)
-                                self.last_substep_hit_events.append(
-                                    {
-                                        "kind": "outpost",
-                                        "shooter_id": rid,
-                                        "target_id": f"{enemy_team}_outpost",
-                                        "team": shooter.team,
-                                        "from": (float(shooter.x), float(shooter.y)),
-                                        "to": (float(ox_t), float(oy_t)),
-                                        "dmg": round(float(applied_out), 1),
-                                    }
-                                )
-                                if rid == "blue_sentry":
-                                    self._step_ego_direct_dmg += applied_out
-                                    if shooter.posture == SentryPosture.ATTACK:
-                                        self._step_ego_attack_posture_dmg += applied_out
-                elif target is None and self.can_heavy_lob_enemy_base(shooter):
+                if heavy_lobbing_now:
                     rng = self._robot_rngs[rid]
                     enemy_team = "red" if shooter.team == "blue" else "blue"
                     hit_prob = self._heavy_base_lob_hit_probability(shooter)
                     if self._consume_ammo(shooter):
                         shooter.heat += shot_heat
                         shooter.fire_cooldown_s = shooter.fire_interval_s
+                        shooter.last_42mm_fire_time_s = self.match_time_s
                         if rng.random() < hit_prob:
                             applied_lob = self.apply_base_damage(enemy_team, shooter.damage_per_shot * shooter_atk_mult)
                             if applied_lob > 0.0:
@@ -4665,6 +4761,47 @@ class RMUC2027SentryEnv:
                                         "dmg": round(float(applied_lob), 1),
                                     }
                                 )
+                elif target_outpost_side is not None:
+                    rng = self._robot_rngs[rid]
+                    enemy_team = self.outpost_owner.get(f"{target_outpost_side}_outpost_pos", target_outpost_side)
+                    hit_prob = self._outpost_hit_probability(shooter, pos_side=target_outpost_side)
+                    if self._consume_ammo(shooter):
+                        shooter.heat += shot_heat
+                        shooter.fire_cooldown_s = shooter.fire_interval_s / max(0.1, self.config.outpost_fire_rate_mult)
+                        if shooter.role == "hero_engineer":
+                            shooter.last_42mm_fire_time_s = self.match_time_s
+                        if shooter.role == "standard":
+                            self._grant_infantry_xp(shooter, 1.0)
+                        if rng.random() < hit_prob:
+                            dmg = shooter.damage_per_shot * shooter_atk_mult
+                            def_b = 0.0
+                            if self.rune_buff_remaining_s.get(enemy_team, 0.0) > 0.0:
+                                def_b = max(def_b, self.config.small_rune_defense_buff)
+                            if self.large_rune_buff_remaining_s.get(enemy_team, 0.0) > 0.0:
+                                def_b = max(def_b, self.large_rune_def_buff.get(enemy_team, 0.0))
+                            if enable_gold:
+                                def_b = max(def_b, self.team_assembly_def_buff.get(enemy_team, 0.0))
+                            dmg *= max(0.0, 1.0 - def_b)
+                            applied_out = self.apply_outpost_damage(target_outpost_side, dmg)
+                            if applied_out > 0.0:
+                                if shooter.role == "standard":
+                                    self._grant_infantry_xp(shooter, 2.0 * applied_out)
+                                ox_t, oy_t = _objective_physical_center(self.arena, "outpost", target_outpost_side)
+                                self.last_substep_hit_events.append(
+                                    {
+                                        "kind": "outpost",
+                                        "shooter_id": rid,
+                                        "target_id": f"{target_outpost_side}_outpost",
+                                        "team": shooter.team,
+                                        "from": (float(shooter.x), float(shooter.y)),
+                                        "to": (float(ox_t), float(oy_t)),
+                                        "dmg": round(float(applied_out), 1),
+                                    }
+                                )
+                                if rid == "blue_sentry":
+                                    self._step_ego_direct_dmg += applied_out
+                                    if shooter.posture == SentryPosture.ATTACK:
+                                        self._step_ego_attack_posture_dmg += applied_out
                 elif target is None and self.can_flat_attack_enemy_base(shooter):
                     rng = self._robot_rngs[rid]
                     enemy_team = "red" if shooter.team == "blue" else "blue"
@@ -4673,6 +4810,8 @@ class RMUC2027SentryEnv:
                     if self._consume_ammo(shooter):
                         shooter.heat += shot_heat
                         shooter.fire_cooldown_s = shooter.fire_interval_s
+                        if shooter.role == "hero_engineer":
+                            shooter.last_42mm_fire_time_s = self.match_time_s
                         if shooter.role == "standard":
                             self._grant_infantry_xp(shooter, 1.0)
                         if rng.random() < hit_prob:
@@ -4718,6 +4857,8 @@ class RMUC2027SentryEnv:
                 continue
             shooter.heat += shot_heat
             shooter.fire_cooldown_s = shooter.fire_interval_s
+            if shooter.role == "hero_engineer":
+                shooter.last_42mm_fire_time_s = self.match_time_s
             if shooter.role == "standard":
                 self._grant_infantry_xp(shooter, 1.0)
 
@@ -4902,7 +5043,7 @@ class RMUC2027SentryEnv:
             self.config.enable_fortress_mechanics
             and is_lead_attacker
             and self.base_armor_open.get(enemy_team, False)
-            and not self.position_full_control.get(f"{enemy_team}_outpost_pos", True)
+            and not self._is_base_shielded(enemy_team)
         ):
             bx, by = _objective_physical_center(self.arena, "base", enemy_team)
             sign = 1.0 if team == "blue" else -1.0
@@ -4975,57 +5116,84 @@ class RMUC2027SentryEnv:
         tan_pitch = math.tan(math.radians(max(1.0, min(85.0, pitch_deg))))
         return dz / tan_pitch
 
-    def can_attack_enemy_outpost(self, shooter: RobotState) -> bool:
-        """Check if `shooter` can legally hit enemy outpost (alive, d_min(pitch) <= dist <= 5.5m, 3D LOS)."""
+    def _target_outpost_side(self, shooter: RobotState) -> Optional[str]:
+        """Return pedestal side ('blue'/'red') of an enemy-owned alive outpost that `shooter` can legally hit."""
         if not shooter.alive:
-            return False
+            return None
         if shooter.role == "hero_engineer" and shooter.phase != HeroEngineerPhase.COMBAT:
-            return False
-        enemy_team = "red" if shooter.team == "blue" else "blue"
-        enemy_hp = self.red_outpost_hp if shooter.team == "blue" else self.blue_outpost_hp
-        if enemy_hp <= 0.0:
-            return False
-        ox, oy = _objective_physical_center(self.arena, "outpost", enemy_team)
-        dist = math.hypot(ox - shooter.x, oy - shooter.y)
+            return None
         d_min = self.outpost_min_range_m(shooter.z, role=shooter.role)
-        if dist < d_min or dist > self.config.outpost_max_range_m:
-            return False
         gun_h = self._role_gun_height_m(shooter.role)
-        # Aim at exterior rotating outpost armor surface (~0.55m from pillar center)
-        # so the 1.92m CAD outpost top roof does not self-occlude LOS to 1.62m armor.
-        if isinstance(self.arena, ArenaMap25D) and dist > 0.65:
-            ux, uy = (ox - shooter.x) / dist, (oy - shooter.y) / dist
-            tx, ty = ox - ux * 0.55, oy - uy * 0.55
-        else:
-            tx, ty = ox, oy
-        return _arena_has_los(
-            self.arena,
-            shooter.x,
-            shooter.y,
-            shooter.z + gun_h,
-            tx,
-            ty,
-            self.config.outpost_armor_height_m,
-        )
+        enemy_default = "red" if shooter.team == "blue" else "blue"
+        # Prefer the enemy's initial outpost pedestal first, then own pedestal if enemy rebuilt it
+        for side in (enemy_default, shooter.team):
+            pos_name = f"{side}_outpost_pos"
+            if self.outpost_owner.get(pos_name, side) == shooter.team:
+                continue
+            hp = self.blue_outpost_hp if side == "blue" else self.red_outpost_hp
+            if hp <= 0.0:
+                continue
+            ox, oy = _objective_physical_center(self.arena, "outpost", side)
+            dist = math.hypot(ox - shooter.x, oy - shooter.y)
+            if dist < d_min or dist > self.config.outpost_max_range_m:
+                continue
+            # Aim at exterior outpost armor surface (~0.55m from pillar center)
+            # so the 1.92m CAD outpost top roof does not self-occlude LOS to 1.62m armor.
+            if isinstance(self.arena, ArenaMap25D) and dist > 0.65:
+                ux, uy = (ox - shooter.x) / dist, (oy - shooter.y) / dist
+                tx, ty = ox - ux * 0.55, oy - uy * 0.55
+            else:
+                tx, ty = ox, oy
+            if _arena_has_los(
+                self.arena,
+                shooter.x,
+                shooter.y,
+                shooter.z + gun_h,
+                tx,
+                ty,
+                self.config.outpost_armor_height_m,
+            ):
+                return side
+        return None
 
-    def apply_outpost_damage(self, target_team: str, raw_damage: float) -> float:
-        """Apply damage to a team's outpost; destroying it clears Full Outpost Control."""
+    def can_attack_enemy_outpost(self, shooter: RobotState) -> bool:
+        """Check if `shooter` can legally hit an enemy-owned outpost (alive, d_min(pitch) <= dist <= 5.5m, 3D LOS)."""
+        return self._target_outpost_side(shooter) is not None
+
+    def apply_outpost_damage(self, target_side: str, raw_damage: float) -> float:
+        """Apply damage to the outpost on `target_side` pedestal; handles Table 5-21 Rules 3/4 & §5.6.1 rebuild."""
         dmg = max(0.0, float(raw_damage))
-        if target_team == "blue":
-            applied = min(self.blue_outpost_hp, dmg)
-            self.blue_outpost_hp = max(0.0, self.blue_outpost_hp - applied)
-            if self.blue_outpost_hp <= 0.0:
-                self.position_full_control["blue_outpost_pos"] = False
-            return applied
-        applied = min(self.red_outpost_hp, dmg)
-        self.red_outpost_hp = max(0.0, self.red_outpost_hp - applied)
-        if self.red_outpost_hp <= 0.0:
-            self.position_full_control["red_outpost_pos"] = False
+        pos_name = f"{target_side}_outpost_pos"
+        cur_hp = self.blue_outpost_hp if target_side == "blue" else self.red_outpost_hp
+        applied = min(cur_hp, dmg)
+        new_hp = max(0.0, cur_hp - applied)
+        if target_side == "blue":
+            self.blue_outpost_hp = new_hp
+        else:
+            self.red_outpost_hp = new_hp
+
+        if cur_hp > 0.0 and new_hp <= 0.0:
+            # §5.6.1: Outpost armor permanently stops rotating upon first destruction
+            self.outpost_spinning[pos_name] = False
+            prev_owner = self.outpost_owner.get(pos_name, target_side)
+            attacker = "red" if prev_owner == "blue" else "blue"
+            if self.position_owner.get(pos_name) == prev_owner and self.position_full_control.get(pos_name, False):
+                # Table 5-21 Rule 3: Owner Full Control -> Owner Temp Control (0 HP, not rebuilt yet)
+                self.position_full_control[pos_name] = False
+                self.position_capture_progress_s[pos_name] = 0.0
+            elif self.position_owner.get(pos_name) == attacker and (not self.position_full_control.get(pos_name, True)):
+                # Table 5-21 Rule 4 & Q&A #192 Path 1: Attacker Temp Control -> Attacker Full Control + Rebuild 500 HP
+                self.position_full_control[pos_name] = True
+                self.position_capture_progress_s[pos_name] = 0.0
+                self._rebuild_outpost(target_side, attacker)
         return applied
 
-    def _outpost_hit_probability(self, shooter: RobotState) -> float:
-        """All roles hit rotating outpost at 85% base rate (with shooter motion penalty if moving)."""
-        prob = float(self.config.outpost_hit_prob) * self._episode_hit_prob_mult
+    def _outpost_hit_probability(self, shooter: RobotState, pos_side: Optional[str] = None) -> float:
+        """Hit rate vs outpost: 85% while rotating (§5.6.1), 95% after armor stops rotating."""
+        side = pos_side if pos_side is not None else ("red" if shooter.team == "blue" else "blue")
+        spinning = self.outpost_spinning.get(f"{side}_outpost_pos", True)
+        base_prob = float(self.config.outpost_hit_prob) if spinning else 0.95
+        prob = base_prob * self._episode_hit_prob_mult
         if self.config.use_v8_dynamic_hit_model:
             if math.hypot(shooter.vx, shooter.vy) > 0.25:
                 prob *= self.config.hit_shooter_moving_mult
