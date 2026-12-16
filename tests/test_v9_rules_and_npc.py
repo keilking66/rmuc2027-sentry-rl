@@ -1344,9 +1344,11 @@ def test_v9_capability_profile_distributions_power_speed_spin_and_leveling(cad_a
     assert 0.06 <= counts["red_sentry_stairs"] / n <= 0.14
     assert 0.06 <= counts["red_sentry_bumpy"] / n <= 0.14
     assert 0.74 <= counts["red_sentry_tunnel"] / n <= 0.86
-    assert 0.03 <= counts["inf_all"] / (4 * n) <= 0.075
-    assert 0.66 <= counts["inf_tun"] / (4 * n) <= 0.74
-    assert 0.21 <= counts["inf_stairs"] / (4 * n) <= 0.29
+    # Blue infantry: 10% both tunnel_only, 90% tunnel+stairs (0% all_terrain); Red infantry: 5/70/25
+    # Combined across 4*n: all_terrain ~2.5%, tunnel_only ~62.5%, stairs_only ~35%
+    assert 0.015 <= counts["inf_all"] / (4 * n) <= 0.04
+    assert 0.57 <= counts["inf_tun"] / (4 * n) <= 0.68
+    assert 0.30 <= counts["inf_stairs"] / (4 * n) <= 0.40
     assert counts["inf_diff_pair"] > 500  # Both infantry on a team frequently differ in terrain capability
     assert 0.25 <= counts["inf_power"] / (4 * n) <= 0.35
     assert 0.45 <= counts["inf_burst"] / (4 * n) <= 0.55
@@ -1910,3 +1912,33 @@ def test_table_5_2_official_dart_damage_values(cad_arena) -> None:
     assert env.red_base_hp == pytest.approx(b0 - 1300.0)
     env.trigger_dart_hit("blue", "base_end_moving")
     assert env.red_base_hp == pytest.approx(b0 - 2550.0)
+
+
+def test_blue_infantry_pair_prior_and_official_radar_tiers() -> None:
+    """Our blue infantry: 10% both tunnel_only, 90% one tunnel_only + one stairs_only; radar tiers match RMUC 2026."""
+    from rmuc2027_sim.capability_profile import sample_match_capability_profiles
+
+    both_tunnel = 0
+    mixed_ts = 0
+    radar_counts = {"offline": 0, "weak": 0, "mid": 0, "strong": 0}
+    n = 500
+    for s in range(1000, 1000 + n):
+        mp = sample_match_capability_profiles(seed=s, enable_second_infantry=True)
+        t1 = mp.robot("blue_standard").terrain_mode
+        t2 = mp.robot("blue_standard_2").terrain_mode
+        pair = tuple(sorted((t1, t2)))
+        assert pair in (("tunnel_only", "tunnel_only"), ("stairs_only", "tunnel_only"))
+        if pair == ("tunnel_only", "tunnel_only"):
+            both_tunnel += 1
+        else:
+            mixed_ts += 1
+        for team in ("blue", "red"):
+            radar_counts[mp.teams[team].radar_tier] += 1
+
+    assert 0.05 <= both_tunnel / n <= 0.16
+    assert 0.84 <= mixed_ts / n <= 0.95
+    tot_r = 2 * n
+    assert 0.07 <= radar_counts["offline"] / tot_r <= 0.18
+    assert 0.30 <= radar_counts["weak"] / tot_r <= 0.46
+    assert 0.22 <= radar_counts["mid"] / tot_r <= 0.38
+    assert 0.14 <= radar_counts["strong"] / tot_r <= 0.27

@@ -35,6 +35,18 @@ InfantryChassisType = Literal["power", "hp"]
 InfantryLauncherType = Literal["burst", "cooling"]
 HeavyDoctrine = Literal["lob", "frontline"]
 VisionTier = Literal["weak", "mid", "strong"]
+RadarTier = Literal["offline", "weak", "mid", "strong"]
+
+# Official RMUC 2026 148-team `robot_data.json` radar calibration:
+# - eaRadarMarkerTime: 11.5% zero, p25=125.5s, p50=436.5s, p75=846.1s, p90=1402.1s, max=1967.0s
+# - eaRadarParseSuccCnt (double-vuln): 49.3% zero, p50=0.30, p75=1.40, p90=2.00
+# Maps tier -> (acc_prob, semi_prob, double_vuln_trigger_prob, trigger_delay_s)
+RADAR_TIER_SPECS: Dict[RadarTier, Tuple[float, float, float, float]] = {
+    "offline": (0.00, 0.00, 0.00, 999.0),
+    "weak": (0.52, 0.18, 0.25, 18.0),
+    "mid": (0.68, 0.18, 0.75, 8.0),
+    "strong": (0.82, 0.13, 1.00, 0.0),
+}
 
 # Official RMUC 2027 Table 5-15: Infantry cumulative XP thresholds for Levels 1..10 (p. 90)
 INFANTRY_XP_THRESHOLDS: Tuple[int, ...] = (
@@ -194,11 +206,19 @@ class CapabilityPriorConfig:
     enemy_sentry_stairs_prob: float = 0.10
     enemy_sentry_bumpy_prob: float = 0.10
 
-    # Infantry terrain traversal (sampled independently for standard & standard_2):
-    # 5% all_terrain, 70% tunnel_only, 25% stairs_only (1/2-step stairs only, no tunnels)
+    # Infantry terrain traversal:
+    # - Our infantry (blue): 10% both `tunnel_only`, 90% one `tunnel_only` + one `stairs_only`
+    # - Enemy infantry (red, sampled independently): 5% `all_terrain`, 70% `tunnel_only`, 25% `stairs_only`
+    blue_infantry_both_tunnel_prob: float = 0.10
     infantry_all_terrain_prob: float = 0.05
     infantry_tunnel_only_prob: float = 0.70
     infantry_stairs_only_prob: float = 0.25
+
+    # Radar tier priors calibrated from RMUC 2026 official 148-team robot_data.json
+    radar_offline_prob: float = 0.12
+    radar_weak_prob: float = 0.38
+    radar_mid_prob: float = 0.30
+    radar_strong_prob: float = 0.20
 
     # Infantry pre-match Referee System performance selections (Tables 5-17 & 5-18):
     # Empirical RMUC 2026 official broadcast video audit (12 Finals + Regional matches, 43 Lv1 infantry):
@@ -282,12 +302,22 @@ class TeamCapabilityProfile:
     archetype: str
     vision_tier: VisionTier
     robots: Dict[str, RobotCapabilityProfile] = field(default_factory=dict)
+    radar_tier: RadarTier = "mid"
+    radar_acc_prob: float = 0.68
+    radar_semi_prob: float = 0.18
+    radar_double_vuln_prob: float = 0.75
+    radar_double_vuln_delay_s: float = 8.0
 
     def to_dict(self) -> Dict[str, Any]:
         return {
             "team": self.team,
             "archetype": self.archetype,
             "vision_tier": self.vision_tier,
+            "radar_tier": self.radar_tier,
+            "radar_acc_prob": round(self.radar_acc_prob, 3),
+            "radar_semi_prob": round(self.radar_semi_prob, 3),
+            "radar_double_vuln_prob": round(self.radar_double_vuln_prob, 3),
+            "radar_double_vuln_delay_s": round(self.radar_double_vuln_delay_s, 1),
             "robots": {rid: prof.to_dict() for rid, prof in self.robots.items()},
         }
 
@@ -338,6 +368,7 @@ def sample_match_capability_profiles(
     """Deterministically sample a complete MatchCapabilityProfile from `seed` and `prior`."""
     p = prior if prior is not None else CapabilityPriorConfig()
     rng = np.random.default_rng(np.random.SeedSequence([int(seed), 9409]))
+    radar_rng = np.random.default_rng(np.random.SeedSequence([int(seed), 9474]))
 
     enemy_sentry_p = (
         float(enemy_sentry_stairs_prob_override)
@@ -376,6 +407,14 @@ def sample_match_capability_profiles(
         )
         team_vision: VisionTier = _sample_categorical(rng, vision_choices)
         base_anti, base_non = VISION_TIER_MULTIPLIERS[team_vision]
+        radar_choices = (
+            ("offline", p.radar_offline_prob),
+            ("weak", p.radar_weak_prob),
+            ("mid", p.radar_mid_prob),
+            ("strong", p.radar_strong_prob),
+        )
+        team_radar_tier: RadarTier = _sample_categorical(radar_rng, radar_choices)
+        r_acc, r_semi, r_dv_prob, r_dv_delay = RADAR_TIER_SPECS[team_radar_tier]
 
         robots_out: Dict[str, RobotCapabilityProfile] = {}
 
@@ -446,10 +485,27 @@ def sample_match_capability_profiles(
             base_speed_mps=estimate_speed_from_power_w("hero_engineer", he_pow),
         )
 
-        # 3) Infantry 1 & 2 (EACH sampled independently -> can have different terrain + chassis/launcher!)
+        # 3) Infantry 1 & 2:
+        #    - Blue (our team): 10% both `tunnel_only`, 90% one `tunnel_only` + one `stairs_only`
+        #    - Red (enemy): each sampled independently from `inf_terrain_choices`
         inf_ids = (f"{team}_standard", f"{team}_standard_2") if enable_second_infantry else (f"{team}_standard",)
-        for inf_id in inf_ids:
-            inf_terrain: TerrainMode = _sample_categorical(rng, inf_terrain_choices)
+        if team == "blue" and len(inf_ids) == 2:
+            if float(rng.random()) < p.blue_infantry_both_tunnel_prob:
+                blue_inf_terrains: Tuple[TerrainMode, ...] = ("tunnel_only", "tunnel_only")
+            else:
+                blue_inf_terrains = (
+                    ("tunnel_only", "stairs_only")
+                    if float(rng.random()) < 0.5
+                    else ("stairs_only", "tunnel_only")
+                )
+        elif team == "blue":
+            blue_inf_terrains = ("tunnel_only",)
+        else:
+            blue_inf_terrains = ()
+        for inf_idx, inf_id in enumerate(inf_ids):
+            inf_terrain: TerrainMode = (
+                blue_inf_terrains[inf_idx] if team == "blue" else _sample_categorical(rng, inf_terrain_choices)
+            )
             chassis: InfantryChassisType = (
                 "power" if (float(rng.random()) < p.infantry_chassis_power_prob) else "hp"
             )
@@ -478,6 +534,11 @@ def sample_match_capability_profiles(
             archetype=archetype,
             vision_tier=team_vision,
             robots=robots_out,
+            radar_tier=team_radar_tier,
+            radar_acc_prob=r_acc,
+            radar_semi_prob=r_semi,
+            radar_double_vuln_prob=r_dv_prob,
+            radar_double_vuln_delay_s=r_dv_delay,
         )
 
     return MatchCapabilityProfile(seed=int(seed), teams=teams_out)

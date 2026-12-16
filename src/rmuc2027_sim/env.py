@@ -1063,6 +1063,7 @@ class RMUC2027SentryEnv:
         self.team_radar_double_vuln_chances: Dict[str, int] = {"blue": 0, "red": 0}
         self.team_radar_double_vuln_used: Dict[str, int] = {"blue": 0, "red": 0}
         self.team_radar_double_vuln_remaining_s: Dict[str, float] = {"blue": 0.0, "red": 0.0}
+        self.team_radar_double_vuln_ready_s: Dict[str, float] = {"blue": -1.0, "red": -1.0}
         self._radar_tick_accum_s: float = 0.0
         self._radar_rng: np.random.Generator = np.random.default_rng(self._base_seed)
         self.blue_control_score: float = 0.0
@@ -1322,6 +1323,7 @@ class RMUC2027SentryEnv:
         self.team_radar_double_vuln_chances = {"blue": 0, "red": 0}
         self.team_radar_double_vuln_used = {"blue": 0, "red": 0}
         self.team_radar_double_vuln_remaining_s = {"blue": 0.0, "red": 0.0}
+        self.team_radar_double_vuln_ready_s = {"blue": -1.0, "red": -1.0}
         self._radar_tick_accum_s = 0.0
         self._radar_rng = np.random.default_rng(np.random.SeedSequence([self._base_seed, 9274]))
         self.blue_control_score = 0.0
@@ -3759,6 +3761,12 @@ class RMUC2027SentryEnv:
         for team in ("blue", "red"):
             enemy = "red" if team == "blue" else "blue"
             has_radar = self.team_has_radar_comms.get(team, True)
+            tp = self.match_capability_profile.teams.get(team) if self.match_capability_profile is not None else None
+            acc_p = float(tp.radar_acc_prob) if tp is not None else 0.68
+            semi_p = float(tp.radar_semi_prob) if tp is not None else 0.18
+            dv_prob = float(tp.radar_double_vuln_prob) if tp is not None else 0.75
+            dv_delay = float(tp.radar_double_vuln_delay_s) if tp is not None else 8.0
+            radar_active = has_radar and (acc_p > 0.0 or semi_p > 0.0)
             any_enemy_vuln = False
             any_enemy_in_combat = False
             for rid in self._robot_order:
@@ -3768,8 +3776,8 @@ class RMUC2027SentryEnv:
                 if not r.alive:
                     continue
                 for _ in range(ticks):
-                    if not has_radar:
-                        # Data interruption -> error decay
+                    if not radar_active:
+                        # Data interruption or offline radar -> error decay
                         r.radar_mark_x = (r.radar_mark_x - 0.8) if r.radar_mark_x < 0.0 else -0.8
                     else:
                         in_tunnel = bool(cad_arena is not None and cad_arena.is_in_tunnel(r.x, r.y))
@@ -3778,9 +3786,9 @@ class RMUC2027SentryEnv:
                             r.radar_mark_x = (r.radar_mark_x - 0.8) if r.radar_mark_x < 0.0 else -0.8
                         else:
                             u = float(self._radar_rng.random())
-                            if u < 0.72:
+                            if u < acc_p:
                                 r.radar_mark_x = (r.radar_mark_x + 1.0) if r.radar_mark_x > 0.0 else 1.0
-                            elif u < 0.90:
+                            elif u < acc_p + semi_p:
                                 r.radar_mark_x = (r.radar_mark_x + 0.5) if r.radar_mark_x > 0.0 else 0.5
                             else:
                                 r.radar_mark_x = (r.radar_mark_x - 0.8) if r.radar_mark_x < 0.0 else -0.8
@@ -3795,13 +3803,23 @@ class RMUC2027SentryEnv:
                 already_granted = self.team_radar_double_vuln_used[team] + self.team_radar_double_vuln_chances[team]
                 if total_earned > already_granted:
                     self.team_radar_double_vuln_chances[team] += total_earned - already_granted
-            # Auto-trigger Double Vulnerability when earned & enemies are actively fighting
+                    if self.team_radar_double_vuln_ready_s[team] < 0.0:
+                        if float(self._radar_rng.random()) < dv_prob:
+                            jitter = float(self._radar_rng.uniform(0.0, dv_delay)) if dv_delay > 0.0 else 0.0
+                            self.team_radar_double_vuln_ready_s[team] = self.match_time_s + jitter
+                        else:
+                            # Weak/unresponsive radar misses this double-vulnerability window
+                            self.team_radar_double_vuln_ready_s[team] = 1e9
+            # Auto-trigger Double Vulnerability once team's calibrated response delay has elapsed
             if (
                 self.team_radar_double_vuln_chances[team] > 0
                 and self.team_radar_double_vuln_remaining_s[team] <= 0.0
+                and self.team_radar_double_vuln_ready_s[team] >= 0.0
+                and self.match_time_s >= self.team_radar_double_vuln_ready_s[team]
                 and (any_enemy_in_combat or self.team_radar_double_vuln_chances[team] >= 2)
             ):
-                self.trigger_radar_double_vuln(team)
+                if self.trigger_radar_double_vuln(team):
+                    self.team_radar_double_vuln_ready_s[team] = -1.0
 
     def _update_large_rune(self, dt: float) -> None:
         """RMUC 2027 §5.6.3 Large Power Rune (unlocks at 3:00, 4:15, 5:30; Table 5-22/5-23 buffs)."""
