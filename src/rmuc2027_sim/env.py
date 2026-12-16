@@ -3703,8 +3703,10 @@ class RMUC2027SentryEnv:
                         r.pending_remote_ammo_eta_s = self.match_time_s + self.config.remote_ammo_delay_s
 
             # 7) §5.3.1 Remote Gold -> HP exchange when out of combat >= 6s (6s delay, +60% Max HP * λ)
+            # Skip wasteful remote HP purchase when already within 8m of own Supply (where healing is free).
             if (
                 (not in_supply)
+                and ((r.x - sx) ** 2 + (r.y - sy) ** 2 > 64.0)
                 and r.pending_remote_heal_eta_s < 0.0
                 and r.hp < 0.50 * r.max_hp
                 and (self.match_time_s - r.last_damaged_time_s) >= 6.0

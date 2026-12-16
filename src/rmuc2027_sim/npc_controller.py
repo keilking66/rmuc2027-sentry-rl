@@ -863,8 +863,21 @@ class SquadNPCController:
             )
             and (hp_ratio > 0.08)
         )
-        stay_healing = (st.intent == "retreat_supply") and (hp_ratio < 0.85 or needs_heal) and (not at_supply_long)
-        trigger_heal = (not at_supply_long) and (needs_heal or ((hp_ratio < self.params.retreat_hp_ratio) and not finishing_fortress))
+        has_pending_remote_heal = float(getattr(r, "pending_remote_heal_eta_s", -1.0)) >= 0.0
+        stay_healing = (
+            (st.intent == "retreat_supply")
+            and (hp_ratio < 0.85 or needs_heal)
+            and (not at_supply_long)
+            and (needs_heal or not has_pending_remote_heal or hp_ratio < 0.15)
+        )
+        trigger_heal = (not at_supply_long) and (
+            needs_heal
+            or (
+                (hp_ratio < self.params.retreat_hp_ratio)
+                and (not finishing_fortress)
+                and ((not has_pending_remote_heal) or hp_ratio < 0.15)
+            )
+        )
         if stay_healing or trigger_heal:
             target = self._safe_point(env, *lm_team["supply"])
             reason = "needs_supply_heal" if needs_heal else ("recover_to_85pct" if (stay_healing and not trigger_heal) else "low_hp_retreat")
@@ -1296,7 +1309,9 @@ class SquadNPCController:
             )
             and (hp_ratio > 0.08)
         )
-        stay_healing = (st.intent == "retreat_supply") and (hp_ratio < 0.85 or needs_heal)
+        sx_h, sy_h = lm_team["supply"]
+        near_supply_topoff = (math.hypot(he.x - sx_h, he.y - sy_h) <= 2.5) and (hp_ratio < 0.72)
+        stay_healing = ((st.intent == "retreat_supply") or near_supply_topoff) and (hp_ratio < 0.85 or needs_heal)
         trigger_heal = needs_heal or ((hp_ratio < self.params.retreat_hp_ratio) and not finishing_fortress)
         if stay_healing or trigger_heal:
             target = self._safe_point(env, *lm_team["supply"])
@@ -1513,6 +1528,9 @@ class SquadNPCController:
             else:
                 tx, ty = best_ally.x, best_ally.y
             reason_esc = "no_42mm_bodyblock_ally" if not can_still_lob else "heavy_escort_ally"
-            options["escort_ally"] = (u_esc, reason_esc, self._safe_point(env, tx, ty))
+            cand_esc = self._safe_point(env, tx, ty)
+            own_lob_spots = _heavy_lob_spots(env.arena, self.team)
+            if can_still_lob or all(math.hypot(cand_esc[0] - lx, cand_esc[1] - ly) > 2.4 for lx, ly in own_lob_spots):
+                options["escort_ally"] = (u_esc, reason_esc, cand_esc)
 
         return self._apply_hysteresis_selection(st, t, options)
