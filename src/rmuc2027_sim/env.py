@@ -827,6 +827,9 @@ class RobotState:
     # §5.7.4: Radar marking progress P in [0, 150] (preserved on respawn) & step increment x (reset on respawn)
     radar_mark_p: float = 0.0
     radar_mark_x: float = 0.0
+    # §5.1.3: RMUC 2027 overheat launcher lock (Q1 > Q0 locks until Q1 == 0; Q1 > Q2 locks permanently for match)
+    heat_locked: bool = False
+    heat_perm_locked: bool = False
 
 
 class RMUC2027SentryEnv:
@@ -3006,7 +3009,7 @@ class RMUC2027SentryEnv:
             speed_m = 0.70
             cool_m = 1.0 / 3.0
             if reinforced:
-                return (speed_m, cool_m, 0.10, 1.0)  # 90% damage reduction
+                return (speed_m, cool_m, 0.01, 1.0)  # Table 5-28: 99% defense reduction
             return (speed_m, cool_m, 0.75 if degraded else 0.50, 1.0)  # 50% (25% degraded)
 
         # MOVE posture
@@ -3284,7 +3287,7 @@ class RMUC2027SentryEnv:
             elif p == SentryPosture.DEFENSE:
                 posture_cool_penalty = 1.0 / 3.0
                 if reinforced:
-                    def_buff = max(def_buff, 0.90)
+                    def_buff = max(def_buff, 0.99)
                 else:
                     def_buff = max(def_buff, 0.25 if degraded else 0.50)
             else:
@@ -3317,6 +3320,12 @@ class RMUC2027SentryEnv:
 
         if self._is_on_own_highground(robot):
             def_buff = max(def_buff, 0.50)
+
+        # §5.6.4.2 Own Base Buff Zone: 50% defense buff while active (unless dart-disabled for 30s)
+        if self.config.enable_fortress_mechanics and self.team_base_buff_disabled_s.get(team, 0.0) <= 0.0:
+            bx_d, by_d = _build_arena_landmarks(self.arena)[team]["base"]
+            if (robot.x - bx_d) ** 2 + (robot.y - by_d) ** 2 <= 2.25:
+                def_buff = max(def_buff, 0.50)
 
         # Central Highland 25% defense buff (§5.6.4.4)
         if self.config.enable_fortress_mechanics:
@@ -3392,9 +3401,11 @@ class RMUC2027SentryEnv:
 
         if kind not in robot.terrain_leap_active_kinds:
             robot.terrain_leap_active_kinds.append(kind)
-        # RMUC 2027 §5.5.1 (p. 90): First time claiming each terrain leap buff grants +300 XP to Infantry
-        if self.config.enable_capability_profiles and robot.role == "standard" and kind not in robot.terrain_xp_claimed:
-            robot.terrain_xp_claimed.add(kind)
+        # RMUC 2027 §5.5.1 Table 5-14 (p. 90): First time claiming each terrain leap category
+        # (highway / highland / tunnel / highground) grants +300 XP to Infantry
+        xp_key = "tunnel" if kind in ("tunnel_through", "tunnel_over") else kind
+        if self.config.enable_capability_profiles and robot.role == "standard" and xp_key not in robot.terrain_xp_claimed:
+            robot.terrain_xp_claimed.add(xp_key)
             self._grant_infantry_xp(robot, 300.0)
 
         self.terrain_leap_events.append(
@@ -4260,7 +4271,9 @@ class RMUC2027SentryEnv:
                     r.respawn_progress_s = 0.0
                     r.respawn_required_s = 0.0
                     r.respawn_count += 1
-                    r.respawn_power_boost_s = 4.0
+                    # §5.3.2: Only gold buyback grants the 4s 2x chassis power boost; free respawn does NOT
+                    r.respawn_power_boost_s = 0.0
+                    r.heat_locked = False
                     r.radar_mark_x = 0.0  # §5.7.4: P preserved on respawn, x reset to 0
                     r.is_spinning = False
                     r.waypoints = []
@@ -4639,10 +4652,13 @@ class RMUC2027SentryEnv:
 
             speed_mult = 1.0
             cool_mult = 1.0
+            has_buyback_boost = False
             if self.config.enable_capability_profiles and r.respawn_power_boost_s > 0.0:
                 r.respawn_power_boost_s = max(0.0, r.respawn_power_boost_s - dt)
-                boosted_spd = estimate_speed_from_power_w(r.role, min(200.0, 2.0 * r.chassis_power_w))
-                speed_mult *= boosted_spd / max(0.5, r.speed_mps)
+                has_buyback_boost = True
+                if r.role != "sentry":
+                    boosted_spd = estimate_speed_from_power_w(r.role, min(200.0, 2.0 * r.chassis_power_w))
+                    speed_mult *= boosted_spd / max(0.5, r.speed_mps)
             if r.role == "sentry":
                 r.posture_cooldown_s = max(0.0, r.posture_cooldown_s - dt)
                 r.posture_time_s[r.posture] += dt
@@ -4664,6 +4680,14 @@ class RMUC2027SentryEnv:
                         0.0, r.reinforced_remaining_s[r.posture] - dt
                     )
                 speed_mult, cool_mult, _, _ = self._sentry_posture_modifiers(r)
+                if has_buyback_boost:
+                    # §5.3.2 & Table 5-28: Buyback 2x power boost capped strictly at 200 W (never stacks above 200 W)
+                    max_200w_mult = estimate_speed_from_power_w("sentry", 200.0) / max(0.5, r.speed_mps)
+                    if r.posture == SentryPosture.MOVE:
+                        speed_mult = min(max_200w_mult, max(speed_mult, max_200w_mult))
+                    else:
+                        # ATTACK/DEFENSE halves power -> 200W * 0.5 = 100W (1.0x base speed)
+                        speed_mult = min(max_200w_mult, max(speed_mult, 1.0))
             elif (
                 r.role == "hero_engineer"
                 and r.phase == HeroEngineerPhase.MINING
@@ -4704,8 +4728,19 @@ class RMUC2027SentryEnv:
                 r.heat = max(0.0, r.heat - r.cooling_per_s * cool_mult * dt)
             r.fire_cooldown_s = max(0.0, r.fire_cooldown_s - dt)
 
-            # Overheat damage
-            if r.heat > r.max_heat:
+            # §5.1.3 RMUC 2027 Overheat: Q1 > Q0 locks launcher until Q1 == 0 (no HP damage); Q1 > Q2 locks permanently
+            if self.config.enable_teammate_respawn or self.config.enable_capability_profiles:
+                q2 = r.max_heat + (200.0 if r.role == "hero_engineer" else 100.0)
+                if r.heat > q2:
+                    r.heat_perm_locked = True
+                    r.heat_locked = True
+                elif r.heat > r.max_heat:
+                    r.heat_locked = True
+                elif r.heat <= 1e-6 and not r.heat_perm_locked:
+                    r.heat_locked = False
+                if r.heat_locked or r.heat_perm_locked:
+                    r.fire_block_reason = "overheat_locked"
+            elif r.heat > r.max_heat:
                 r.hp = max(0.0, r.hp - 15.0 * dt)
                 if r.hp <= 0.0:
                     r.alive = False
@@ -4964,8 +4999,17 @@ class RMUC2027SentryEnv:
                             r.hp = min(r.max_hp, r.hp + outpost_heal_rate * dt)
                             break
 
-            # RMUC 2027 §5.6.4.3: Non-remote ammo replenishment while on own 制高点 (free only when gold economy off)
-            if (not enable_gold) and enable_lob and r.ammo < r.max_ammo and self._is_on_own_highground(r):
+            # RMUC 2027 §5.6.4.3 & §5.5.1 Table 5-14: Own 制高点 non-remote ammo + first-time +300 XP for Infantry
+            on_own_hg = self._is_on_own_highground(r)
+            if (
+                on_own_hg
+                and self.config.enable_capability_profiles
+                and r.role == "standard"
+                and "highground" not in r.terrain_xp_claimed
+            ):
+                r.terrain_xp_claimed.add("highground")
+                self._grant_infantry_xp(r, 300.0)
+            if (not enable_gold) and enable_lob and r.ammo < r.max_ammo and on_own_hg:
                 r.ammo = min(r.max_ammo, r.ammo + max(1, int(10 * dt)))
 
         # 1b) V9 per-role inter-robot hard collision depenetration

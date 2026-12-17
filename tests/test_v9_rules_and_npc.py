@@ -1993,3 +1993,68 @@ def test_infantry_does_not_rush_fortress_before_3min_while_enemy_outpost_alive(c
     std.ammo = 200
     ctrl.select_infantry_target(env, slot=1)
     assert ctrl.get_intent_state("blue_standard")["intent"] != "attack_enemy_fortress"
+
+
+def test_official_ground_rules_overheat_lock_base_def_99_sentry_and_free_respawn_no_boost(cad_arena) -> None:
+    """Verify §5.3.2 free respawn has no 4s power boost, Table 5-28 99% reinforced defense, §5.6.4.2 50% base def, §5.1.3 overheat lock, and §5.5.1 4-category terrain XP."""
+    env = _fresh_v9_env(cad_arena, seed=2046)
+
+    # 1) §5.3.2: Free respawn does NOT grant 4s 2x power boost (only gold buyback does)
+    std = env.robots["blue_standard"]
+    std.alive = False
+    std.hp = 0.0
+    env._begin_non_sentry_respawn(std)
+    std.respawn_progress_s = std.respawn_required_s - 0.1
+    env._update_teammate_respawn(0.5)
+    assert std.alive is True
+    assert std.respawn_power_boost_s == pytest.approx(0.0)
+
+    # 2) Table 5-28: Sentry Reinforced Defense = 99% defense (dmg_mult = 0.01)
+    bs = env.robots["blue_sentry"]
+    bs.posture = SentryPosture.DEFENSE
+    bs.reinforced_remaining_s[SentryPosture.DEFENSE] = 10.0
+    _, dmg_m, _ = env._robot_combat_modifiers(bs)
+    assert dmg_m == pytest.approx(0.01)
+
+    # 3) §5.6.4.2: Own Base Buff Zone grants 50% defense (unless dart-disabled)
+    std2 = env.robots["blue_standard_2"]
+    bx, by = env.landmarks["blue"]["base"]
+    std2.x, std2.y = bx, by
+    _, dmg_base, _ = env._robot_combat_modifiers(std2)
+    assert dmg_base == pytest.approx(0.50)
+    env.team_base_buff_disabled_s["blue"] = 10.0
+    _, dmg_base_dis, _ = env._robot_combat_modifiers(std2)
+    assert dmg_base_dis == pytest.approx(1.0)
+    env.team_base_buff_disabled_s["blue"] = 0.0
+
+    # 4) §5.1.3: Overheat locks launcher until Q1==0 (NO HP damage); Q1 > Q2 locks permanently
+    for r in env.robots.values():
+        if r.robot_id != "blue_standard_2":
+            r.alive = False
+    std2.x, std2.y = 14.0, 3.0
+    std2.target_xy = (14.0, 3.0)
+    std2.waypoints = []
+    hp0 = std2.hp
+    std2.heat = std2.max_heat + 20.0  # Q0 < Q1 < Q2
+    env._physics_substep(0.1)
+    assert std2.hp == pytest.approx(hp0)  # NO overheat HP damage in RMUC 2027!
+    assert std2.heat_locked is True and std2.heat_perm_locked is False
+    assert std2.fire_block_reason == "overheat_locked"
+    std2.heat = 0.0
+    env._physics_substep(0.1)
+    assert std2.heat_locked is False
+
+    std2.heat = std2.max_heat + 120.0  # > Q2 = Q0 + 100 for 17mm
+    env._physics_substep(0.1)
+    assert std2.heat_perm_locked is True
+    std2.heat = 0.0
+    env._physics_substep(0.1)
+    assert std2.heat_locked is True and std2.heat_perm_locked is True
+
+    # 5) §5.5.1 Table 5-14: tunnel_through + tunnel_over share ONE 300 XP grant; highground grants 300 XP
+    std2.terrain_xp_claimed.clear()
+    xp0 = std2.xp
+    env._grant_terrain_leap_buff(std2, "tunnel_through")
+    assert std2.xp == pytest.approx(xp0 + 300.0)
+    env._grant_terrain_leap_buff(std2, "tunnel_over")
+    assert std2.xp == pytest.approx(xp0 + 300.0)  # no double counting for tunnel
