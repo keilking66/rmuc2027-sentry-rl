@@ -845,6 +845,8 @@ class RobotState:
     _leap_tunnel_was_inside: bool = False
     _leap_tunnel_idx: int = -1
     _leap_tunnel_entry_side: int = 0
+    _leap_last_tunnel_idx: int = -1
+    _leap_last_tunnel_exit_t: float = -1e9
     _leap_reward_cd_until_s: float = -1e9
     # Pending remote ammo delivery (RMUC 2027 §5.4.2: 6s delay)
     pending_remote_ammo: int = 0
@@ -1277,6 +1279,7 @@ class RMUC2027SentryEnv:
         self._step_ego_lob_heavy_dmg = 0.0
         self._step_ego_lob_heavy_kills = 0
         self._step_ego_long_range_miss_pen = 0.0
+        self._step_ego_tunnel_pingpong_pen = 0.0
         mining_time_rng = np.random.default_rng(np.random.SeedSequence([self._base_seed, 9229]))
         jitter = max(0.0, float(self.config.heavy_single_total_jitter_s))
         mean_t = float(self.config.heavy_single_total_mean_s)
@@ -1335,6 +1338,7 @@ class RMUC2027SentryEnv:
         self._step_ego_lob_heavy_dmg: float = 0.0
         self._step_ego_lob_heavy_kills: int = 0
         self._step_ego_long_range_miss_pen: float = 0.0
+        self._step_ego_tunnel_pingpong_pen: float = 0.0
         if self.config.enable_radar_electromagnetic_wave:
             for t in ("blue", "red"):
                 tp = self.match_capability_profile.teams.get(t) if self.match_capability_profile is not None else None
@@ -2596,8 +2600,6 @@ class RMUC2027SentryEnv:
         if abs(dx_n) > 1e-6 or abs(dy_n) > 1e-6:
             sign = 1.0 if team == "blue" else -1.0
             max_m = max(0.0, float(self.config.semantic_offset_max_m))
-            cand_x = target[0] + sign * dx_n * max_m
-            cand_y = target[1] + sign * dy_n * max_m
             s_mode = self._robot_active_terrain_mode(sentry)
             if s_mode == "bumpy_only":
                 snap_arena = self._flat_only_arena
@@ -2610,8 +2612,28 @@ class RMUC2027SentryEnv:
                     snap_arena = self._sentry_no_stairs_no_bumpy_arena if self.config.sentry_block_bumpy_road else self._sentry_no_stairs_arena
             else:
                 snap_arena = self.arena
-            snapped = _snap_to_navigable(snap_arena, cand_x, cand_y)
-            target = self._apply_safety_shield(team, snapped[0], snapped[1])
+            base_z = _arena_elevation(self.arena, target[0], target[1])
+            chosen_target = target
+            # V11.3 elevation-consistent offset clamping: when the base anchor is on an elevated deck
+            # (e.g. Central Highland z>=0.22m), shrink offset if it would fall off a cliff onto the floor,
+            # preventing 14m tunnel ping-pong detours caused by saturated (dx, dy) offsets straddling a cliff.
+            scales = (1.0, 0.65, 0.35, 0.0) if (self.config.enable_v11_tactical_actions and base_z >= 0.22) else (1.0,)
+            for sc in scales:
+                if sc <= 0.0:
+                    chosen_target = target
+                    break
+                cand_x = target[0] + sign * dx_n * max_m * sc
+                cand_y = target[1] + sign * dy_n * max_m * sc
+                snapped = _snap_to_navigable(snap_arena, cand_x, cand_y)
+                cand_safe = self._apply_safety_shield(team, snapped[0], snapped[1])
+                if (not self.config.enable_v11_tactical_actions) or base_z < 0.22:
+                    chosen_target = cand_safe
+                    break
+                cand_z = _arena_elevation(self.arena, cand_safe[0], cand_safe[1])
+                if abs(cand_z - base_z) <= 0.14:
+                    chosen_target = cand_safe
+                    break
+            target = chosen_target
         self._plan_waypoints(self.robots[f"{team}_sentry"], target)
 
     def _get_opponent_state_view(self) -> Dict[str, Any]:
@@ -2771,6 +2793,7 @@ class RMUC2027SentryEnv:
         self._step_ego_lob_heavy_dmg = 0.0
         self._step_ego_lob_heavy_kills = 0
         self._step_ego_long_range_miss_pen = 0.0
+        self._step_ego_tunnel_pingpong_pen = 0.0
 
         for _ in range(n_substeps):
             self._physics_substep(self.config.physics_dt)
@@ -2857,6 +2880,7 @@ class RMUC2027SentryEnv:
                     + 0.012 * enemy_sentry_dmg
                     - dmg_taken_coef * ego_dmg_taken
                     - self._step_ego_long_range_miss_pen
+                    - self._step_ego_tunnel_pingpong_pen
                     + 0.006 * dmg_dealt
                     - 0.004 * dmg_taken
                     + 0.14 * ctrl_delta
@@ -3753,6 +3777,8 @@ class RMUC2027SentryEnv:
         robot._leap_tunnel_was_inside = False
         robot._leap_tunnel_idx = -1
         robot._leap_tunnel_entry_side = 0
+        robot._leap_last_tunnel_idx = -1
+        robot._leap_last_tunnel_exit_t = -1e9
 
     def _grant_terrain_leap_buff(self, robot: RobotState, kind: str) -> None:
         """Apply RMUC 2027 §5.6.4.5 terrain leap buff & dual-type 50% defense upgrade."""
@@ -3922,6 +3948,18 @@ class RMUC2027SentryEnv:
                     axis_disp = abs(y - robot._leap_tunnel_start_xy[1])
                 # Must truly cross to the OPPOSITE end within 3.0s (same-side edge bouncing = 0 buff!)
                 if dt_tun <= 3.0 and entry_side != 0 and exit_side == -entry_side and axis_disp >= 0.75:
+                    # V11.3 anti-tunnel-ping-pong penalty: penalize bouncing back and forth through the
+                    # SAME tunnel within 14s while healthy (hp >= 40%), discouraging fruitless tunnel looping.
+                    if (
+                        self.config.enable_v11_tactical_reward
+                        and robot.robot_id == "blue_sentry"
+                        and robot._leap_last_tunnel_idx == ti
+                        and (t - robot._leap_last_tunnel_exit_t) <= 14.0
+                        and (robot.hp / max(1.0, robot.max_hp)) >= 0.40
+                    ):
+                        self._step_ego_tunnel_pingpong_pen += 0.45
+                    robot._leap_last_tunnel_idx = ti
+                    robot._leap_last_tunnel_exit_t = t
                     self._grant_terrain_leap_buff(robot, "tunnel_through")
             else:
                 dist_tun = math.hypot(x - robot._leap_tunnel_start_xy[0], y - robot._leap_tunnel_start_xy[1])

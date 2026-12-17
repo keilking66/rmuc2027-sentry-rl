@@ -274,3 +274,39 @@ def test_v11_2_heavy_lob_top_kill_priority_and_long_range_throttle() -> None:
     assert bs.ammo == 89, "Sentry must still shoot at long range (never afraid to fire!)"
     assert bs.fire_cooldown_s == pytest.approx(bs.fire_interval_s * 1.5)
 
+
+def test_v11_3_elevation_consistent_offset_and_tunnel_pingpong_penalty() -> None:
+    cfg = MatchConfig.v11_imca_tactical(domain_randomization=False)
+    env = RMUC2027SentryEnv(config=cfg)
+    env.reset(seed=2008)
+    bs = env.robots["blue_sentry"]
+
+    # 1) CONTEST_CENTRAL_BUFF (base on Central Highland z>=0.22m) with saturated (+1.0, +1.0) offset
+    #    must NOT jump off the cliff onto the z=0.0m floor!
+    env._apply_sentry_action("blue", (int(TacticalAction.CONTEST_CENTRAL_BUFF), 1, 1.0, 1.0))
+    tx, ty = bs.target_xy
+    r, c = env.arena.world_to_grid(tx, ty)
+    assert float(env.arena.height_m[r, c]) >= 0.18, (
+        f"Expected elevation-consistent Central Highland target, got ({tx:.2f},{ty:.2f}) z={env.arena.height_m[r,c]:.2f}"
+    )
+
+    # 2) Crossing the SAME tunnel back-and-forth within 14s while healthy triggers anti-ping-pong penalty
+    env._clear_terrain_leap_buffs(bs)
+    env._step_ego_tunnel_pingpong_pen = 0.0
+    # First crossing north
+    bs.x, bs.y, bs.z = 4.55, 6.40, 0.20
+    env._update_terrain_leap_buffs(bs, env.arena, 0.04)
+    env.match_time_s += 1.0
+    bs.x, bs.y, bs.z = 4.55, 7.70, 0.20
+    env._update_terrain_leap_buffs(bs, env.arena, 0.04)
+    assert env._step_ego_tunnel_pingpong_pen == pytest.approx(0.0)
+    # Immediate bounce back south within 4s -> ping-pong penalty triggers!
+    env.match_time_s += 2.0
+    bs.x, bs.y, bs.z = 4.55, 7.35, 0.20
+    env._update_terrain_leap_buffs(bs, env.arena, 0.04)
+    env.match_time_s += 1.0
+    bs.x, bs.y, bs.z = 4.55, 5.95, 0.00
+    env._update_terrain_leap_buffs(bs, env.arena, 0.04)
+    assert env._step_ego_tunnel_pingpong_pen >= 0.40
+
+

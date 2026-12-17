@@ -979,6 +979,33 @@ class SquadNPCController:
         lob_counter_pressure = base_under_lob and (not credible_fortress)
         blind_bonus = 0.25 if enemy_dart_blind else 0.0
 
+        # V11.3 Symmetric Advantage-Pressing / Snowball Surge:
+        # When a team holds a numerical advantage (killed enemies on respawn) or an active
+        # Large Power Rune / Radar Double-Vuln window, healthy armed infantry press the advantage
+        # (break/rebuild enemy outpost, bloom/push enemy base, focus remaining defenders).
+        own_alive_cnt = sum(1 for ar in env.robots.values() if ar.team == self.team and ar.alive)
+        enemy_alive_cnt = sum(1 for er in env.robots.values() if er.team == self.enemy_team and er.alive)
+        man_adv = own_alive_cnt - enemy_alive_cnt
+        enemy_sentry_dead = not bool(env.robots.get(f"{self.enemy_team}_sentry") and env.robots[f"{self.enemy_team}_sentry"].alive)
+        enemy_heavy_dead = not bool(env.robots.get(f"{self.enemy_team}_hero_engineer") and env.robots[f"{self.enemy_team}_hero_engineer"].alive)
+        own_large_rune_on = float(getattr(env, "large_rune_buff_remaining_s", {}).get(self.team, 0.0)) > 0.0
+        own_dv_on = float(getattr(env, "team_radar_double_vuln_remaining_s", {}).get(self.team, 0.0)) > 0.0
+        snowball_surge = 0.0
+        if (not out_of_ammo) and hp_ratio >= 0.42:
+            if man_adv >= 2:
+                snowball_surge += 0.34
+            elif man_adv >= 1:
+                snowball_surge += 0.18
+            if enemy_sentry_dead:
+                snowball_surge += 0.12
+            if enemy_heavy_dead:
+                snowball_surge += 0.10
+            if own_large_rune_on:
+                snowball_surge += 0.22
+            if own_dv_on:
+                snowball_surge += 0.14
+            snowball_surge = min(0.65, snowball_surge)
+
         options: Dict[str, Tuple[float, str, Tuple[float, float]]] = {}
 
         # 1) Own Fortress Defense (STRICT Principle 1: ONLY when credible local threat exists!)
@@ -1022,12 +1049,12 @@ class SquadNPCController:
             and ((not enemy_outpost_alive) or (t >= fortress_unlock_s) or (en_fort_prog >= 3.0))
         )
         if (can_bloom or can_cap_base_pos) and (hp_ratio >= 0.22 or en_fort_prog >= 3.0):
-            u_af = 0.70 + 0.24 * self.params.fortress_bias + 0.14 * self.params.push_bias + blind_bonus
+            u_af = 0.70 + 0.24 * self.params.fortress_bias + 0.14 * self.params.push_bias + blind_bonus + 0.85 * snowball_surge
             if can_bloom:
                 u_af += 0.24
             if en_fort_prog >= 3.0:
                 u_af += 0.30
-            if is_lead_attacker:
+            if is_lead_attacker or man_adv >= 1:
                 u_af += 0.18
             else:
                 u_af -= 0.12
@@ -1046,8 +1073,8 @@ class SquadNPCController:
             and (not env._is_base_shielded(self.enemy_team))
             and enemy_base_hp > 0.0
         ):
-            u_base = 0.76 + 0.24 * self.params.push_bias + blind_bonus
-            if is_lead_attacker:
+            u_base = 0.76 + 0.24 * self.params.push_bias + blind_bonus + 1.00 * snowball_surge
+            if is_lead_attacker or man_adv >= 1:
                 u_base += 0.15
             if enemy_base_hp < 0.50 * base_max_hp:
                 u_base += 0.15
@@ -1061,8 +1088,8 @@ class SquadNPCController:
             == self.enemy_team
         )
         if bool(getattr(env.config, "enable_outpost_attack", False)) and (not out_of_ammo) and enemy_outpost_is_enemy and enemy_outpost_hp > 0.0:
-            u_out = 0.60 + 0.26 * self.params.push_bias + blind_bonus
-            if is_lead_attacker:
+            u_out = 0.60 + 0.26 * self.params.push_bias + blind_bonus + 0.90 * snowball_surge
+            if is_lead_attacker or man_adv >= 1:
                 u_out += 0.18
             else:
                 u_out -= 0.14
@@ -1085,7 +1112,7 @@ class SquadNPCController:
                     continue
                 dist_ehe = math.hypot(ex - r.x, ey - r.y)
                 ehe_lobbing_now = bool(env.can_heavy_lob_enemy_base(e))
-                u_ch = 0.46 + 0.22 * self.params.push_bias + blind_bonus
+                u_ch = 0.46 + 0.22 * self.params.push_bias + blind_bonus + 0.60 * snowball_surge
                 if ehe_lobbing_now:
                     u_ch += 0.48
                 elif lob_counter_pressure and e.phase == HeroEngineerPhase.COMBAT:
@@ -1121,7 +1148,7 @@ class SquadNPCController:
                         break
                 dist_f = math.hypot(fx - r.x, fy - r.y)
                 if dist_f <= 13.5 and not env.is_in_restricted_zone(self.team, fx, fy):
-                    u_ff = 0.54 + 0.22 * self.params.push_bias + blind_bonus
+                    u_ff = 0.54 + 0.22 * self.params.push_bias + blind_bonus + 0.75 * snowball_surge
                     if self.archetype == "opportunist_counter":
                         u_ff += 0.14
                     if dist_f <= 7.5:
@@ -1178,6 +1205,9 @@ class SquadNPCController:
                     u_esc += 0.16
                 if he_lobbing and (not he_hurt_recent) and (not he_enemy_nearby):
                     u_esc -= 0.25
+                if man_adv >= 2 and (not he_hurt_recent) and (not he_enemy_nearby):
+                    # Power-play snowball: push advantage instead of passively babysitting a safe Heavy
+                    u_esc -= 0.30
                 # Rotate across 4 screening arc points around Heavy so escort actively patrols instead of freezing on 1 pixel
                 side_x = 1.0 if lm_team["base"][0] >= lm_team["enemy_base"][0] else -1.0
                 fp = float(self.params.flank_pref)
