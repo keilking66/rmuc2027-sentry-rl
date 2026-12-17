@@ -335,6 +335,25 @@ def _make_checkpoint_opponent(path: Path) -> Tuple[Callable[[Dict[str, Any]], An
 
     hidden = int(sd["net.0.weight"].shape[0])
     in_dim = int(sd["net.0.weight"].shape[1])
+    if "goal_head.weight" in sd and "posture_head.weight" in sd:
+        from rmuc2027_sim.deploy_adapter import DecoupledSemanticActorCritic, V11_POLICY_OBS_DIM
+        net_dec = DecoupledSemanticActorCritic(obs_dim=in_dim, hidden=hidden)
+        net_dec.load_state_dict(sd)
+        net_dec.eval()
+        obs_key = "enemy_obs_v11" if in_dim == V11_POLICY_OBS_DIM else "enemy_obs_v10"
+
+        @torch.inference_mode()
+        def _decoupled_policy(state: Dict[str, Any]) -> Tuple[int, int, float, float]:
+            obs = np.asarray(state[obs_key], dtype=np.float32)
+            gl, pl, om, _ = net_dec(torch.from_numpy(obs).unsqueeze(0))
+            return (
+                int(torch.argmax(gl, dim=-1).item()),
+                int(torch.argmax(pl, dim=-1).item()),
+                float(torch.clamp(om[0, 0], -1.0, 1.0).item()),
+                float(torch.clamp(om[0, 1], -1.0, 1.0).item()),
+            )
+
+        return _decoupled_policy, True
     if "offset_head.weight" in sd:
         net_h = HybridSemanticActorCritic(obs_dim=in_dim, act_dim=NUM_ACTIONS, hidden=hidden)
         net_h.load_state_dict(sd)

@@ -280,6 +280,26 @@ def _load_policy_opponent(path: Path) -> Tuple[Callable[[Dict[str, Any]], Any], 
     if not isinstance(sd, dict):
         raise ValueError(f"Unsupported opponent checkpoint format: {path}")
     in_dim = int(sd["net.0.weight"].shape[1]) if "net.0.weight" in sd else BASE_OBS_DIM
+    if "goal_head.weight" in sd and "posture_head.weight" in sd:
+        from rmuc2027_sim.deploy_adapter import DecoupledSemanticActorCritic, V11_POLICY_OBS_DIM
+        hid = int(sd["net.0.weight"].shape[0])
+        net_dec = DecoupledSemanticActorCritic(obs_dim=in_dim, hidden=hid)
+        net_dec.load_state_dict(sd)
+        net_dec.eval()
+        obs_key = "enemy_obs_v11" if in_dim == V11_POLICY_OBS_DIM else "enemy_obs_v10"
+
+        @torch.inference_mode()
+        def _decoupled_opp(state: Dict[str, Any]) -> Tuple[int, int, float, float]:
+            obs = np.asarray(state[obs_key], dtype=np.float32)
+            gl, pl, om, _ = net_dec(torch.from_numpy(obs).unsqueeze(0))
+            return (
+                int(torch.argmax(gl, dim=-1).item()),
+                int(torch.argmax(pl, dim=-1).item()),
+                float(torch.clamp(om[0, 0], -1.0, 1.0).item()),
+                float(torch.clamp(om[0, 1], -1.0, 1.0).item()),
+            )
+
+        return _decoupled_opp, True
     if "offset_head.weight" in sd or in_dim == SEMANTIC_POLICY_OBS_DIM:
         return make_policy_opponent_hybrid(sd, deterministic=True), True
     return make_policy_opponent_99(sd, deterministic=True), False
@@ -1183,7 +1203,7 @@ def render_demo(
 
         # Clean 2-column HP bar grid with compact V8/V9 ammo/phase/status tags
         bars_grid = [
-            ("蓝哨兵(V11)" if v11_tactical else ("蓝哨兵(V10)" if v10_imca else ("蓝哨兵(V9)" if v9_realistic else ("蓝哨兵(V8)" if v8_physics else "蓝哨兵(V6)")))), b_s["hp"], b_s["max_hp"], True, f"弹{b_s['ammo']}" if v8_physics else "", ammo_col),
+            (("蓝哨兵(V11)" if v11_tactical else ("蓝哨兵(V10)" if v10_imca else ("蓝哨兵(V9)" if v9_realistic else ("蓝哨兵(V8)" if v8_physics else "蓝哨兵(V6)")))), b_s["hp"], b_s["max_hp"], True, f"弹{b_s['ammo']}" if v8_physics else "", ammo_col),
             ("红哨兵", r_s["hp"], r_s["max_hp"], False, f"弹{r_s['ammo']}" if v8_physics else "", ammo_col),
             ("蓝重装", b_he["hp"], b_he["max_hp"], True, _heavy_tag(b_he, fr["b_asm"]) if v8_physics else f"L{fr['b_asm']}", (255, 214, 102)),
             ("红重装", r_he["hp"], r_he["max_hp"], False, _heavy_tag(r_he, fr["r_asm"]) if v8_physics else f"L{fr['r_asm']}", (255, 214, 102)),
