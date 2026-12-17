@@ -21,7 +21,7 @@ from .capability_profile import (
     level_from_xp,
     sample_match_capability_profiles,
 )
-from .map_25d import ArenaMap25D, BUMPY_ROAD_BOUNDS, CENTRAL_STAIRS_BOUNDS, ONE_STEP_STAIRS_BOUNDS
+from .map_25d import ArenaMap25D, BUMPY_ROAD_BOUNDS, CENTRAL_STAIRS_BOUNDS, ONE_STEP_STAIRS_BOUNDS, TUNNEL_BOUNDS
 from .semantic_queue import (
     SEMANTIC_OBS_DIM,
     SEMANTIC_PAIR_OBS_DIM,
@@ -634,6 +634,7 @@ class MatchConfig:
     use_v11_situational_obs: bool = False
     enable_v11_tactical_actions: bool = False
     enable_v11_tactical_reward: bool = False
+    strict_terrain_leap_crossing: bool = False
 
     @classmethod
     def v8_realistic(cls, **overrides: Any) -> "MatchConfig":
@@ -741,7 +742,8 @@ class MatchConfig:
             use_v11_situational_obs=True,
             enable_v11_tactical_actions=True,
             enable_v11_tactical_reward=True,
-            sentry_death_penalty=12.0,
+            strict_terrain_leap_crossing=True,
+            sentry_death_penalty=8.5,
             terrain_leap_combat_bonus_per_dmg=0.006,
             semantic_low_hp_override_ratio=0.40,
         )
@@ -841,6 +843,8 @@ class RobotState:
     _leap_tunnel_start_t: float = -1e9
     _leap_tunnel_start_xy: Tuple[float, float] = (0.0, 0.0)
     _leap_tunnel_was_inside: bool = False
+    _leap_tunnel_idx: int = -1
+    _leap_tunnel_entry_side: int = 0
     _leap_reward_cd_until_s: float = -1e9
     # Pending remote ammo delivery (RMUC 2027 §5.4.2: 6s delay)
     pending_remote_ammo: int = 0
@@ -1270,6 +1274,9 @@ class RMUC2027SentryEnv:
         self._step_ego_direct_kills = 0
         self._step_ego_attack_posture_dmg = 0.0
         self._step_ego_def_turtle_s = 0.0
+        self._step_ego_lob_heavy_dmg = 0.0
+        self._step_ego_lob_heavy_kills = 0
+        self._step_ego_long_range_miss_pen = 0.0
         mining_time_rng = np.random.default_rng(np.random.SeedSequence([self._base_seed, 9229]))
         jitter = max(0.0, float(self.config.heavy_single_total_jitter_s))
         mean_t = float(self.config.heavy_single_total_mean_s)
@@ -1324,6 +1331,10 @@ class RMUC2027SentryEnv:
         self._v11_recovery_cd_until_s: float = -1e9
         self._v11_opening_invasion_awarded: bool = False
         self._v11_recent_ego_dmg_taken: float = 0.0
+        self._v11_backline_idle_s: float = 0.0
+        self._step_ego_lob_heavy_dmg: float = 0.0
+        self._step_ego_lob_heavy_kills: int = 0
+        self._step_ego_long_range_miss_pen: float = 0.0
         if self.config.enable_radar_electromagnetic_wave:
             for t in ("blue", "red"):
                 tp = self.match_capability_profile.teams.get(t) if self.match_capability_profile is not None else None
@@ -2413,7 +2424,20 @@ class RMUC2027SentryEnv:
                 # in ~7-10s via tunnel with 1.5x cooling buff!). Also presses exposed enemy miner when nearby.
                 cy = 0.5 * (self.arena.y_min + self.arena.y_max)
                 invade_pt = (-5.45, cy) if team == "blue" else (5.45, cy)
-                if self.match_time_s <= 35.0:
+                enemy_he_lobbing = enemy_he.alive and self.can_heavy_lob_enemy_base(enemy_he)
+                if (
+                    enemy_he_lobbing
+                    and (not self.is_in_restricted_zone(team, enemy_he.x, enemy_he.y))
+                    and (
+                        not (
+                            team == "blue"
+                            and self.config.sentry_block_steep_ramps_ge_20deg
+                            and self.arena.is_on_steep_ramp_ge_20deg(enemy_he.x, enemy_he.y)
+                        )
+                    )
+                ):
+                    raw = (enemy_he.x, enemy_he.y)
+                elif self.match_time_s <= 35.0:
                     raw = invade_pt
                 elif (
                     can_locate_enemy_he
@@ -2744,6 +2768,9 @@ class RMUC2027SentryEnv:
         self._step_ego_direct_kills = 0
         self._step_ego_attack_posture_dmg = 0.0
         self._step_ego_def_turtle_s = 0.0
+        self._step_ego_lob_heavy_dmg = 0.0
+        self._step_ego_lob_heavy_kills = 0
+        self._step_ego_long_range_miss_pen = 0.0
 
         for _ in range(n_substeps):
             self._physics_substep(self.config.physics_dt)
@@ -2824,9 +2851,12 @@ class RMUC2027SentryEnv:
 
                 reward = (
                     dmg_dealt_coef * self._step_ego_direct_dmg
+                    + 0.025 * self._step_ego_lob_heavy_dmg
+                    + 3.0 * self._step_ego_lob_heavy_kills
                     + 2.5 * self._step_ego_direct_kills
                     + 0.012 * enemy_sentry_dmg
                     - dmg_taken_coef * ego_dmg_taken
+                    - self._step_ego_long_range_miss_pen
                     + 0.006 * dmg_dealt
                     - 0.004 * dmg_taken
                     + 0.14 * ctrl_delta
@@ -2835,6 +2865,21 @@ class RMUC2027SentryEnv:
                     - 0.012 * self._step_ego_def_turtle_s
                 )
                 if ego.alive:
+                    step_elapsed_s = substeps_executed * self.config.physics_dt
+                    # V11.2 Anti-idle: prevent full-HP (>=70%) well-supplied (>=60 ammo) sentry from
+                    # camping passively in own backline (x > 3.5) with no nearby threats and 0 damage.
+                    if (
+                        hp_frac_end >= 0.70
+                        and ego.ammo >= 60
+                        and ego.x > 3.5
+                        and local_enemies_7m == 0
+                        and self._step_ego_direct_dmg <= 0.0
+                    ):
+                        self._v11_backline_idle_s += step_elapsed_s
+                        if self._v11_backline_idle_s > 6.0:
+                            reward -= 0.07
+                    else:
+                        self._v11_backline_idle_s = 0.0
                     under_fire = (self.match_time_s - ego.last_damaged_time_s) <= 1.5
                     # Compute nearest safe free-heal point (own outpost if alive/shielded/buff-on & ammo>=60 else supply)
                     sx, sy = _semantic_anchor(self.arena, "supply", "blue")
@@ -3706,6 +3751,8 @@ class RMUC2027SentryEnv:
         robot._leap_highway_low_t = -1e9
         robot._leap_tunnel_start_t = -1e9
         robot._leap_tunnel_was_inside = False
+        robot._leap_tunnel_idx = -1
+        robot._leap_tunnel_entry_side = 0
 
     def _grant_terrain_leap_buff(self, robot: RobotState, kind: str) -> None:
         """Apply RMUC 2027 §5.6.4.5 terrain leap buff & dual-type 50% defense upgrade."""
@@ -3721,6 +3768,15 @@ class RMUC2027SentryEnv:
             if t < robot.terrain_leap_highway_cd_until_s:
                 return
             robot.terrain_leap_highway_cd_until_s = t + 15.0
+
+        # Snapshot pre-grant remaining state for strict anti-farming RL reward gating
+        prev_def_buff = float(robot.terrain_leap_def_buff)
+        prev_def_rem = float(robot.terrain_leap_def_remaining_s)
+        prev_cool_rem = float(robot.terrain_leap_cool_remaining_s)
+        already_fresh = (
+            (kind == "tunnel_through" and prev_cool_rem > 15.0)
+            or (kind != "tunnel_through" and prev_def_buff >= 0.25 and prev_def_rem > 15.0)
+        )
 
         # Refresh active list before checking dual-type upgrade
         active_other = any(k != kind for k in robot.terrain_leap_active_kinds)
@@ -3763,10 +3819,16 @@ class RMUC2027SentryEnv:
             }
         )
         if robot.robot_id == "blue_sentry" and t >= robot._leap_reward_cd_until_s:
-            robot._leap_reward_cd_until_s = t + float(self.config.terrain_leap_acquire_reward_cooldown_s)
-            self._step_ego_terrain_buff_reward += float(
-                self.config.terrain_leap_upgrade_reward if upgraded else self.config.terrain_leap_acquire_reward
+            # In strict V11.2 mode, NEVER award farming reward for re-triggering an already fresh buff (>15s left)
+            already_fresh_upgrade = upgraded and prev_def_buff >= 0.49 and prev_def_rem > 15.0
+            grant_rl_rew = (not self.config.strict_terrain_leap_crossing) or (
+                (not already_fresh) if not upgraded else (not already_fresh_upgrade)
             )
+            if grant_rl_rew:
+                robot._leap_reward_cd_until_s = t + float(self.config.terrain_leap_acquire_reward_cooldown_s)
+                self._step_ego_terrain_buff_reward += float(
+                    self.config.terrain_leap_upgrade_reward if upgraded else self.config.terrain_leap_acquire_reward
+                )
 
     def _update_terrain_leap_buffs(
         self, robot: RobotState, cad_arena: Optional[ArenaMap25D], dt: float
@@ -3791,38 +3853,80 @@ class RMUC2027SentryEnv:
             return
         t = self.match_time_s
         x, y, z = robot.x, robot.y, robot.z
+        strict_mode = bool(self.config.strict_terrain_leap_crossing)
+        can_climb_stairs = (not strict_mode) or (
+            self._robot_active_terrain_mode(robot) not in ("tunnel_only", "flat_only")
+        )
+
+        # Detect which exact tunnel (0..5) robot is currently inside (if any)
+        cur_tun_idx = -1
+        if y >= 6.20 or y <= -3.00:
+            for ti, (tx0, tx1, ty0, ty1) in enumerate(TUNNEL_BOUNDS):
+                if tx0 <= x <= tx1 and ty0 <= y <= ty1:
+                    cur_tun_idx = ti
+                    break
+        in_tun = cur_tun_idx >= 0
+
+        # §5.6.4.5: "途中不能检测到其他场地交互模块卡" -> touching a tunnel cancels pending highland/highway crossings
+        if strict_mode and in_tun:
+            robot._leap_highland_low_t = -1e9
+            robot._leap_highway_low_t = -1e9
 
         # 1) Highland Leap (高地跨越: low floor -> Central Highland via fortress-front 2-step stairs within 5s)
-        if z <= 0.12 and 4.65 <= abs(x) <= 6.20 and 0.25 <= y <= 3.00:
-            robot._leap_highland_low_t = t
-        elif z >= 0.26 and abs(x) <= 4.10 and 0.20 <= y <= 3.10 and (t - robot._leap_highland_low_t) <= 5.0:
-            robot._leap_highland_low_t = -1e9
-            self._grant_terrain_leap_buff(robot, "highland")
+        if can_climb_stairs:
+            if z <= 0.12 and 4.65 <= abs(x) <= 6.20 and 0.25 <= y <= 3.00:
+                robot._leap_highland_low_t = t
+            elif z >= 0.26 and abs(x) <= 4.10 and 0.20 <= y <= 3.10 and (t - robot._leap_highland_low_t) <= 5.0:
+                robot._leap_highland_low_t = -1e9
+                self._grant_terrain_leap_buff(robot, "highland")
 
         # 2) Highway Leap (公路跨越: low floor -> 0.20m highway deck via 1-step stairs before bumpy road within 3s)
-        blue_low_hw = (z <= 0.08) and (5.00 <= x <= 6.50) and (5.60 <= y <= 7.05)
-        red_low_hw = (z <= 0.08) and (-6.50 <= x <= -5.00) and (-3.80 <= y <= -2.30)
-        blue_hi_hw = (z >= 0.18) and (5.00 <= x <= 6.60) and (7.05 <= y <= 8.20)
-        red_hi_hw = (z >= 0.18) and (-6.60 <= x <= -5.00) and (-4.90 <= y <= -3.80)
-        if blue_low_hw or red_low_hw:
-            robot._leap_highway_low_t = t
-        elif (blue_hi_hw or red_hi_hw) and (t - robot._leap_highway_low_t) <= 3.0:
-            robot._leap_highway_low_t = -1e9
-            self._grant_terrain_leap_buff(robot, "highway")
+        if can_climb_stairs and (not (strict_mode and in_tun)):
+            x_lo, x_hi = (5.40, 6.18) if strict_mode else (5.00, 6.50)
+            blue_low_hw = (z <= 0.08) and (x_lo <= x <= x_hi) and (5.60 <= y <= 7.05)
+            red_low_hw = (z <= 0.08) and (-x_hi <= x <= -x_lo) and (-3.80 <= y <= -2.30)
+            blue_hi_hw = (z >= 0.18) and (x_lo <= x <= x_hi + 0.05) and (7.05 <= y <= 8.20)
+            red_hi_hw = (z >= 0.18) and (-(x_hi + 0.05) <= x <= -x_lo) and (-4.90 <= y <= -3.80)
+            if blue_low_hw or red_low_hw:
+                robot._leap_highway_low_t = t
+            elif (blue_hi_hw or red_hi_hw) and (t - robot._leap_highway_low_t) <= 3.0:
+                robot._leap_highway_low_t = -1e9
+                self._grant_terrain_leap_buff(robot, "highway")
 
-        # 3) Tunnel Pass-Through (穿越隧道: enter -> inside -> exit other end within 3s -> 1.5x cooling 120s)
-        in_tun = (y >= 6.20 or y <= -3.00) and cad_arena.is_in_tunnel(x, y)
+        # 3) Tunnel Pass-Through (穿越隧道: enter one end -> interior -> exit OPPOSITE end within 3s -> 1.5x cool 120s)
         if in_tun:
-            if not robot._leap_tunnel_was_inside:
+            if not robot._leap_tunnel_was_inside or (strict_mode and robot._leap_tunnel_idx != cur_tun_idx):
                 robot._leap_tunnel_was_inside = True
                 robot._leap_tunnel_start_t = t
                 robot._leap_tunnel_start_xy = (x, y)
+                robot._leap_tunnel_idx = cur_tun_idx
+                tx0, tx1, ty0, ty1 = TUNNEL_BOUNDS[cur_tun_idx]
+                if cur_tun_idx < 4:  # X-oriented tunnel
+                    robot._leap_tunnel_entry_side = -1 if x < 0.5 * (tx0 + tx1) else 1
+                else:  # Y-oriented outpost-side tunnel (idx 4, 5)
+                    robot._leap_tunnel_entry_side = -1 if y < 0.5 * (ty0 + ty1) else 1
         elif robot._leap_tunnel_was_inside:
             robot._leap_tunnel_was_inside = False
             dt_tun = t - robot._leap_tunnel_start_t
-            dist_tun = math.hypot(x - robot._leap_tunnel_start_xy[0], y - robot._leap_tunnel_start_xy[1])
-            if dt_tun <= 3.0 and dist_tun >= 0.55:
-                self._grant_terrain_leap_buff(robot, "tunnel_through")
+            ti = robot._leap_tunnel_idx
+            entry_side = robot._leap_tunnel_entry_side
+            robot._leap_tunnel_idx = -1
+            robot._leap_tunnel_entry_side = 0
+            if strict_mode and 0 <= ti < len(TUNNEL_BOUNDS):
+                tx0, tx1, ty0, ty1 = TUNNEL_BOUNDS[ti]
+                if ti < 4:
+                    exit_side = -1 if x < 0.5 * (tx0 + tx1) else 1
+                    axis_disp = abs(x - robot._leap_tunnel_start_xy[0])
+                else:
+                    exit_side = -1 if y < 0.5 * (ty0 + ty1) else 1
+                    axis_disp = abs(y - robot._leap_tunnel_start_xy[1])
+                # Must truly cross to the OPPOSITE end within 3.0s (same-side edge bouncing = 0 buff!)
+                if dt_tun <= 3.0 and entry_side != 0 and exit_side == -entry_side and axis_disp >= 0.75:
+                    self._grant_terrain_leap_buff(robot, "tunnel_through")
+            else:
+                dist_tun = math.hypot(x - robot._leap_tunnel_start_xy[0], y - robot._leap_tunnel_start_xy[1])
+                if dt_tun <= 3.0 and dist_tun >= 0.55:
+                    self._grant_terrain_leap_buff(robot, "tunnel_through")
 
     def _consume_ammo(self, shooter: RobotState) -> bool:
         """Consume fortress reserve ammo first (17mm=1, 42mm=10) then own ammo. Returns True if fired."""
@@ -5589,8 +5693,25 @@ class RMUC2027SentryEnv:
 
             if not self._consume_ammo(shooter):
                 continue
+            target_lobbing_base = (
+                target.role == "hero_engineer" and self.can_heavy_lob_enemy_base(target)
+            )
             shooter.heat += shot_heat
-            shooter.fire_cooldown_s = shooter.fire_interval_s
+            # V11.2 smart ammo-conservation burst throttle: at long range (>=5.0m) against a spinning,
+            # non-low-HP, non-lobbing target when sentry ammo is tight (<120), throttle fire rate ~0.67x
+            # to avoid dumping ammo into <10% shots while NEVER refusing to shoot.
+            if (
+                self.config.enable_v11_tactical_reward
+                and shooter.role == "sentry"
+                and dist >= 5.0
+                and target.is_spinning
+                and (target.hp / max(1.0, target.max_hp)) >= 0.30
+                and (not target_lobbing_base)
+                and shooter.ammo < 120
+            ):
+                shooter.fire_cooldown_s = shooter.fire_interval_s * 1.5
+            else:
+                shooter.fire_cooldown_s = shooter.fire_interval_s
             if shooter.role == "hero_engineer":
                 shooter.last_42mm_fire_time_s = self.match_time_s
             if shooter.role == "standard":
@@ -5639,6 +5760,8 @@ class RMUC2027SentryEnv:
                     )
                     if shooter.robot_id == "blue_sentry":
                         self._step_ego_direct_dmg += dmg
+                        if target_lobbing_base:
+                            self._step_ego_lob_heavy_dmg += dmg
                         if shooter.posture == SentryPosture.ATTACK:
                             self._step_ego_attack_posture_dmg += dmg
                         if (
@@ -5653,6 +5776,8 @@ class RMUC2027SentryEnv:
                             self._grant_infantry_xp(shooter, 50.0 * victim_lv * (1.0 + 0.2 * lv_diff))
                         if shooter.robot_id == "blue_sentry":
                             self._step_ego_direct_kills += 1
+                            if target_lobbing_base:
+                                self._step_ego_lob_heavy_kills += 1
                         target.alive = False
                         target.is_spinning = False
                         target.locked_target_id = None
@@ -5663,6 +5788,18 @@ class RMUC2027SentryEnv:
                             if robot.locked_target_id == target.robot_id:
                                 robot.locked_target_id = None
                         self._begin_non_sentry_respawn(target)
+            elif (
+                self.config.enable_v11_tactical_reward
+                and shooter.robot_id == "blue_sentry"
+                and dist > 4.5
+                and (target.hp / max(1.0, target.max_hp)) >= 0.30
+                and (not target_lobbing_base)
+                and (target.is_spinning or math.hypot(target.vx, target.vy) > 0.25)
+            ):
+                # Mild long-range missed-shot ammo efficiency micro-penalty (-0.006 max vs +0.36 per hit):
+                # keeps expected long-range shooting net-positive so sentry NEVER hesitates to shoot,
+                # while encouraging closing to <=4.0m for much higher hit rate.
+                self._step_ego_long_range_miss_pen += 0.006 * min(1.0, (dist - 4.5) / 2.0)
 
         # 3) Battlefield Control, Fortress Capture/Buff, Opening Small Rune, Large Rune, Gold Economy, Respawn & Darts
         if self.config.enable_second_infantry:
@@ -6043,17 +6180,44 @@ class RMUC2027SentryEnv:
     def _select_combat_target(self, shooter: RobotState) -> Optional[RobotState]:
         """Select at a fire-ready physics step; sentry acquisition retries at <=25 Hz.
 
-        A sentry keeps a valid lock without rerolling or switching to a closer
-        enemy. An invalid lock is cleared before a single acquisition attempt.
-        The 90% setting concerns acquisition, not bullet hit probability.
+        An enemy Heavy actively lobbing our base receives top kill priority symmetrically
+        for both teams (even overriding a sentry's non-lobbing lock). Otherwise, a sentry
+        keeps a valid lock without rerolling or switching to a closer enemy.
         """
+        # Symmetric top-priority target: enemy Heavy actively lobbing our base within range & LOS
+        max_rng = self._combat_range(shooter)
+        lob_priority_target: Optional[RobotState] = None
+        if self.config.enable_heavy_base_lob and shooter.alive:
+            enemy_he_id = f"{'red' if shooter.team == 'blue' else 'blue'}_hero_engineer"
+            ehe = self.robots.get(enemy_he_id)
+            if (
+                ehe is not None
+                and ehe.alive
+                and self.can_heavy_lob_enemy_base(ehe)
+                and math.hypot(ehe.x - shooter.x, ehe.y - shooter.y) <= max_rng
+                and self._has_robot_los(shooter, ehe)
+            ):
+                lob_priority_target = ehe
+
         if shooter.role == "sentry":
             locked = self.robots.get(shooter.locked_target_id)
+            if lob_priority_target is not None:
+                if locked is lob_priority_target:
+                    return locked
+                if self._target_lock_rngs[shooter.robot_id].random() < self.config.sentry_lock_probability:
+                    shooter.locked_target_id = lob_priority_target.robot_id
+                    return lob_priority_target
+                if locked is not None and self._valid_combat_target(shooter, locked):
+                    return locked
+                return None
             if locked is not None and self._valid_combat_target(shooter, locked):
                 return locked
             shooter.locked_target_id = None
+        elif lob_priority_target is not None:
+            return lob_priority_target
+
         best: Optional[RobotState] = None
-        best_dist = self._combat_range(shooter)
+        best_dist = max_rng
         for rid in self._robot_order:
             other = self.robots[rid]
             if not other.alive or other.team == shooter.team or not shooter.alive:

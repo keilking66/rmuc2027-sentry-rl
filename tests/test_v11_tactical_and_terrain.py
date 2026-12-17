@@ -175,3 +175,102 @@ def test_v11_upgraded_sentry_and_torchscript_export_parity(tmp_path: Path) -> No
     # Base 156-dim + semantic context helper
     cmd_sem = adapter.infer_with_semantic_context(obs[:V11_BASE_OBS_DIM], None)
     assert cmd_sem["posture"] in ("move", "attack", "defense")
+
+
+def test_v11_2_strict_terrain_leap_opposite_end_and_no_edge_farming() -> None:
+    cfg = MatchConfig.v11_imca_tactical(domain_randomization=False)
+    env = RMUC2027SentryEnv(config=cfg)
+    env.reset(seed=2033)
+    s = env.robots["blue_sentry"]
+    env._clear_terrain_leap_buffs(s)
+
+    # 1) Entering and exiting the SAME side of Y-oriented Blue outpost tunnel (y in [6.20, 7.50], mid=6.85) -> 0 buff!
+    s.x, s.y, s.z = 4.55, 6.40, 0.20  # south entry (side = -1)
+    env._update_terrain_leap_buffs(s, env.arena, 0.04)
+    env.match_time_s += 1.0
+    s.x, s.y, s.z = 4.55, 5.50, 0.00  # exited SAME south side (side = -1)
+    env._update_terrain_leap_buffs(s, env.arena, 0.04)
+    assert s.terrain_leap_cool_remaining_s == pytest.approx(0.0)
+
+    # 2) Lingering inside tunnel > 3.0s -> 0 buff even if exiting opposite end!
+    s.x, s.y, s.z = 4.55, 6.40, 0.20
+    env._update_terrain_leap_buffs(s, env.arena, 0.04)
+    env.match_time_s += 3.5
+    s.x, s.y, s.z = 4.55, 7.70, 0.20
+    env._update_terrain_leap_buffs(s, env.arena, 0.04)
+    assert s.terrain_leap_cool_remaining_s == pytest.approx(0.0)
+
+    # 3) True opposite-end crossing within <= 3.0s -> grants 1.5x cooling (120s) + initial RL reward
+    env._step_ego_terrain_buff_reward = 0.0
+    s.x, s.y, s.z = 4.55, 6.40, 0.20
+    env._update_terrain_leap_buffs(s, env.arena, 0.04)
+    env.match_time_s += 1.2
+    s.x, s.y, s.z = 4.55, 7.70, 0.20
+    env._update_terrain_leap_buffs(s, env.arena, 0.04)
+    assert s.terrain_leap_cool_mult == pytest.approx(1.5)
+    assert s.terrain_leap_cool_remaining_s >= 119.0
+    assert env._step_ego_terrain_buff_reward > 0.0
+
+    # 4) Re-crossing while still fresh (>15s left) gives ZERO extra RL farming reward
+    env.match_time_s += 25.0
+    env._step_ego_terrain_buff_reward = 0.0
+    s.x, s.y, s.z = 4.55, 7.35, 0.20
+    env._update_terrain_leap_buffs(s, env.arena, 0.04)
+    env.match_time_s += 1.0
+    s.x, s.y, s.z = 4.55, 6.00, 0.00
+    env._update_terrain_leap_buffs(s, env.arena, 0.04)
+    assert env._step_ego_terrain_buff_reward == pytest.approx(0.0)
+
+    # 5) tunnel_only Blue Sentry CANNOT falsely trigger 1-step-stair highway leap near edge
+    s.x, s.y, s.z = 6.05, 6.60, 0.00
+    env._update_terrain_leap_buffs(s, env.arena, 0.04)
+    env.match_time_s += 0.5
+    s.x, s.y, s.z = 6.08, 7.40, 0.20
+    env._update_terrain_leap_buffs(s, env.arena, 0.04)
+    assert s.terrain_leap_def_buff == pytest.approx(0.0)
+
+
+def test_v11_2_heavy_lob_top_kill_priority_and_long_range_throttle() -> None:
+    cfg = MatchConfig.v11_imca_tactical(domain_randomization=False, sentry_lock_probability=1.0)
+    env = RMUC2027SentryEnv(config=cfg)
+    env.reset(seed=2033)
+
+    # Place blue_sentry at (0.0, 2.0), closer red_standard at (2.5, 2.0) (d=2.5m),
+    # and red_hero_engineer actively lobbing blue base at (-4.5, 2.0) (d=4.5m) with clear LOS
+    bs = env.robots["blue_sentry"]
+    rs = env.robots["red_standard"]
+    rhe = env.robots["red_hero_engineer"]
+    bs.x, bs.y, bs.z = -1.0, 2.0, 0.30
+    rs.x, rs.y, rs.z = 1.0, 2.0, 0.30
+    rhe.x, rhe.y, rhe.z = -4.5, 2.0, 0.00
+    bs.locked_target_id = "red_standard"  # previously locked onto closer infantry
+
+    # Mock red_hero_engineer as actively lobbing our base -> must override lock & win top priority!
+    env.can_heavy_lob_enemy_base = lambda r: r.robot_id == "red_hero_engineer"  # type: ignore[method-assign]
+    env._has_robot_los = lambda a, b: True  # type: ignore[method-assign]
+    chosen = env._select_combat_target(bs)
+    assert chosen is not None and chosen.robot_id == "red_hero_engineer"
+
+    # Also verify long-range (>5.0m) spinning target with <120 ammo still fires with 1.5x cooldown throttle
+    env.can_heavy_lob_enemy_base = lambda r: False  # type: ignore[method-assign]
+    rhe.alive = False
+    bs.x, bs.y, bs.z = -2.5, 2.0, 0.30
+    rs.x, rs.y, rs.z = 2.7, 2.0, 0.30  # dist = 5.2m on Central Highland (off stairs)
+    rs.is_spinning = True
+    rs.spin_tendency = 1.0
+    env.match_time_s = 20.0
+    rs.last_damaged_time_s = env.match_time_s  # keep spin active in substep
+    rs.hp = rs.max_hp
+    bs.locked_target_id = "red_standard"
+    bs.ammo = 90
+    bs.fire_cooldown_s = 0.0
+    bs.heat = 0.0
+    # Freeze movement and run 1 physics substep to verify long-range shot & 1.5x throttle
+    bs.waypoints = []
+    bs.target_xy = (bs.x, bs.y)
+    rs.waypoints = []
+    rs.target_xy = (rs.x, rs.y)
+    env._physics_substep(0.04)
+    assert bs.ammo == 89, "Sentry must still shoot at long range (never afraid to fire!)"
+    assert bs.fire_cooldown_s == pytest.approx(bs.fire_interval_s * 1.5)
+

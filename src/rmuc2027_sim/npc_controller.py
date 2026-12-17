@@ -1084,8 +1084,11 @@ class SquadNPCController:
                 if env.is_in_restricted_zone(self.team, ex, ey):
                     continue
                 dist_ehe = math.hypot(ex - r.x, ey - r.y)
+                ehe_lobbing_now = bool(env.can_heavy_lob_enemy_base(e))
                 u_ch = 0.46 + 0.22 * self.params.push_bias + blind_bonus
-                if lob_counter_pressure and e.phase == HeroEngineerPhase.COMBAT:
+                if ehe_lobbing_now:
+                    u_ch += 0.48
+                elif lob_counter_pressure and e.phase == HeroEngineerPhase.COMBAT:
                     u_ch += 0.34
                 elif e.phase == HeroEngineerPhase.MINING:
                     u_ch += 0.18 + (0.10 if self.archetype == "opportunist_counter" else 0.0)
@@ -1099,7 +1102,7 @@ class SquadNPCController:
                     ty = ey + (dy / dn) * 3.0
                 else:
                     tx, ty = r.x, r.y
-                reason_ch = "counter_base_lobber" if lob_counter_pressure else "disrupt_enemy_heavy"
+                reason_ch = "counter_base_lobber" if (ehe_lobbing_now or lob_counter_pressure) else "disrupt_enemy_heavy"
                 cand_ch = self._safe_point(env, tx, ty)
                 own_fx_ch, own_fy_ch = lm_team["fortress"]
                 if credible_fortress or math.hypot(cand_ch[0] - own_fx_ch, cand_ch[1] - own_fy_ch) > 2.4:
@@ -1153,10 +1156,16 @@ class SquadNPCController:
             )
             he_hurt_recent = (t - float(getattr(ally_he, "last_damaged_time_s", -1e9))) <= 4.0
             he_invuln = float(getattr(ally_he, "invulnerable_remaining_s", 0.0)) > 1.5
-            if he_mining or (out_of_ammo and he_near_mid) or (self.params.escort_bias >= 0.65 and he_near_mid):
+            he_lobbing_active = bool(env.can_heavy_lob_enemy_base(ally_he))
+            he_enemy_nearby = any(
+                math.hypot(ex - ally_he.x, ey - ally_he.y) <= 7.5 for _, ex, ey in known_enemies
+            )
+            if he_mining or (he_lobbing_active and (he_enemy_nearby or he_hurt_recent)) or (out_of_ammo and he_near_mid) or (self.params.escort_bias >= 0.65 and he_near_mid):
                 u_esc = 0.30 + 0.38 * self.params.escort_bias
                 if he_mining:
                     u_esc += 0.14
+                if he_lobbing_active and (he_enemy_nearby or he_hurt_recent):
+                    u_esc += 0.32
                 if slot == 2:
                     u_esc += 0.12
                 else:
@@ -1167,7 +1176,7 @@ class SquadNPCController:
                     u_esc -= 0.18
                 if out_of_ammo:
                     u_esc += 0.16
-                if he_lobbing and not he_hurt_recent:
+                if he_lobbing and (not he_hurt_recent) and (not he_enemy_nearby):
                     u_esc -= 0.25
                 # Rotate across 4 screening arc points around Heavy so escort actively patrols instead of freezing on 1 pixel
                 side_x = 1.0 if lm_team["base"][0] >= lm_team["enemy_base"][0] else -1.0
