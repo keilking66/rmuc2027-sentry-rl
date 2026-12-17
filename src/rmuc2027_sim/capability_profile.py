@@ -30,6 +30,13 @@ from typing import Any, Dict, Literal, Tuple
 
 import numpy as np
 
+from .rmuc2026_empirical_data import (
+    IMCA_OFFICIAL_RECORDS,
+    NON_IMCA_OFFICIAL_RECORDS,
+    RMUC2026_DART_RDMOVE_HIT_RATE_RANGE,
+    RMUC2026_DART_STATIONARY_HIT_RATE_RANGE,
+)
+
 TerrainMode = Literal["tunnel_only", "stairs_only", "bumpy_only", "all_terrain", "flat_only"]
 InfantryChassisType = Literal["power", "hp"]
 InfantryLauncherType = Literal["burst", "cooling"]
@@ -307,17 +314,44 @@ class TeamCapabilityProfile:
     radar_semi_prob: float = 0.18
     radar_double_vuln_prob: float = 0.75
     radar_double_vuln_delay_s: float = 8.0
+    # V10 §5.7.4 Radar electromagnetic wave (info-wave + interference-wave key counter)
+    # and empirical RMUC 2026 IMCA vs non-IMCA team calibration fields:
+    empirical_source: str = "generic_v9"
+    radar_has_info_wave: bool = False
+    radar_parse_rate: float = 0.0
+    radar_info_wave_uptime_l1: float = 0.96
+    big_rune_activation_prob: float = 0.55
+    big_rune_avg_ring: float = 4.5
+    heavy_target_level: int = 3
+    heavy_assembly_speed_mult: float = 1.0
+    heavy_lob_acc_mult: float = 1.0
+    dart_launch_prob: float = 0.80
+    dart_rdmove_hit_prob: float = 0.30
+    dart_stationary_hit_prob: float = 0.55
+    dart_target_rdmove_prob: float = 0.28
 
     def to_dict(self) -> Dict[str, Any]:
         return {
             "team": self.team,
             "archetype": self.archetype,
             "vision_tier": self.vision_tier,
+            "empirical_source": self.empirical_source,
             "radar_tier": self.radar_tier,
             "radar_acc_prob": round(self.radar_acc_prob, 3),
             "radar_semi_prob": round(self.radar_semi_prob, 3),
             "radar_double_vuln_prob": round(self.radar_double_vuln_prob, 3),
             "radar_double_vuln_delay_s": round(self.radar_double_vuln_delay_s, 1),
+            "radar_has_info_wave": bool(self.radar_has_info_wave),
+            "radar_parse_rate": round(self.radar_parse_rate, 2),
+            "big_rune_activation_prob": round(self.big_rune_activation_prob, 3),
+            "big_rune_avg_ring": round(self.big_rune_avg_ring, 2),
+            "heavy_target_level": int(self.heavy_target_level),
+            "heavy_assembly_speed_mult": round(self.heavy_assembly_speed_mult, 3),
+            "heavy_lob_acc_mult": round(self.heavy_lob_acc_mult, 3),
+            "dart_launch_prob": round(self.dart_launch_prob, 3),
+            "dart_rdmove_hit_prob": round(self.dart_rdmove_hit_prob, 3),
+            "dart_stationary_hit_prob": round(self.dart_stationary_hit_prob, 3),
+            "dart_target_rdmove_prob": round(self.dart_target_rdmove_prob, 3),
             "robots": {rid: prof.to_dict() for rid, prof in self.robots.items()},
         }
 
@@ -353,6 +387,167 @@ def _sample_categorical(rng: np.random.Generator, items: Tuple[Tuple[Any, float]
     return items[-1][0]
 
 
+def _derive_empirical_team_params(
+    team: str,
+    emp_rng: np.random.Generator,
+) -> Dict[str, Any]:
+    """Derive RMUC 2026 empirical team parameters:
+      - Blue (our team): interpolated from official IMCA South Regional & National Finals records
+        (70% National Finals regime, 30% South Regional regime, +/-8% match jitter), with upgraded
+        Dart calibrated to RMUC 2026 random-moving-target hit rate.
+      - Red (enemy team): empirical bootstrap over all 146 non-IMCA official RMUC 2026 records.
+    """
+    if team == "blue":
+        south = IMCA_OFFICIAL_RECORDS["south_regional"]
+        nat = IMCA_OFFICIAL_RECORDS["national_finals"]
+        w_nat = float(emp_rng.uniform(0.65, 1.00)) if float(emp_rng.random()) < 0.70 else float(emp_rng.uniform(0.00, 0.55))
+        jitter = lambda lo=0.92, hi=1.08: float(emp_rng.uniform(lo, hi))
+        marker_s = ((1.0 - w_nat) * south[0] + w_nat * nat[0]) * jitter()
+        parse_cnt = min(2.0, ((1.0 - w_nat) * south[1] + w_nat * nat[1]) * jitter(0.90, 1.05))
+        inf_hit_pct = ((1.0 - w_nat) * south[3] + w_nat * nat[3]) * jitter()
+        big_rune_act_pct = ((1.0 - w_nat) * south[4] + w_nat * nat[4]) * jitter()
+        big_rune_ring = ((1.0 - w_nat) * south[5] + w_nat * nat[5]) * jitter()
+        heavy_42_pct = ((1.0 - w_nat) * south[6] + w_nat * nat[6]) * jitter()
+        heavy_snipe = ((1.0 - w_nat) * south[7] + w_nat * nat[7]) * jitter()
+        heavy_asm_cnt = ((1.0 - w_nat) * south[8] + w_nat * nat[8]) * jitter()
+        heavy_max_lv = 3
+        sentry_hit_pct = ((1.0 - w_nat) * south[10] + w_nat * nat[10]) * jitter()
+
+        # Small 8% match-day radar SDR hiccup so policy still practices no-info-wave fallback
+        sdr_hiccup = float(emp_rng.random()) < 0.08
+        if sdr_hiccup:
+            radar_has_info_wave = False
+            radar_parse_rate = 0.0
+        else:
+            radar_has_info_wave = True
+            radar_parse_rate = float(np.clip(parse_cnt, 0.8, 2.0))
+
+        # IMCA radar marking tier (occasional weak match for robustness, mostly mid/strong)
+        if marker_s >= 900.0:
+            r_tier: RadarTier = "strong"
+            r_acc = float(np.clip(0.74 + 0.12 * min(1.0, (marker_s - 900.0) / 800.0), 0.72, 0.86))
+            r_semi = 0.13
+            r_dv_prob, r_dv_delay = 0.95, 2.0
+        else:
+            r_tier = "mid"
+            r_acc = float(np.clip(0.62 + 0.12 * min(1.0, max(0.0, marker_s - 400.0) / 500.0), 0.58, 0.74))
+            r_semi = 0.17
+            r_dv_prob, r_dv_delay = 0.80, 6.0
+
+        # Upgraded Blue Dart: RMUC 2026 random-moving-target hit rate (0.22..0.38, mean ~0.30)
+        dart_launch_prob = 0.85
+        dart_rdmove_hit = float(emp_rng.uniform(*RMUC2026_DART_RDMOVE_HIT_RATE_RANGE))
+        dart_stat_hit = float(emp_rng.uniform(*RMUC2026_DART_STATIONARY_HIT_RATE_RANGE))
+        dart_target_rdmove_prob = 0.55
+        emp_source = "imca_mixed"
+    else:
+        idx = int(emp_rng.integers(0, len(NON_IMCA_OFFICIAL_RECORDS)))
+        rec = NON_IMCA_OFFICIAL_RECORDS[idx]
+        jitter = lambda lo=0.92, hi=1.08: float(emp_rng.uniform(lo, hi))
+        marker_s = float(rec[0]) * jitter()
+        parse_cnt = min(2.0, float(rec[1]) * jitter())
+        inf_hit_pct = float(rec[3]) * jitter()
+        big_rune_act_pct = float(rec[4]) * jitter()
+        big_rune_ring = float(rec[5]) * jitter()
+        heavy_42_pct = float(rec[6]) * jitter()
+        heavy_snipe = float(rec[7]) * jitter()
+        heavy_asm_cnt = float(rec[8]) * jitter()
+        heavy_max_lv = int(rec[9])
+        sentry_hit_pct = float(rec[10]) * jitter()
+        dart_dmg = float(rec[11])
+        dart_rdm = int(rec[12])
+        dart_endm = int(rec[13])
+
+        # Enemy radar marking from real marker_s
+        if rec[0] <= 1.0:
+            r_tier = "offline"
+            r_acc, r_semi, r_dv_prob, r_dv_delay = RADAR_TIER_SPECS["offline"]
+        elif marker_s < 300.0:
+            r_tier = "weak"
+            r_acc = float(np.clip(0.46 + 0.12 * (marker_s / 300.0), 0.45, 0.58))
+            r_semi = 0.19
+            r_dv_prob, r_dv_delay = 0.30, 16.0
+        elif marker_s < 850.0:
+            r_tier = "mid"
+            r_acc = float(np.clip(0.58 + 0.14 * ((marker_s - 300.0) / 550.0), 0.58, 0.73))
+            r_semi = 0.17
+            r_dv_prob, r_dv_delay = 0.72, 8.0
+        else:
+            r_tier = "strong"
+            r_acc = float(np.clip(0.73 + 0.13 * min(1.0, (marker_s - 850.0) / 1000.0), 0.73, 0.86))
+            r_semi = 0.13
+            r_dv_prob, r_dv_delay = 0.95, 2.5
+
+        # Enemy SDR info-wave & interference key parsing (exact 50% empirical nonzero rate!)
+        if rec[1] > 0.0:
+            radar_has_info_wave = True
+            radar_parse_rate = float(np.clip(parse_cnt, 0.15, 2.0))
+        else:
+            radar_has_info_wave = False
+            radar_parse_rate = 0.0
+
+        # Enemy Dart from empirical dart_dmg & dart_rdmove_cnt
+        if dart_dmg <= 1.0:
+            dart_launch_prob = 0.18
+            dart_rdmove_hit = 0.08
+            dart_stat_hit = 0.18
+            dart_target_rdmove_prob = 0.05
+        elif dart_rdm > 0 or dart_endm > 0:
+            dart_launch_prob = 0.85
+            rd_scale = min(1.0, (dart_rdm + dart_endm) / 15.0)
+            dart_rdmove_hit = float(np.clip(0.20 + 0.22 * rd_scale, 0.20, 0.42))
+            dart_stat_hit = float(np.clip(0.45 + 0.20 * rd_scale, 0.45, 0.65))
+            dart_target_rdmove_prob = 0.55
+        else:
+            dart_launch_prob = float(np.clip(0.40 + 0.45 * min(1.0, dart_dmg / 250.0), 0.35, 0.85))
+            dart_rdmove_hit = 0.12
+            dart_stat_hit = float(np.clip(0.28 + 0.32 * min(1.0, dart_dmg / 300.0), 0.28, 0.60))
+            dart_target_rdmove_prob = 0.12
+        emp_source = f"non_imca_#{idx}"
+
+    # Shared mapping from empirical combat/macro metrics to bounded physics multipliers
+    inf_hit_mult = float(np.clip(inf_hit_pct / 23.5, 0.76, 1.24)) if inf_hit_pct > 1.0 else 0.82
+    heavy_hit_mult = float(np.clip(heavy_42_pct / 10.2, 0.78, 1.24)) if heavy_42_pct > 0.5 else 0.82
+    sentry_hit_mult = float(np.clip(sentry_hit_pct / 12.1, 0.80, 1.22)) if sentry_hit_pct > 1.0 else 0.85
+    heavy_lob_acc_mult = float(np.clip(0.85 + 0.14 * min(3.0, heavy_snipe), 0.85, 1.28))
+
+    big_rune_act_prob = float(np.clip(0.18 + 0.022 * big_rune_act_pct, 0.18, 0.90))
+    big_rune_ring_val = float(np.clip(big_rune_ring, 2.5, 7.0)) if big_rune_ring > 0.5 else 3.0
+
+    # Heavy assembly speed & target level (non-IMCA can stop at L2/L1 early ~15% when max_lv <= 2)
+    if heavy_max_lv <= 1:
+        h_target_lv = 2 if float(emp_rng.random()) < 0.65 else 3
+    elif heavy_max_lv == 2:
+        h_target_lv = 2 if float(emp_rng.random()) < 0.35 else 3
+    else:
+        h_target_lv = 3
+    # Faster assembly if eaAssembleSuccCnt is high (~2.5-4.0 -> 1.05..1.20x speed), slower if low (~0.5-1.5 -> 0.82..0.95x)
+    h_asm_speed = float(np.clip(0.82 + 0.11 * heavy_asm_cnt, 0.80, 1.22))
+
+    return {
+        "empirical_source": emp_source,
+        "radar_tier": r_tier,
+        "radar_acc_prob": r_acc,
+        "radar_semi_prob": r_semi,
+        "radar_double_vuln_prob": r_dv_prob,
+        "radar_double_vuln_delay_s": r_dv_delay,
+        "radar_has_info_wave": radar_has_info_wave,
+        "radar_parse_rate": radar_parse_rate,
+        "inf_hit_mult": inf_hit_mult,
+        "heavy_hit_mult": heavy_hit_mult,
+        "sentry_hit_mult": sentry_hit_mult,
+        "heavy_lob_acc_mult": heavy_lob_acc_mult,
+        "big_rune_activation_prob": big_rune_act_prob,
+        "big_rune_avg_ring": big_rune_ring_val,
+        "heavy_target_level": h_target_lv,
+        "heavy_assembly_speed_mult": h_asm_speed,
+        "dart_launch_prob": dart_launch_prob,
+        "dart_rdmove_hit_prob": dart_rdmove_hit,
+        "dart_stationary_hit_prob": dart_stat_hit,
+        "dart_target_rdmove_prob": dart_target_rdmove_prob,
+    }
+
+
 def sample_match_capability_profiles(
     seed: int,
     prior: CapabilityPriorConfig | None = None,
@@ -364,11 +559,13 @@ def sample_match_capability_profiles(
     heavy_lob_prob_override: float | None = None,
     blue_archetype_override: str | None = None,
     red_archetype_override: str | None = None,
+    use_empirical_imca_split: bool = False,
 ) -> MatchCapabilityProfile:
     """Deterministically sample a complete MatchCapabilityProfile from `seed` and `prior`."""
     p = prior if prior is not None else CapabilityPriorConfig()
     rng = np.random.default_rng(np.random.SeedSequence([int(seed), 9409]))
     radar_rng = np.random.default_rng(np.random.SeedSequence([int(seed), 9474]))
+    emp_rng = np.random.default_rng(np.random.SeedSequence([int(seed), 9511])) if use_empirical_imca_split else None
 
     enemy_sentry_p = (
         float(enemy_sentry_stairs_prob_override)
@@ -415,6 +612,13 @@ def sample_match_capability_profiles(
         )
         team_radar_tier: RadarTier = _sample_categorical(radar_rng, radar_choices)
         r_acc, r_semi, r_dv_prob, r_dv_delay = RADAR_TIER_SPECS[team_radar_tier]
+        emp = _derive_empirical_team_params(team, emp_rng) if emp_rng is not None else None
+        if emp is not None:
+            team_radar_tier = emp["radar_tier"]
+            r_acc = float(emp["radar_acc_prob"])
+            r_semi = float(emp["radar_semi_prob"])
+            r_dv_prob = float(emp["radar_double_vuln_prob"])
+            r_dv_delay = float(emp["radar_double_vuln_delay_s"])
 
         robots_out: Dict[str, RobotCapabilityProfile] = {}
 
@@ -428,8 +632,9 @@ def sample_match_capability_profiles(
                     if domain_randomization
                     else 0.0
                 )
-                s_anti = max(0.5, p.blue_sentry_anti_spin_mult * (1.0 + jitter))
-                s_non = max(0.5, p.blue_sentry_non_spin_mult * (1.0 + jitter))
+                s_base_scale = float(emp["sentry_hit_mult"]) if emp is not None else 1.0
+                s_anti = max(0.5, p.blue_sentry_anti_spin_mult * s_base_scale * (1.0 + jitter))
+                s_non = max(0.5, p.blue_sentry_non_spin_mult * s_base_scale * (1.0 + jitter))
                 s_vision: VisionTier = "mid"
             else:
                 s_anti, s_non, s_vision = base_anti, base_non, team_vision
@@ -441,8 +646,12 @@ def sample_match_capability_profiles(
                 s_terrain = "bumpy_only"
             else:
                 s_terrain = "tunnel_only"
-            s_anti = float(base_anti * rng.uniform(0.95, 1.05))
-            s_non = float(base_non * rng.uniform(0.95, 1.05))
+            if emp is not None:
+                s_anti = float(emp["sentry_hit_mult"] * rng.uniform(0.95, 1.05))
+                s_non = float(min(1.25, emp["sentry_hit_mult"] * 1.02) * rng.uniform(0.95, 1.05))
+            else:
+                s_anti = float(base_anti * rng.uniform(0.95, 1.05))
+                s_non = float(base_non * rng.uniform(0.95, 1.05))
             s_vision = team_vision
 
         _, s_pow, _, _ = SENTRY_AUTO_SPEC
@@ -470,6 +679,8 @@ def sample_match_capability_profiles(
         he_post_terrain: TerrainMode = "flat_only" if he_pre_terrain == "tunnel_only" else "stairs_only"
         he_doctrine: HeavyDoctrine = "lob" if (float(rng.random()) < heavy_lob_p) else "frontline"
         _, he_pow = HEAVY_STAGE_TABLE[0]
+        he_anti_base = float(emp["heavy_hit_mult"]) if emp is not None else base_anti
+        he_non_base = float(min(1.25, emp["heavy_hit_mult"] * 1.02)) if emp is not None else base_non
         robots_out[he_id] = RobotCapabilityProfile(
             robot_id=he_id,
             team=team,
@@ -478,8 +689,8 @@ def sample_match_capability_profiles(
             post_barrel_terrain_mode=he_post_terrain,
             heavy_doctrine=he_doctrine,
             vision_tier=team_vision,
-            anti_spin_hit_mult=float(base_anti * rng.uniform(0.95, 1.05)),
-            non_spin_hit_mult=float(base_non * rng.uniform(0.95, 1.05)),
+            anti_spin_hit_mult=float(he_anti_base * rng.uniform(0.95, 1.05)),
+            non_spin_hit_mult=float(he_non_base * rng.uniform(0.95, 1.05)),
             spin_tendency=float(rng.uniform(0.25, 0.65)),
             base_power_w=he_pow,
             base_speed_mps=estimate_speed_from_power_w("hero_engineer", he_pow),
@@ -502,6 +713,8 @@ def sample_match_capability_profiles(
             blue_inf_terrains = ("tunnel_only",)
         else:
             blue_inf_terrains = ()
+        inf_anti_base = float(emp["inf_hit_mult"]) if emp is not None else base_anti
+        inf_non_base = float(min(1.25, emp["inf_hit_mult"] * 1.02)) if emp is not None else base_non
         for inf_idx, inf_id in enumerate(inf_ids):
             inf_terrain: TerrainMode = (
                 blue_inf_terrains[inf_idx] if team == "blue" else _sample_categorical(rng, inf_terrain_choices)
@@ -522,8 +735,8 @@ def sample_match_capability_profiles(
                 chassis_type=chassis,
                 launcher_type=launcher,
                 vision_tier=team_vision,
-                anti_spin_hit_mult=float(base_anti * rng.uniform(0.94, 1.06)),
-                non_spin_hit_mult=float(base_non * rng.uniform(0.94, 1.06)),
+                anti_spin_hit_mult=float(inf_anti_base * rng.uniform(0.94, 1.06)),
+                non_spin_hit_mult=float(inf_non_base * rng.uniform(0.94, 1.06)),
                 spin_tendency=float(rng.uniform(0.25, 0.85)),
                 base_power_w=lv1["chassis_power_w"],
                 base_speed_mps=lv1["speed_mps"],
@@ -539,6 +752,18 @@ def sample_match_capability_profiles(
             radar_semi_prob=r_semi,
             radar_double_vuln_prob=r_dv_prob,
             radar_double_vuln_delay_s=r_dv_delay,
+            empirical_source=str(emp["empirical_source"]) if emp is not None else "generic_v9",
+            radar_has_info_wave=bool(emp["radar_has_info_wave"]) if emp is not None else False,
+            radar_parse_rate=float(emp["radar_parse_rate"]) if emp is not None else 0.0,
+            big_rune_activation_prob=float(emp["big_rune_activation_prob"]) if emp is not None else 0.55,
+            big_rune_avg_ring=float(emp["big_rune_avg_ring"]) if emp is not None else 4.5,
+            heavy_target_level=int(emp["heavy_target_level"]) if emp is not None else 3,
+            heavy_assembly_speed_mult=float(emp["heavy_assembly_speed_mult"]) if emp is not None else 1.0,
+            heavy_lob_acc_mult=float(emp["heavy_lob_acc_mult"]) if emp is not None else 1.0,
+            dart_launch_prob=float(emp["dart_launch_prob"]) if emp is not None else 0.80,
+            dart_rdmove_hit_prob=float(emp["dart_rdmove_hit_prob"]) if emp is not None else 0.30,
+            dart_stationary_hit_prob=float(emp["dart_stationary_hit_prob"]) if emp is not None else 0.55,
+            dart_target_rdmove_prob=float(emp["dart_target_rdmove_prob"]) if emp is not None else 0.28,
         )
 
     return MatchCapabilityProfile(seed=int(seed), teams=teams_out)

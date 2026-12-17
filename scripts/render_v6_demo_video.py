@@ -318,6 +318,7 @@ def render_demo(
     fps: int = 25,
     v8_physics: bool = False,
     v9_realistic: bool = False,
+    v10_imca: bool = False,
     speed: int = 1,
     preset: str = "central_control",
     comms: str = "auto",
@@ -328,12 +329,21 @@ def render_demo(
         raise ValueError(f"Unknown preset {preset!r}. Expected one of {PRESET_TACTIC_NAMES}.")
     if comms not in ("auto", "on", "off"):
         raise ValueError(f"Unknown comms mode {comms!r}. Expected 'auto', 'on', or 'off'.")
+    if v10_imca:
+        v9_realistic = True
     if v9_realistic:
         v8_physics = True
 
     arena = load_default_arena()
     assert isinstance(arena, ArenaMap25D)
-    if v9_realistic:
+    if v10_imca:
+        v10_overrides: Dict[str, Any] = {"domain_randomization": False}
+        if comms == "on":
+            v10_overrides["radar_comms_probability"] = 1.0
+        elif comms == "off":
+            v10_overrides["radar_comms_probability"] = 0.0
+        cfg = MatchConfig.v10_imca_selfplay(**v10_overrides)
+    elif v9_realistic:
         v9_overrides: Dict[str, Any] = {"domain_randomization": False}
         if comms == "on":
             v9_overrides["radar_comms_probability"] = 1.0
@@ -367,7 +377,7 @@ def render_demo(
     env = RMUC2027SentryEnv(arena=arena, config=cfg, opponent_policy=opp_fn, seed=seed)
     arena = env.arena  # Use env's arena (includes central obstacle LOS height fix when v8_physics=True)
     assert isinstance(arena, ArenaMap25D)
-    adapter = SentryPolicyAdapter(model_path, team="blue", arena=arena, config=cfg, obs_dim=SEMANTIC_POLICY_OBS_DIM)
+    adapter = SentryPolicyAdapter(model_path, team="blue", arena=arena, config=cfg, obs_dim=None if v10_imca else SEMANTIC_POLICY_OBS_DIM)
 
     # Set semantic queues for Blue (and Red when opponent is a 131-dim hybrid/semantic model)
     env.set_semantic_queue("blue", build_preset_queue(preset, team="blue"))
@@ -593,12 +603,17 @@ def render_demo(
     won_blue = False
     winner = ""
     while True:
-        act_id, (dx_n, dy_n) = adapter.predict_action_and_offset(obs)
+        if adapter.is_decoupled_v10:
+            act_id, posture_id, (dx_n, dy_n) = adapter.predict_v10_action(obs)
+            step_act: Any = (act_id, posture_id, dx_n, dy_n)
+        else:
+            act_id, (dx_n, dy_n) = adapter.predict_action_and_offset(obs)
+            step_act = (act_id, dx_n, dy_n)
         cur_decision["action_name"] = TacticalAction(act_id).name
         cur_decision["offset"] = (dx_n, dy_n)
         pre_ctx = env.current_semantic_context.get("blue")
         cur_decision["aligned"] = bool(env._semantic_alignment_reward(act_id, pre_ctx) > 0.0)
-        obs, _, term, trunc, info = env.step((act_id, dx_n, dy_n))
+        obs, _, term, trunc, info = env.step(step_act)
         total_cnt += 1
         aligned = bool(info.get("semantic_aligned", False))
         aligned_cnt += int(aligned)
@@ -1222,6 +1237,11 @@ def main() -> None:
         action="store_true",
         help="Enable full V9 realistic human-operator & complete rulebook simulation (implies --v8-physics)",
     )
+    parser.add_argument(
+        "--v10",
+        action="store_true",
+        help="Enable V10 IMCA-vs-Non-IMCA empirical calibration, radar info-wave & decoupled policy",
+    )
     parser.add_argument("--speed", type=int, default=1, help="Playback speed multiplier (1 or 2)")
     parser.add_argument(
         "--preset",
@@ -1251,8 +1271,9 @@ def main() -> None:
         out_mp4,
         preview_dir,
         ffmpeg,
-        v8_physics=args.v8_physics or args.v9_realistic,
-        v9_realistic=args.v9_realistic,
+        v8_physics=args.v8_physics or args.v9_realistic or args.v10,
+        v9_realistic=args.v9_realistic or args.v10,
+        v10_imca=args.v10,
         speed=args.speed,
         preset=args.preset,
         comms=args.comms,

@@ -44,6 +44,11 @@ from .semantic_queue import (
 OBS_DIM = 99
 SEMANTIC_POLICY_OBS_DIM = OBS_DIM + SEMANTIC_PAIR_OBS_DIM  # 99 + 32 = 131
 NUM_ACTIONS = len(TacticalAction)
+V10_BASE_OBS_DIM = 144
+V10_POLICY_OBS_DIM = V10_BASE_OBS_DIM + SEMANTIC_PAIR_OBS_DIM  # 144 + 32 = 176
+V10_GOAL_DIM = 8
+V10_POSTURE_DIM = 3
+V10_POSTURE_NAMES: Tuple[str, str, str] = ("move", "attack", "defense")
 
 _ENEMY_UNIT_INDICES: Tuple[int, ...] = (2, 3, 4)
 _NO_COMMS_MASK_OFFSETS: Tuple[int, ...] = (1, 2, 3, 5, 6, 7, 8, 9, 10)
@@ -191,6 +196,111 @@ class _HybridDeterministicWrapper(nn.Module):
         return torch.cat([logits, offset_mean], dim=-1)
 
 
+class DecoupledSemanticActorCritic(nn.Module):
+    """V10 decoupled Actor-Critic: 176-dim compliant obs -> tactical goal (8) + posture (3) + offset (dx, dy)."""
+
+    def __init__(
+        self,
+        obs_dim: int = V10_POLICY_OBS_DIM,
+        goal_dim: int = V10_GOAL_DIM,
+        posture_dim: int = V10_POSTURE_DIM,
+        hidden: int = 256,
+    ) -> None:
+        super().__init__()
+        self.obs_dim = int(obs_dim)
+        self.goal_dim = int(goal_dim)
+        self.posture_dim = int(posture_dim)
+        self.net = nn.Sequential(
+            nn.Linear(obs_dim, hidden),
+            nn.LayerNorm(hidden),
+            nn.Tanh(),
+            nn.Linear(hidden, hidden),
+            nn.LayerNorm(hidden),
+            nn.Tanh(),
+        )
+        self.goal_head = nn.Linear(hidden, goal_dim)
+        self.posture_head = nn.Linear(hidden, posture_dim)
+        self.offset_head = nn.Linear(hidden, 2)
+        self.offset_logstd = nn.Parameter(torch.full((2,), -0.8))
+        self.critic = nn.Linear(hidden, 1)
+
+        for m in self.modules():
+            if isinstance(m, nn.Linear):
+                nn.init.orthogonal_(m.weight, gain=math.sqrt(2.0))
+                nn.init.zeros_(m.bias)
+        nn.init.orthogonal_(self.goal_head.weight, gain=0.01)
+        nn.init.orthogonal_(self.posture_head.weight, gain=0.01)
+        nn.init.zeros_(self.offset_head.weight)
+        nn.init.zeros_(self.offset_head.bias)
+        nn.init.orthogonal_(self.critic.weight, gain=1.0)
+
+    def forward(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        h = self.net(x)
+        goal_logits = self.goal_head(h)
+        posture_logits = self.posture_head(h)
+        offset_mean = torch.tanh(self.offset_head(h))
+        value = self.critic(h).squeeze(-1)
+        return goal_logits, posture_logits, offset_mean, value
+
+
+class _DecoupledDeterministicWrapper(nn.Module):
+    """TorchScript export wrapper returning concatenated [goal_logits (8), posture_logits (3), dx_norm, dy_norm]."""
+
+    def __init__(self, model: DecoupledSemanticActorCritic) -> None:
+        super().__init__()
+        self.model = model
+
+    def forward(self, obs: torch.Tensor) -> torch.Tensor:
+        goal_logits, posture_logits, offset_mean, _ = self.model(obs)
+        return torch.cat([goal_logits, posture_logits, offset_mean], dim=-1)
+
+
+def export_v10_policy_torchscript(
+    checkpoint_path: Union[str, Path],
+    output_path: Union[str, Path],
+    obs_dim: int = V10_POLICY_OBS_DIM,
+    goal_dim: int = V10_GOAL_DIM,
+    posture_dim: int = V10_POSTURE_DIM,
+    hidden: int = 256,
+) -> Path:
+    """Export a V10 DecoupledSemanticActorCritic checkpoint (.pt) to TorchScript with embedded schema metadata."""
+    ckpt = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
+    if isinstance(ckpt, dict) and "semantic_schema" in ckpt and ckpt["semantic_schema"] is not None:
+        validate_semantic_schema(ckpt["semantic_schema"])
+        schema_doc = dict(ckpt["semantic_schema"])
+    else:
+        schema_doc = semantic_schema_metadata()
+    state_dict = ckpt["model"] if isinstance(ckpt, dict) and "model" in ckpt else ckpt
+    if not isinstance(state_dict, dict):
+        raise ValueError(f"Unsupported checkpoint format at {checkpoint_path}")
+    if "net.0.weight" in state_dict:
+        hidden = int(state_dict["net.0.weight"].shape[0])
+        obs_dim = int(state_dict["net.0.weight"].shape[1])
+    if "goal_head.weight" in state_dict:
+        goal_dim = int(state_dict["goal_head.weight"].shape[0])
+    if "posture_head.weight" in state_dict:
+        posture_dim = int(state_dict["posture_head.weight"].shape[0])
+    schema_doc["architecture"] = "decoupled_v10"
+    schema_doc["obs_dim"] = int(obs_dim)
+    schema_doc["goal_dim"] = int(goal_dim)
+    schema_doc["posture_dim"] = int(posture_dim)
+    model = DecoupledSemanticActorCritic(
+        obs_dim=obs_dim, goal_dim=goal_dim, posture_dim=posture_dim, hidden=hidden
+    )
+    model.load_state_dict(state_dict)
+    model.eval()
+    wrapper = _DecoupledDeterministicWrapper(model).eval()
+    example = torch.zeros((1, obs_dim), dtype=torch.float32)
+    scripted = torch.jit.trace(wrapper, example)
+    out = Path(output_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    extra_files = {
+        "semantic_schema.json": json.dumps(schema_doc, sort_keys=True).encode("utf-8"),
+    }
+    scripted.save(str(out), _extra_files=extra_files)
+    return out
+
+
 def export_hybrid_policy_torchscript(
     checkpoint_path: Union[str, Path],
     output_path: Union[str, Path],
@@ -330,6 +440,7 @@ class SentryPolicyAdapter:
         self.obs_dim: int = int(obs_dim) if obs_dim is not None else OBS_DIM
         self.is_torchscript: bool = False
         self.is_hybrid: bool = False
+        self.is_decoupled_v10: bool = False
         self.semantic_schema: Optional[Dict[str, Any]] = None
         self.model: nn.Module = self._load_model(
             self.model_path,
@@ -392,7 +503,7 @@ class SentryPolicyAdapter:
                 candidates: Tuple[int, ...] = (
                     (inferred_obs,)
                     if inferred_obs is not None
-                    else (SEMANTIC_POLICY_OBS_DIM, OBS_DIM, OBS_DIM + SEMANTIC_OBS_DIM)
+                    else (V10_POLICY_OBS_DIM, SEMANTIC_POLICY_OBS_DIM, OBS_DIM, OBS_DIM + SEMANTIC_OBS_DIM)
                 )
                 last_exc: Optional[Exception] = None
                 for cand_dim in candidates:
@@ -419,7 +530,13 @@ class SentryPolicyAdapter:
                 self.is_hybrid = len(probe) == 3
             elif isinstance(probe, torch.Tensor):
                 out_dim = int(probe.shape[-1])
-                if out_dim == NUM_ACTIONS + 2:
+                arch_tag = str((self.semantic_schema or {}).get("architecture", ""))
+                if arch_tag == "decoupled_v10" or (
+                    out_dim == V10_GOAL_DIM + V10_POSTURE_DIM + 2 and resolved_obs_dim == V10_POLICY_OBS_DIM
+                ):
+                    self.is_decoupled_v10 = True
+                    self.is_hybrid = True
+                elif out_dim == NUM_ACTIONS + 2:
                     self.is_hybrid = True
                 elif out_dim == NUM_ACTIONS:
                     self.is_hybrid = False
@@ -469,19 +586,35 @@ class SentryPolicyAdapter:
                     f"Checkpoint obs_dim={inferred_obs_pt} does not match expected obs_dim={resolved_obs_dim}"
                 )
 
-        if "actor.weight" in state_dict:
-            inferred_act = int(state_dict["actor.weight"].shape[0])
-            if inferred_act != NUM_ACTIONS:
-                raise ValueError(
-                    f"Checkpoint act_dim={inferred_act} does not match expected NUM_ACTIONS={NUM_ACTIONS}"
-                )
-
-        if "offset_head.weight" in state_dict:
-            model: nn.Module = HybridSemanticActorCritic(
+        if "goal_head.weight" in state_dict and "posture_head.weight" in state_dict:
+            goal_dim_pt = int(state_dict["goal_head.weight"].shape[0])
+            posture_dim_pt = int(state_dict["posture_head.weight"].shape[0])
+            model: nn.Module = DecoupledSemanticActorCritic(
+                obs_dim=resolved_obs_dim,
+                goal_dim=goal_dim_pt,
+                posture_dim=posture_dim_pt,
+                hidden=hidden_dim,
+            )
+            self.is_decoupled_v10 = True
+            self.is_hybrid = True
+        elif "offset_head.weight" in state_dict:
+            if "actor.weight" in state_dict:
+                inferred_act = int(state_dict["actor.weight"].shape[0])
+                if inferred_act != NUM_ACTIONS:
+                    raise ValueError(
+                        f"Checkpoint act_dim={inferred_act} does not match expected NUM_ACTIONS={NUM_ACTIONS}"
+                    )
+            model = HybridSemanticActorCritic(
                 obs_dim=resolved_obs_dim, act_dim=NUM_ACTIONS, hidden=hidden_dim
             )
             self.is_hybrid = True
         else:
+            if "actor.weight" in state_dict:
+                inferred_act = int(state_dict["actor.weight"].shape[0])
+                if inferred_act != NUM_ACTIONS:
+                    raise ValueError(
+                        f"Checkpoint act_dim={inferred_act} does not match expected NUM_ACTIONS={NUM_ACTIONS}"
+                    )
             model = ActorCritic(obs_dim=resolved_obs_dim, act_dim=NUM_ACTIONS, hidden=hidden_dim)
             self.is_hybrid = False
         model.load_state_dict(state_dict)
@@ -548,8 +681,38 @@ class SentryPolicyAdapter:
         return float(cx), float(cy), True
 
     @torch.inference_mode()
+    def predict_v10_action(self, obs: Any) -> Tuple[int, int, Tuple[float, float]]:
+        """Run deterministic CPU inference for a V10 decoupled model -> (goal_id, posture_id, (dx_norm, dy_norm))."""
+        arr = self.validate_obs(obs)
+        t = torch.from_numpy(arr).unsqueeze(0)
+        out = self.model(t)
+        if isinstance(out, tuple) and len(out) == 4:
+            goal_logits, posture_logits, offset_mean, _ = out
+            dx_n = float(offset_mean[0, 0].item())
+            dy_n = float(offset_mean[0, 1].item())
+            return (
+                int(torch.argmax(goal_logits, dim=-1).item()),
+                int(torch.argmax(posture_logits, dim=-1).item()),
+                (dx_n, dy_n),
+            )
+        if isinstance(out, torch.Tensor) and out.shape[-1] == V10_GOAL_DIM + V10_POSTURE_DIM + 2:
+            goal_logits = out[:, :V10_GOAL_DIM]
+            posture_logits = out[:, V10_GOAL_DIM : V10_GOAL_DIM + V10_POSTURE_DIM]
+            dx_n = float(out[0, V10_GOAL_DIM + V10_POSTURE_DIM].item())
+            dy_n = float(out[0, V10_GOAL_DIM + V10_POSTURE_DIM + 1].item())
+            return (
+                int(torch.argmax(goal_logits, dim=-1).item()),
+                int(torch.argmax(posture_logits, dim=-1).item()),
+                (dx_n, dy_n),
+            )
+        raise ValueError("predict_v10_action called on a non-V10 policy model")
+
+    @torch.inference_mode()
     def predict_action_and_offset(self, obs: Any) -> Tuple[int, Tuple[float, float]]:
         """Run deterministic CPU inference and return (action_id, (dx_norm, dy_norm))."""
+        if self.is_decoupled_v10:
+            goal_id, _, offset = self.predict_v10_action(obs)
+            return goal_id, offset
         arr = self.validate_obs(obs)
         t = torch.from_numpy(arr).unsqueeze(0)
         out = self.model(t)
@@ -675,6 +838,11 @@ class SentryPolicyAdapter:
 
     def infer(self, obs: Any, context: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         """End-to-end: validate obs -> deterministic inference -> shielded ROS2/Nav2 command."""
+        if self.is_decoupled_v10:
+            goal_id, posture_id, offset_norm = self.predict_v10_action(obs)
+            cmd = self.action_to_command(goal_id, context=context, offset_norm=offset_norm)
+            cmd["posture"] = V10_POSTURE_NAMES[int(posture_id) % 3]
+            return cmd
         action_id, offset_norm = self.predict_action_and_offset(obs)
         return self.action_to_command(action_id, context=context, offset_norm=offset_norm)
 
@@ -685,14 +853,17 @@ class SentryPolicyAdapter:
         context: Optional[Dict[str, Any]] = None,
         next_semantic_context: Optional[Dict[str, str]] = None,
     ) -> Dict[str, Any]:
-        """Concatenate 99-dim base obs with 32-dim (current+next) radar SemanticQueue context and infer waypoint."""
+        """Concatenate base obs (99-dim legacy or 144-dim V10) with 32-dim radar SemanticQueue context and infer."""
         base = np.asarray(base_obs_99, dtype=np.float32)
-        if base.ndim != 1 or base.shape[0] != OBS_DIM:
-            raise ValueError(f"Expected 1D base observation of shape ({OBS_DIM},), got {base.shape}")
+        expected_base = V10_BASE_OBS_DIM if self.is_decoupled_v10 else OBS_DIM
+        if base.ndim != 1 or base.shape[0] != expected_base:
+            raise ValueError(f"Expected 1D base observation of shape ({expected_base},), got {base.shape}")
         eff_semantic_context = (
             dict(DEFAULT_FALLBACK_CONTEXT) if semantic_context is None else semantic_context
         )
-        if self.obs_dim == SEMANTIC_POLICY_OBS_DIM:
+        if self.obs_dim == V10_POLICY_OBS_DIM:
+            full_obs = np.concatenate([base, encode_semantic_pair(eff_semantic_context, next_semantic_context)])
+        elif self.obs_dim == SEMANTIC_POLICY_OBS_DIM:
             full_obs = np.concatenate([base, encode_semantic_pair(eff_semantic_context, next_semantic_context)])
         elif self.obs_dim == OBS_DIM + SEMANTIC_OBS_DIM:
             full_obs = np.concatenate([base, encode_semantic_context(eff_semantic_context)])

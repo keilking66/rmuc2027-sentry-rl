@@ -354,7 +354,10 @@ def run_audit_episode(
         if opp_kind == "scripted":
             blue_scripted = BlueScriptedAdapter(opp_name)
 
-        def _red_cand_policy(state_view: Dict[str, Any]) -> Tuple[int, float, float]:
+        def _red_cand_policy(state_view: Dict[str, Any]) -> Any:
+            if cand_adapter.is_decoupled_v10:
+                g_id, p_id, (dx_n, dy_n) = cand_adapter.predict_v10_action(state_view["enemy_obs_v10"])
+                return (g_id, p_id, dx_n, dy_n)
             act_id, (dx_n, dy_n) = cand_adapter.predict_action_and_offset(state_view["enemy_obs"])
             return act_id, dx_n, dy_n
 
@@ -448,15 +451,20 @@ def run_audit_episode(
         }
 
         if side == "blue":
-            act_id, (dx_n, dy_n) = cand_adapter.predict_action_and_offset(obs)
-            blue_action: Any = (act_id, dx_n, dy_n)
+            if cand_adapter.is_decoupled_v10:
+                g_id, p_id, (dx_n, dy_n) = cand_adapter.predict_v10_action(obs)
+                blue_action: Any = (g_id, p_id, dx_n, dy_n)
+            else:
+                act_id, (dx_n, dy_n) = cand_adapter.predict_action_and_offset(obs)
+                blue_action = (act_id, dx_n, dy_n)
         else:
             if opp_kind == "scripted":
                 assert blue_scripted is not None
                 blue_action = blue_scripted(env, obs)
             else:
                 assert v7_adapter is not None
-                act_id, (dx_n, dy_n) = v7_adapter.predict_action_and_offset(obs)
+                obs_v7 = env._build_observation_for_team("blue") if env.config.use_v10_compliant_obs else obs
+                act_id, (dx_n, dy_n) = v7_adapter.predict_action_and_offset(obs_v7)
                 blue_action = (act_id, dx_n, dy_n)
 
         obs, _, term, trunc, _ = env.step(blue_action)
@@ -910,6 +918,7 @@ def aggregate_and_evaluate(
     episodes: Sequence[Dict[str, Any]],
     *,
     meta: Dict[str, Any],
+    v10_mode: bool = False,
 ) -> Dict[str, Any]:
     """Aggregate all episode records and evaluate Gate 2 PASS/FAIL criteria."""
     n_eps = len(episodes)
@@ -1003,16 +1012,20 @@ def aggregate_and_evaluate(
     total_rz_violations = sum(int(ep["restricted_zone_violations"]) for ep in episodes)
 
     # Evaluate Gate 2 pass/fail criteria
+    p50_lo = 135.0 if v10_mode else HEAVY_TRIP_P50_LO_S
+    p50_hi = 200.0 if v10_mode else HEAVY_TRIP_P50_HI_S
+    clean_lo = 110.0 if v10_mode else HEAVY_TRIP_CLEAN_LO_S
+    clean_hi = 235.0 if v10_mode else HEAVY_TRIP_CLEAN_HI_S
     ref_trips = clean_trip_stats if clean_trip_stats["count"] > 0 else all_asm_trip_stats
     trip_p50_ok = (
         ref_trips["p50"] is not None
-        and HEAVY_TRIP_P50_LO_S <= float(ref_trips["p50"]) <= HEAVY_TRIP_P50_HI_S
+        and p50_lo <= float(ref_trips["p50"]) <= p50_hi
     )
     trip_range_ok = (
         clean_trip_stats["count"] == 0
         or (
-            float(clean_trip_stats["min"]) >= HEAVY_TRIP_CLEAN_LO_S
-            and float(clean_trip_stats["max"]) <= HEAVY_TRIP_CLEAN_HI_S
+            float(clean_trip_stats["min"]) >= clean_lo
+            and float(clean_trip_stats["max"]) <= clean_hi
         )
     )
     gate_heavy_osc_pass = total_heavy_osc == 0
@@ -1047,7 +1060,11 @@ def aggregate_and_evaluate(
                 if ref_trips["count"] > 0
                 else "no completed trips"
             ),
-            "target": "180+/-10s (p50 in [170,190], clean in [168,192])",
+            "target": (
+                "V10 empirical [110,235]s (p50 in [135,200])"
+                if v10_mode
+                else "180+/-10s (p50 in [170,190], clean in [168,192])"
+            ),
             "passed": gate_heavy_trip_pass,
         },
         {
@@ -1276,6 +1293,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=DEFAULT_OUT_PATH,
         help=f"Output JSON summary path (default: {DEFAULT_OUT_PATH})",
     )
+    parser.add_argument(
+        "--v10",
+        action="store_true",
+        help="Run Gate 2 audit under MatchConfig.v10_imca_selfplay() (auto-detects V10 decoupled or V9 hybrid model)",
+    )
     return parser
 
 
@@ -1305,17 +1327,30 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     # Load arena & models once to keep RSS <= 350 MiB.
     arena = load_default_arena()
-    config = MatchConfig.v9_realistic(
-        domain_randomization=False,
-        radar_comms_probability=0.80,
-    )
+    if args.v10:
+        config = MatchConfig.v10_imca_selfplay(
+            domain_randomization=False,
+            radar_comms_probability=0.80,
+        )
+    else:
+        config = MatchConfig.v9_realistic(
+            domain_randomization=False,
+            radar_comms_probability=0.80,
+        )
     cand_adapter = SentryPolicyAdapter(
         model_path=model_path,
         team="blue",
         arena=arena,
         config=config,
-        obs_dim=SEMANTIC_POLICY_OBS_DIM,
+        obs_dim=None if args.v10 else SEMANTIC_POLICY_OBS_DIM,
     )
+    if args.v10 and not cand_adapter.is_decoupled_v10:
+        # Allow auditing a V9 model under V10 empirical rules by keeping legacy obs for Blue
+        config = MatchConfig.v10_imca_selfplay(
+            domain_randomization=False,
+            radar_comms_probability=0.80,
+            use_v10_compliant_obs=False,
+        )
     v7_adapter = SentryPolicyAdapter(
         model_path=v7_path,
         team="red",
@@ -1369,14 +1404,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "episodes": n_episodes,
         "quick": bool(args.quick),
         "base_seed": int(args.base_seed),
-        "config_factory": "MatchConfig.v9_realistic(domain_randomization=False, radar_comms_probability=0.80)",
+        "config_factory": (
+            "MatchConfig.v10_imca_selfplay(domain_randomization=False, radar_comms_probability=0.80)"
+            if args.v10
+            else "MatchConfig.v9_realistic(domain_randomization=False, radar_comms_probability=0.80)"
+        ),
         "enable_assembly_restricted_zone": bool(config.enable_assembly_restricted_zone),
         "wall_time_s": round(wall_time_s, 3),
         "peak_rss_mib": round(peak_rss_mib, 2),
         "current_rss_mib": round(curr_rss_mib, 2),
     }
 
-    report = aggregate_and_evaluate(episodes, meta=meta)
+    report = aggregate_and_evaluate(episodes, meta=meta, v10_mode=bool(args.v10))
     write_json_atomic(out_path, report)
     print(format_markdown_summary(report, out_path))
 

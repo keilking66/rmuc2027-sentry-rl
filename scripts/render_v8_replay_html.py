@@ -401,8 +401,11 @@ def run_v8_replay(
     max_steps: int,
     title: Optional[str],
     v9_realistic: bool = False,
+    v10_imca: bool = False,
 ) -> Dict[str, Any]:
-    """Run one deterministic V8/V9 realistic episode and collect all replay telemetry."""
+    """Run one deterministic V8/V9/V10 realistic episode and collect all replay telemetry."""
+    if v10_imca:
+        v9_realistic = True
     if comms_mode == "on":
         comms_prob = 1.0
     elif comms_mode == "off":
@@ -411,7 +414,12 @@ def run_v8_replay(
         comms_prob = 0.80
 
     opp_fn, opp_label, opp_is_hybrid = build_opponent(opponent_spec, opp_label_override)
-    if v9_realistic:
+    if v10_imca:
+        cfg = MatchConfig.v10_imca_selfplay(
+            domain_randomization=False,
+            radar_comms_probability=comms_prob,
+        )
+    elif v9_realistic:
         cfg = MatchConfig.v9_realistic(
             domain_randomization=False,
             radar_comms_probability=comms_prob,
@@ -428,7 +436,7 @@ def run_v8_replay(
         team="blue",
         arena=env.arena,
         config=cfg,
-        obs_dim=SEMANTIC_POLICY_OBS_DIM,
+        obs_dim=None if v10_imca else SEMANTIC_POLICY_OBS_DIM,
     )
 
     # Exact V8 episode isolation before reset()
@@ -845,8 +853,12 @@ def run_v8_replay(
         step_hits_acc.clear()
         step_events_acc.clear()
 
-        act_id, (dx_n, dy_n) = adapter.predict_action_and_offset(obs)
-        obs, _, term, trunc, info = env.step((act_id, dx_n, dy_n))
+        if adapter.is_decoupled_v10:
+            act_id, posture_id, (dx_n, dy_n) = adapter.predict_v10_action(obs)
+            obs, _, term, trunc, info = env.step((act_id, posture_id, dx_n, dy_n))
+        else:
+            act_id, (dx_n, dy_n) = adapter.predict_action_and_offset(obs)
+            obs, _, term, trunc, info = env.step((act_id, dx_n, dy_n))
 
         total_cnt += 1
         aligned = bool(info.get("semantic_aligned", False))
@@ -2326,6 +2338,11 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         action="store_true",
         help="Enable full V9 realistic human-operator & complete rulebook simulation",
     )
+    parser.add_argument(
+        "--v10",
+        action="store_true",
+        help="Enable V10 IMCA-vs-Non-IMCA empirical calibration, radar info-wave & decoupled policy",
+    )
     return parser.parse_args(argv)
 
 
@@ -2341,7 +2358,8 @@ def main(argv: Optional[List[str]] = None) -> None:
         seed=args.seed,
         max_steps=args.max_steps,
         title=args.title,
-        v9_realistic=args.v9_realistic,
+        v9_realistic=args.v9_realistic or args.v10,
+        v10_imca=args.v10,
     )
     safe_title = payload["title"].replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
     safe_json = (

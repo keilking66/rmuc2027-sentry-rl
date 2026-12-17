@@ -21,7 +21,7 @@ from .capability_profile import (
     level_from_xp,
     sample_match_capability_profiles,
 )
-from .map_25d import ArenaMap25D
+from .map_25d import ArenaMap25D, BUMPY_ROAD_BOUNDS, CENTRAL_STAIRS_BOUNDS, ONE_STEP_STAIRS_BOUNDS
 from .semantic_queue import (
     SEMANTIC_OBS_DIM,
     SEMANTIC_PAIR_OBS_DIM,
@@ -621,6 +621,11 @@ class MatchConfig:
     # Seed-deterministic per-robot/team Capability Profile system (terrain, spin/anti-spin, §5.5.2 pre-match builds, power->speed)
     enable_capability_profiles: bool = False
     capability_prior: Optional[CapabilityPriorConfig] = None
+    # V10 upgrades: IMCA vs non-IMCA empirical calibration, §5.7.4 radar electromagnetic wave (info-wave + key counter),
+    # and 100% real-robot compliant 144+32=176-dim observation vector (default False so V1-V9 baselines stay bit-identical).
+    enable_v10_empirical_profiles: bool = False
+    enable_radar_electromagnetic_wave: bool = False
+    use_v10_compliant_obs: bool = False
 
     @classmethod
     def v8_realistic(cls, **overrides: Any) -> "MatchConfig":
@@ -705,6 +710,18 @@ class MatchConfig:
             v9_defaults["heavy_pickup_max_s"] = None
         v9_defaults.update(overrides)
         return cls.v8_realistic(**v9_defaults)
+
+    @classmethod
+    def v10_imca_selfplay(cls, **overrides: Any) -> "MatchConfig":
+        """Factory for V10 IMCA-vs-Non-IMCA empirical calibration, §5.7.4 radar info-wave/jamming,
+        and 100% real-robot compliant 176-dim observation + decoupled tactical/posture control."""
+        v10_defaults: Dict[str, Any] = dict(
+            enable_v10_empirical_profiles=True,
+            enable_radar_electromagnetic_wave=True,
+            use_v10_compliant_obs=True,
+        )
+        v10_defaults.update(overrides)
+        return cls.v9_realistic(**v10_defaults)
 
 
 @dataclass
@@ -1133,6 +1150,7 @@ class RMUC2027SentryEnv:
                 heavy_lob_prob_override=self.config.heavy_lob_probability,
                 blue_archetype_override=self.config.npc_archetype_blue,
                 red_archetype_override=self.config.npc_archetype_red,
+                use_empirical_imca_split=self.config.enable_v10_empirical_profiles,
             )
             self.red_sentry_can_cross_steps = (
                 self.match_capability_profile.robot("red_sentry").terrain_mode == "stairs_only"
@@ -1217,6 +1235,13 @@ class RMUC2027SentryEnv:
             "blue": float(mining_time_rng.uniform(mean_t - jitter, mean_t + jitter)),
             "red": float(mining_time_rng.uniform(mean_t - jitter, mean_t + jitter)),
         }
+        if self.config.enable_v10_empirical_profiles and self.match_capability_profile is not None:
+            for t in ("blue", "red"):
+                tp = self.match_capability_profile.teams[t]
+                base_t = self.heavy_mining_target_total_s[t] / max(0.75, float(tp.heavy_assembly_speed_mult))
+                if int(tp.heavy_target_level) <= 2:
+                    base_t *= 0.78
+                self.heavy_mining_target_total_s[t] = float(np.clip(base_t, 115.0, 225.0))
         if self.config.heavy_pickup_min_s is not None and self.config.heavy_pickup_max_s is not None:
             p_lo = float(min(self.config.heavy_pickup_min_s, self.config.heavy_pickup_max_s))
             p_hi = float(max(self.config.heavy_pickup_min_s, self.config.heavy_pickup_max_s))
@@ -1243,26 +1268,80 @@ class RMUC2027SentryEnv:
         self._step_ego_buffed_dmg: float = 0.0
         self._step_ego_sentry_deaths: int = 0
         self._step_enemy_sentry_deaths: int = 0
+        # V10 §5.7.4 Radar electromagnetic wave (info-wave + 3-level interference-wave key counter)
+        self.team_jam_difficulty: Dict[str, int] = {"blue": 1, "red": 1}
+        self.team_radar_key_parses: Dict[str, int] = {"blue": 0, "red": 0}
+        self.team_radar_info_wave_active: Dict[str, bool] = {"blue": False, "red": False}
+        self.team_radar_counter_time_s: Dict[str, float] = {"blue": 0.0, "red": 0.0}
+        self._radar_wave_rng = np.random.default_rng(np.random.SeedSequence([self._base_seed, 9527]))
+        self._radar_wave_window_accum_s: float = 0.0
+        self._radar_key_parse_schedule: Dict[str, List[float]] = {"blue": [], "red": []}
+        self._observed_special_terrain: Dict[str, Dict[str, bool]] = {"blue": {}, "red": {}}
+        if self.config.enable_radar_electromagnetic_wave:
+            for t in ("blue", "red"):
+                tp = self.match_capability_profile.teams.get(t) if self.match_capability_profile is not None else None
+                has_iw = bool(tp.radar_has_info_wave) if tp is not None else True
+                parse_rate = float(tp.radar_parse_rate) if tp is not None else 0.8
+                self.team_radar_info_wave_active[t] = bool(self.team_has_radar_comms.get(t, True) and has_iw)
+                if has_iw and parse_rate > 0.0:
+                    times: List[float] = []
+                    p1 = min(1.0, parse_rate)
+                    if float(self._radar_wave_rng.random()) < p1:
+                        # Strong parsers (rate~2.0) solve L1 key around 28-75s; weaker around 65-160s
+                        lo1 = 28.0 if parse_rate >= 1.5 else 55.0
+                        hi1 = 80.0 if parse_rate >= 1.5 else 155.0
+                        t1 = float(self._radar_wave_rng.uniform(lo1, hi1))
+                        times.append(t1)
+                        p2 = min(1.0, max(0.0, parse_rate - 1.0))
+                        if p2 > 0.0 and float(self._radar_wave_rng.random()) < p2:
+                            t2 = t1 + float(self._radar_wave_rng.uniform(55.0, 145.0))
+                            if t2 < self.config.match_duration_s - 20.0:
+                                times.append(t2)
+                    self._radar_key_parse_schedule[t] = times
+
         self._dart_schedule: List[Dict[str, Any]] = []
         if self.config.enable_dart_blindness:
             dart_rng = np.random.default_rng(np.random.SeedSequence([self._base_seed, 9231]))
             for shooter_team in ("blue", "red"):
                 victim_team = "red" if shooter_team == "blue" else "blue"
+                tp_s = (
+                    self.match_capability_profile.teams.get(shooter_team)
+                    if (self.config.enable_v10_empirical_profiles and self.match_capability_profile is not None)
+                    else None
+                )
+                launch_p = float(tp_s.dart_launch_prob) if tp_s is not None else float(self.config.dart_launch_probability_per_gate)
                 # Two official gate openings: >=30s (gate 1) and >=240s (gate 2), 2 darts per gate (4 total)
                 for gate_idx, (t_lo, t_hi) in enumerate(((45.0, 95.0), (252.0, 295.0))):
-                    if dart_rng.random() >= self.config.dart_launch_probability_per_gate:
+                    if dart_rng.random() >= launch_p:
                         continue
                     t_open = float(dart_rng.uniform(t_lo, t_hi))
                     for dart_i in range(2):
                         t_hit = t_open + 7.0 + dart_i * float(dart_rng.uniform(3.5, 6.0))
-                        # Gate 1 usually targets outpost or base_random_fixed; Gate 2 targets base_random_fixed / base_random_moving
                         u = float(dart_rng.random())
-                        if gate_idx == 0:
-                            t_kind = "outpost" if u < 0.65 else "base_random_fixed"
-                            hit_p = 0.72 if t_kind == "outpost" else 0.55
+                        if tp_s is not None:
+                            if gate_idx == 0:
+                                t_kind = "outpost" if u < 0.65 else "base_random_fixed"
+                                hit_p = float(tp_s.dart_stationary_hit_prob) * (1.10 if t_kind == "outpost" else 0.95)
+                            else:
+                                rdm_p = float(tp_s.dart_target_rdmove_prob)
+                                if u < rdm_p:
+                                    t_kind = "base_random_moving"
+                                    hit_p = float(tp_s.dart_rdmove_hit_prob)
+                                elif u < rdm_p + 0.55 * (1.0 - rdm_p):
+                                    t_kind = "base_random_fixed"
+                                    hit_p = float(tp_s.dart_stationary_hit_prob)
+                                else:
+                                    t_kind = "base_fixed"
+                                    hit_p = float(tp_s.dart_stationary_hit_prob) * 1.05
+                            hit_p = float(min(0.88, max(0.05, hit_p)))
                         else:
-                            t_kind = "base_random_fixed" if u < 0.60 else ("base_random_moving" if u < 0.88 else "base_fixed")
-                            hit_p = 0.60 if t_kind != "base_random_moving" else 0.42
+                            # Gate 1 usually targets outpost or base_random_fixed; Gate 2 targets base_random_fixed / base_random_moving
+                            if gate_idx == 0:
+                                t_kind = "outpost" if u < 0.65 else "base_random_fixed"
+                                hit_p = 0.72 if t_kind == "outpost" else 0.55
+                            else:
+                                t_kind = "base_random_fixed" if u < 0.60 else ("base_random_moving" if u < 0.88 else "base_fixed")
+                                hit_p = 0.60 if t_kind != "base_random_moving" else 0.42
                         self._dart_schedule.append(
                             {
                                 "t": t_hit,
@@ -2300,20 +2379,39 @@ class RMUC2027SentryEnv:
 
         return self._apply_safety_shield(team, raw[0], raw[1])
 
-    def _parse_action(self, action: Any) -> Tuple[int, float, float]:
-        """Parse discrete int or hybrid (action_id, dx_norm, dy_norm) into action + clipped offset."""
+    def _parse_action_full(self, action: Any) -> Tuple[int, float, float, Optional[SentryPosture]]:
+        """Parse discrete int, V6-V9 hybrid (action_id, dx, dy), or V10 decoupled (goal_id, posture_id, dx, dy)."""
+        posture_opt: Optional[SentryPosture] = None
+        posture_map = (SentryPosture.MOVE, SentryPosture.ATTACK, SentryPosture.DEFENSE)
         if isinstance(action, dict):
             act_id = int(action["action_id"])
             dx_n = float(action.get("dx_norm", 0.0))
             dy_n = float(action.get("dy_norm", 0.0))
+            if "posture_id" in action and action["posture_id"] is not None:
+                p_idx = int(action["posture_id"]) % 3
+                posture_opt = posture_map[p_idx]
+            elif "posture" in action and action["posture"] is not None:
+                p_val = action["posture"]
+                posture_opt = p_val if isinstance(p_val, SentryPosture) else SentryPosture(str(p_val))
+        elif isinstance(action, (tuple, list, np.ndarray)) and len(action) >= 4:
+            act_id = int(action[0])
+            p_idx = int(action[1]) % 3
+            posture_opt = posture_map[p_idx]
+            dx_n = float(action[2])
+            dy_n = float(action[3])
         elif isinstance(action, (tuple, list, np.ndarray)) and len(action) >= 3:
             act_id = int(action[0])
             dx_n = float(action[1])
             dy_n = float(action[2])
         else:
-            return int(action), 0.0, 0.0
+            return int(action), 0.0, 0.0, None
         dx_n = max(-1.0, min(1.0, dx_n)) if math.isfinite(dx_n) else 0.0
         dy_n = max(-1.0, min(1.0, dy_n)) if math.isfinite(dy_n) else 0.0
+        return act_id, dx_n, dy_n, posture_opt
+
+    def _parse_action(self, action: Any) -> Tuple[int, float, float]:
+        """Parse discrete int or hybrid (action_id, dx_norm, dy_norm) into action + clipped offset."""
+        act_id, dx_n, dy_n, _ = self._parse_action_full(action)
         return act_id, dx_n, dy_n
 
     def _apply_sentry_action(
@@ -2321,6 +2419,7 @@ class RMUC2027SentryEnv:
         team: str,
         action: Any,
         offset_norm: Tuple[float, float] = (0.0, 0.0),
+        posture_override: Optional[SentryPosture] = None,
     ) -> None:
         sentry = self.robots[f"{team}_sentry"]
         if not sentry.alive:
@@ -2336,11 +2435,14 @@ class RMUC2027SentryEnv:
                 self.set_sentry_posture(team, SentryPosture.MOVE)
             self._plan_waypoints(sentry, (sx, sy))
             return
-        act_id, dx_n, dy_n = self._parse_action(action)
+        act_id, dx_n, dy_n, parsed_posture = self._parse_action_full(action)
         if offset_norm != (0.0, 0.0):
             dx_n, dy_n = offset_norm
+        eff_posture = posture_override if posture_override is not None else parsed_posture
         act = TacticalAction(act_id)
-        if act == TacticalAction.SWITCH_POSTURE_ATTACK:
+        if eff_posture is not None:
+            self.set_sentry_posture(team, eff_posture)
+        elif act == TacticalAction.SWITCH_POSTURE_ATTACK:
             self.set_sentry_posture(team, SentryPosture.ATTACK)
         elif act == TacticalAction.SWITCH_POSTURE_DEFENSE:
             self.set_sentry_posture(team, SentryPosture.DEFENSE)
@@ -2376,11 +2478,15 @@ class RMUC2027SentryEnv:
                     val = env_ref.get_enemy_observation()
                     super().__setitem__(key, val)
                     return val
+                if key == "enemy_obs_v10" and super().__getitem__(key) is None:
+                    val = env_ref.get_enemy_observation_v10()
+                    super().__setitem__(key, val)
+                    return val
                 return super().__getitem__(key)
 
             def get(self, key: str, default: Any = None) -> Any:
-                if key == "enemy_obs":
-                    return self["enemy_obs"]
+                if key in ("enemy_obs", "enemy_obs_v10"):
+                    return self[key]
                 return super().get(key, default)
 
         return _LazyOpponentStateView(
@@ -2397,6 +2503,7 @@ class RMUC2027SentryEnv:
                 "red_control_score": self.red_control_score,
                 "position_owner": self.position_owner,
                 "enemy_obs": None,
+                "enemy_obs_v10": None,
             }
         )
 
@@ -2410,21 +2517,24 @@ class RMUC2027SentryEnv:
                 "restricted_zone_violations": self.restricted_zone_violations,
             }
 
-        ego_act_id, ego_dx, ego_dy = self._parse_action(action)
+        ego_act_id, ego_dx, ego_dy, ego_posture = self._parse_action_full(action)
         self._last_ego_action = ego_act_id
         self._last_ego_offset = (ego_dx, ego_dy)
+        self._last_ego_posture = ego_posture
         if self.opponent_policy is not None:
             opp_raw = self.opponent_policy(self._get_opponent_state_view())
-            opp_act_id, opp_dx, opp_dy = self._parse_action(opp_raw)
+            opp_act_id, opp_dx, opp_dy, opp_posture = self._parse_action_full(opp_raw)
             self._last_opp_action = opp_act_id
             self._last_opp_offset = (opp_dx, opp_dy)
+            self._last_opp_posture = opp_posture
         else:
             self._last_opp_action = int(TacticalAction.CONTEST_CENTRAL_BUFF)
             self._last_opp_offset = (0.0, 0.0)
+            self._last_opp_posture = None
 
         # Apply high-level actions & plan waypoints at 2 Hz decision boundary
-        self._apply_sentry_action("blue", self._last_ego_action, self._last_ego_offset)
-        self._apply_sentry_action("red", self._last_opp_action, self._last_opp_offset)
+        self._apply_sentry_action("blue", self._last_ego_action, self._last_ego_offset, posture_override=self._last_ego_posture)
+        self._apply_sentry_action("red", self._last_opp_action, self._last_opp_offset, posture_override=self._last_opp_posture)
 
         # Plan non-sentry robot waypoints at 2 Hz
         for team in ("blue", "red"):
@@ -2868,7 +2978,10 @@ class RMUC2027SentryEnv:
                             self.team_assembly_def_buff[team] = max(self.team_assembly_def_buff[team], 0.50)
 
                 t_unlock = self.compute_heavy_unlock_time(team)
-                if he.assembly_level >= 3 or self.match_time_s >= t_unlock:
+                target_asm_lv = 3
+                if self.config.enable_v10_empirical_profiles and self.match_capability_profile is not None:
+                    target_asm_lv = max(2, min(3, int(self.match_capability_profile.teams[team].heavy_target_level)))
+                if he.assembly_level >= target_asm_lv or self.match_time_s >= t_unlock:
                     if he.carrying_energy_unit:
                         he.carrying_energy_unit = False
                         if team == "blue":
@@ -2965,7 +3078,10 @@ class RMUC2027SentryEnv:
                             self._plan_waypoints(he, (rx, ry))
 
                 t_unlock = self.compute_heavy_unlock_time(team)
-                if he.assembly_level >= 3 or self.match_time_s >= t_unlock:
+                target_asm_lv = 3
+                if self.config.enable_v10_empirical_profiles and self.match_capability_profile is not None:
+                    target_asm_lv = max(2, min(3, int(self.match_capability_profile.teams[team].heavy_target_level)))
+                if he.assembly_level >= target_asm_lv or self.match_time_s >= t_unlock:
                     he.launcher_unlocked = True
                     he.phase = HeroEngineerPhase.MOUNTING_BARREL
                     he.mounting_progress_s = 0.0
@@ -3775,13 +3891,56 @@ class RMUC2027SentryEnv:
         robot.waypoints = []
         return True
 
+    def is_radar_countered(self, team: str) -> bool:
+        """§5.7.4 Radar electromagnetic wave counter: when team's imposed interference difficulty exceeds
+        the opponent's, team's radar marking produces NO vulnerability and NO Double-Vuln accumulation."""
+        if not self.config.enable_radar_electromagnetic_wave:
+            return False
+        other = "red" if team == "blue" else "blue"
+        return int(self.team_jam_difficulty.get(team, 1)) > int(self.team_jam_difficulty.get(other, 1))
+
+    def _update_radar_electromagnetic_wave(self, dt: float) -> None:
+        """§5.7.4 Advance radar 6-char interference key parsing (raising enemy jam difficulty 1->2->3)
+        and smooth 5s-window info-wave SDR reception status."""
+        if not self.config.enable_radar_electromagnetic_wave:
+            return
+        for team in ("blue", "red"):
+            enemy = "red" if team == "blue" else "blue"
+            if self.is_radar_countered(enemy):
+                self.team_radar_counter_time_s[team] += dt
+            if not self.team_has_radar_comms.get(team, True):
+                self.team_radar_info_wave_active[team] = False
+                continue
+            sched = self._radar_key_parse_schedule.get(team, [])
+            if sched and self.team_radar_key_parses[team] < 2:
+                diff_delay = 0.0 if self.team_jam_difficulty[team] <= 1 else (25.0 if self.team_jam_difficulty[team] == 2 else 60.0)
+                if self.match_time_s >= sched[0] + diff_delay:
+                    sched.pop(0)
+                    self.team_radar_key_parses[team] += 1
+                    self.team_jam_difficulty[enemy] = min(3, self.team_jam_difficulty[enemy] + 1)
+
+        self._radar_wave_window_accum_s += dt
+        if self._radar_wave_window_accum_s >= 5.0 - 1e-9:
+            self._radar_wave_window_accum_s -= 5.0
+            for team in ("blue", "red"):
+                tp = self.match_capability_profile.teams.get(team) if self.match_capability_profile is not None else None
+                has_iw = bool(tp.radar_has_info_wave) if tp is not None else True
+                if (not self.team_has_radar_comms.get(team, True)) or (not has_iw):
+                    self.team_radar_info_wave_active[team] = False
+                else:
+                    jam_lv = int(self.team_jam_difficulty.get(team, 1))
+                    uptime = 0.98 if jam_lv <= 1 else (0.85 if jam_lv == 2 else 0.65)
+                    self.team_radar_info_wave_active[team] = bool(float(self._radar_wave_rng.random()) < uptime)
+
     def radar_vulnerability_for(self, robot: RobotState) -> float:
         """§5.7.4 Table 5-30: Return radar vulnerability bonus (0.15/0.20, doubled to 0.30/0.40 when active)."""
         p = float(robot.radar_mark_p)
         if p < 100.0:
             return 0.0
-        base = 0.20 if p >= 120.0 else 0.15
         enemy_team = "red" if robot.team == "blue" else "blue"
+        if self.is_radar_countered(enemy_team):
+            return 0.0
+        base = 0.20 if p >= 120.0 else 0.15
         if self.team_radar_double_vuln_remaining_s.get(enemy_team, 0.0) > 0.0:
             return base * 2.0
         return base
@@ -3803,6 +3962,7 @@ class RMUC2027SentryEnv:
         """§5.7.4 Table 5-29/5-30: 5 Hz radar tracking, vulnerability progress P in [0,150] & Double Vulnerability."""
         if not self.config.enable_dart_blindness:
             return
+        self._update_radar_electromagnetic_wave(dt)
         for team in ("blue", "red"):
             if self.team_radar_double_vuln_remaining_s[team] > 0.0:
                 self.team_radar_double_vuln_remaining_s[team] = max(
@@ -3855,7 +4015,7 @@ class RMUC2027SentryEnv:
                     any_enemy_vuln = True
                     if (self.match_time_s - r.last_damaged_time_s) <= 4.0:
                         any_enemy_in_combat = True
-            if any_enemy_vuln:
+            if any_enemy_vuln and (not self.is_radar_countered(team)):
                 self.team_radar_vuln_accum_s[team] += tick_dt
                 total_earned = min(2, int(self.team_radar_vuln_accum_s[team] // 60.0))
                 already_granted = self.team_radar_double_vuln_used[team] + self.team_radar_double_vuln_chances[team]
@@ -3921,10 +4081,21 @@ class RMUC2027SentryEnv:
             if self.large_rune_window_remaining_s[team] > 0.0:
                 self.large_rune_window_remaining_s[team] = max(0.0, self.large_rune_window_remaining_s[team] - dt)
                 if in_zone:
-                    self.large_rune_channel_progress_s[team] += dt
+                    chan_rate = 1.0
+                    tp_r = (
+                        self.match_capability_profile.teams.get(team)
+                        if (self.config.enable_v10_empirical_profiles and self.match_capability_profile is not None)
+                        else None
+                    )
+                    if tp_r is not None:
+                        chan_rate = float(0.45 + 0.78 * float(tp_r.big_rune_activation_prob))
+                    self.large_rune_channel_progress_s[team] += dt * chan_rate
                     if self.large_rune_channel_progress_s[team] >= self.config.large_rune_channel_s:
                         # Activated! Sample ring score tier per official Table 5-22 & 5-23
                         u = float(self._large_rune_rng.random())
+                        if tp_r is not None:
+                            ring_shift = float(np.clip((float(tp_r.big_rune_avg_ring) - 4.0) * 0.07, -0.18, 0.18))
+                            u = float(np.clip(u + ring_shift, 0.0, 0.999))
                         if u < 0.20:
                             atk, df, cl, dur = 1.5, 0.25, 2.0, 35.0
                         elif u < 0.65:
@@ -4013,6 +4184,10 @@ class RMUC2027SentryEnv:
         else:
             base_p = min(0.82, 0.70 + 0.04 * (16.0 - dist))
         prob = base_p * (math.cos(ang) ** 1.5) + float(self.config.heavy_lob_hit_bonus)
+        if self.config.enable_v10_empirical_profiles and self.match_capability_profile is not None:
+            tp_l = self.match_capability_profile.teams.get(shooter.team)
+            if tp_l is not None:
+                prob *= float(tp_l.heavy_lob_acc_mult)
         prob *= self._episode_hit_prob_mult
         if math.hypot(shooter.vx, shooter.vy) > 0.25:
             prob *= 0.50
@@ -4443,6 +4618,7 @@ class RMUC2027SentryEnv:
         """Tick §5.7.3 dart blindness & buff-disable timers and fire scheduled dart impacts."""
         if not self.config.enable_dart_blindness:
             return
+        self._update_radar_electromagnetic_wave(dt)
         for team in ("blue", "red"):
             if self.team_dart_blind_remaining_s[team] > 0.0:
                 self.team_dart_blind_remaining_s[team] = max(0.0, self.team_dart_blind_remaining_s[team] - dt)
@@ -5844,10 +6020,264 @@ class RMUC2027SentryEnv:
             return np.concatenate([arr, sem_vec])
         return arr
 
+    def _is_point_in_special_terrain(self, x: float, y: float, z: float) -> bool:
+        """Check whether (x, y, z) lies on stairs or bumpy road (for causal observed-terrain memory)."""
+        for xmin, xmax, ymin, ymax in BUMPY_ROAD_BOUNDS:
+            if xmin <= x <= xmax and ymin <= y <= ymax:
+                return True
+        for group in (CENTRAL_STAIRS_BOUNDS, ONE_STEP_STAIRS_BOUNDS):
+            for xmin, xmax, ymin, ymax in group:
+                if xmin <= x <= xmax and ymin <= y <= ymax:
+                    return True
+        return z > 0.28
+
+    def _encode_outpost_pos_ownership(self, viewer_team: str, pos_team: str) -> float:
+        """Encode outpost position ownership from viewer's perspective: +1 own full, +0.5 own temp, 0 neutral, -0.5/-1 enemy."""
+        owner = self.position_owner.get(pos_team)
+        if owner is None:
+            return 0.0
+        full = bool(self.position_full_control.get(pos_team, False))
+        mag = 1.0 if full else 0.5
+        return mag if owner == viewer_team else -mag
+
+    def _build_observation_v10_for_team(self, team: str, apply_noise: bool = True) -> np.ndarray:
+        """Build V10 100% real-robot compliant observation: 144-dim base (+ 32-dim semantic queue = 176-dim).
+
+        Strictly separates:
+          - Local referee serial (`0x0001/0x0003/0x0101/0x0201/0x0204/0x0208/0x020B/0x020D`) + local SLAM
+          - Radar info-wave (`§5.7.4` SDR) + `0x0301` inter-robot comms (explicitly flagged at idx 32 and
+            strictly zero-masked when offline/jammed/disconnected)
+          - Zero enemy heat leakage; enemy terrain capability is purely causal observed-memory.
+          - Includes ALL 7 non-ego ground robots (both standard_1 and standard_2 on both sides).
+        """
+        is_blue = team == "blue"
+        enemy_team = "red" if is_blue else "blue"
+        sign = 1.0 if is_blue else -1.0
+        ego = self.robots[f"{team}_sentry"]
+        w, h = _arena_dims(self.arena)
+        w = max(1.0, w)
+        h = max(1.0, h)
+
+        has_comms = (not self.config.enable_comms_dropout) or self.team_has_radar_comms.get(team, True)
+        if self.config.enable_radar_electromagnetic_wave:
+            radar_info_valid = bool(has_comms and self.team_radar_info_wave_active.get(team, False))
+        else:
+            radar_info_valid = bool(has_comms)
+
+        posture_oh = [
+            1.0 if ego.posture == SentryPosture.MOVE else 0.0,
+            1.0 if ego.posture == SentryPosture.ATTACK else 0.0,
+            1.0 if ego.posture == SentryPosture.DEFENSE else 0.0,
+        ]
+        own_outpost_hp = self.blue_outpost_hp if is_blue else self.red_outpost_hp
+        enemy_outpost_hp = self.red_outpost_hp if is_blue else self.blue_outpost_hp
+        own_base_hp = self.blue_base_hp if is_blue else self.red_base_hp
+        enemy_base_hp = self.red_base_hp if is_blue else self.blue_base_hp
+        own_ctrl = self.blue_control_score if is_blue else self.red_control_score
+        enemy_ctrl = self.red_control_score if is_blue else self.blue_control_score
+
+        own_lambda = self._logistics_factor(team)
+        enemy_lambda = self._logistics_factor(enemy_team)
+        own_vuln = self.radar_vulnerability_for(ego)
+        _, ego_dmg_taken_mult, ego_cool_rate = self._robot_combat_modifiers(ego)
+        own_def_buff = max(0.0, min(1.0, 1.0 - ego_dmg_taken_mult))
+        own_cool_mult = ego_cool_rate / max(1.0, ego.cooling_per_s)
+        jam_adv = float(
+            np.clip(
+                (int(self.team_jam_difficulty.get(enemy_team, 1)) - int(self.team_jam_difficulty.get(team, 1))) / 2.0,
+                -1.0,
+                1.0,
+            )
+        )
+        own_rune_active = 1.0 if (self.large_rune_buff_remaining_s.get(team, 0.0) > 0.0 or self.rune_buff_remaining_s.get(team, 0.0) > 0.0) else 0.0
+        own_outpost_spin = 1.0 if self.outpost_spinning.get(f"{team}_outpost_pos", True) else 0.0
+
+        # 1) Match & Ego State (24 dims: [0..23])
+        feats: List[float] = [
+            self.match_time_s / max(1.0, self.config.match_duration_s),
+            max(0.0, self.config.match_duration_s - self.match_time_s) / max(1.0, self.config.match_duration_s),
+            ego.hp / max(1.0, ego.max_hp),
+            ego.heat / max(1.0, ego.max_heat),
+            ego.ammo / max(1, ego.max_ammo),
+            ego.z / 2.0,
+            sign * ego.vx / max(0.1, ego.speed_mps),
+            sign * ego.vy / max(0.1, ego.speed_mps),
+            *posture_oh,
+            ego.posture_cooldown_s / max(1.0, self.config.posture_switch_cooldown_s),
+            ego.reinforced_remaining_s[ego.posture] / max(1.0, self.config.posture_reinforced_budget_s),
+            min(1.0, own_def_buff),
+            min(1.0, (own_cool_mult - 1.0) / 4.0),
+            min(1.0, own_vuln / 0.40),
+            1.0 if ego.weakened else 0.0,
+            1.0 if ego.needs_supply_heal else 0.0,
+            min(1.0, self.team_dart_blind_remaining_s.get(team, 0.0) / 10.0),
+            min(1.0, self.team_gold.get(team, 0.0) / 1500.0),
+            max(0.0, min(1.0, (float(self.team_level_cap.get(team, 5)) - 5.0) / 5.0)),
+            max(0.0, min(1.0, (own_lambda - 0.5) / 0.5)),
+            min(1.0, self.team_radar_double_vuln_remaining_s.get(team, 0.0) / 30.0),
+            jam_adv,
+        ]
+
+        # 2) Global Field & Objectives (14 dims: [24..37])
+        feats.extend(
+            [
+                sign * float(self.central_buff_owner),
+                min(1.0, own_ctrl / 200.0),
+                own_outpost_hp / max(1.0, self.config.outpost_max_hp),
+                own_base_hp / max(1.0, self.config.base_max_hp),
+                self._encode_outpost_pos_ownership(team, team),
+                self._encode_outpost_pos_ownership(team, enemy_team),
+                own_rune_active,
+                own_outpost_spin,
+                1.0 if radar_info_valid else 0.0,
+                min(1.0, enemy_ctrl / 200.0) if radar_info_valid else 0.0,
+                (enemy_outpost_hp / max(1.0, self.config.outpost_max_hp)) if radar_info_valid else 0.0,
+                (enemy_base_hp / max(1.0, self.config.base_max_hp)) if radar_info_valid else 0.0,
+                min(1.0, self.team_gold.get(enemy_team, 0.0) / 1500.0) if radar_info_valid else 0.0,
+                max(0.0, min(1.0, (enemy_lambda - 0.5) / 0.5)) if radar_info_valid else 0.0,
+            ]
+        )
+
+        # 3) Relative Vectors to 8 Semantic Anchors (24 dims: [38..61])
+        for anchor_name in (
+            "central_highland",
+            "supply",
+            "outpost",
+            "fortress",
+            "base",
+            "tunnel_choke",
+            "workbench",
+            "enemy_outpost",
+        ):
+            ax, ay = _semantic_anchor(self.arena, anchor_name, team)
+            az = _arena_elevation(self.arena, ax, ay)
+            feats.extend([sign * (ax - ego.x) / w, sign * (ay - ego.y) / h, (az - ego.z) / 2.0])
+
+        # 4) All 7 Non-Ego Ground Robots (7 * 11 = 77 dims: [62..138])
+        unit_order = [
+            f"{team}_hero_engineer",
+            f"{team}_standard",
+            f"{team}_standard_2",
+            f"{enemy_team}_sentry",
+            f"{enemy_team}_hero_engineer",
+            f"{enemy_team}_standard",
+            f"{enemy_team}_standard_2",
+        ]
+        obs_mem = self._observed_special_terrain.setdefault(team, {})
+        own_alive_cnt = 1 if ego.alive else 0
+        obs_enemy_alive_cnt = 0
+        enemy_heavy_lob_threat = 0.0
+
+        for rid in unit_order:
+            r = self.robots.get(rid)
+            if r is None:
+                feats.extend([0.0] * 11)
+                continue
+            is_enemy = r.team != team
+            in_local_los = bool(
+                ego.alive
+                and r.alive
+                and math.hypot(r.x - ego.x, r.y - ego.y) <= self.config.sentry_target_range_m
+                and self._has_sensor_vision(ego, r)
+            )
+            if not is_enemy:
+                if r.alive:
+                    own_alive_cnt += 1
+                dx_f = sign * (r.x - ego.x) / w
+                dy_f = sign * (r.y - ego.y) / h
+                dz_f = (r.z - ego.z) / 2.0
+                alive_f = 1.0 if r.alive else 0.0
+                hp_f = r.hp / max(1.0, r.max_hp)
+                ammo_f = (r.ammo / max(1, r.max_ammo)) if has_comms else 0.0
+                if r.role == "hero_engineer":
+                    lv_f = min(1.0, float(r.assembly_level) / 3.0) if has_comms else 0.0
+                    buff_f = 1.0 if r.launcher_unlocked else 0.0
+                else:
+                    lv_f = max(0.0, min(1.0, (float(r.level) - 1.0) / 9.0)) if has_comms else 0.0
+                    _, r_dmg_mult, _ = self._robot_combat_modifiers(r)
+                    buff_f = 1.0 if (r.is_spinning or r_dmg_mult <= 0.76) else 0.0
+                vuln_f = min(1.0, self.radar_vulnerability_for(r) / 0.40) if has_comms else 0.0
+                vis_f = 1.0 if in_local_los else 0.0
+                if r.alive and self._is_point_in_special_terrain(r.x, r.y, r.z):
+                    obs_mem[rid] = True
+                terr_f = 1.0 if obs_mem.get(rid, False) else 0.0
+            else:
+                can_see_pos = bool(has_comms or in_local_los)
+                can_see_detail = bool(radar_info_valid or in_local_los)
+                if r.alive and (can_see_pos or can_see_detail):
+                    obs_enemy_alive_cnt += 1
+                    if self._is_point_in_special_terrain(r.x, r.y, r.z):
+                        obs_mem[rid] = True
+                alive_f = (1.0 if r.alive else 0.0) if can_see_detail else (1.0 if (can_see_pos and r.alive) else 0.0)
+                dx_f = (sign * (r.x - ego.x) / w) if (can_see_pos and r.alive) else 0.0
+                dy_f = (sign * (r.y - ego.y) / h) if (can_see_pos and r.alive) else 0.0
+                dz_f = ((r.z - ego.z) / 2.0) if (can_see_pos and r.alive) else 0.0
+                hp_f = (r.hp / max(1.0, r.max_hp)) if can_see_detail else 0.0
+                # Enemy ammo comes strictly from §5.7.4 radar info-wave (zeroed if info-wave unavailable)
+                ammo_f = (r.ammo / max(1, r.max_ammo)) if radar_info_valid else 0.0
+                if r.role == "hero_engineer":
+                    lv_f = min(1.0, float(r.assembly_level) / 3.0) if radar_info_valid else 0.0
+                    buff_f = 1.0 if (can_see_detail and r.launcher_unlocked) else 0.0
+                    if r.alive and can_see_detail and r.launcher_unlocked and (r.ammo > 0 or not radar_info_valid):
+                        if self.can_heavy_lob_enemy_base(r):
+                            enemy_heavy_lob_threat = 1.0
+                else:
+                    lv_f = max(0.0, min(1.0, (float(r.level) - 1.0) / 9.0)) if radar_info_valid else 0.0
+                    _, r_dmg_mult, _ = self._robot_combat_modifiers(r)
+                    buff_f = 1.0 if (radar_info_valid and (r.is_spinning or r_dmg_mult <= 0.76)) else 0.0
+                vuln_f = min(1.0, self.radar_vulnerability_for(r) / 0.40) if has_comms else 0.0
+                vis_f = 1.0 if in_local_los else 0.0
+                terr_f = 1.0 if obs_mem.get(rid, False) else 0.0
+
+            feats.extend([alive_f, dx_f, dy_f, dz_f, hp_f, ammo_f, lv_f, vuln_f, vis_f, buff_f, terr_f])
+
+        # 5) Summary Tactical Context (5 dims: [139..143])
+        enemy_dv_on_us = 1.0 if (
+            self.team_radar_double_vuln_remaining_s.get(enemy_team, 0.0) > 0.0
+            and not self.is_radar_countered(enemy_team)
+        ) else 0.0
+        feats.extend(
+            [
+                enemy_dv_on_us,
+                own_alive_cnt / 4.0,
+                (obs_enemy_alive_cnt / 4.0) if (has_comms or obs_enemy_alive_cnt > 0) else 0.0,
+                enemy_heavy_lob_threat,
+                1.0 if has_comms else 0.0,
+            ]
+        )
+
+        arr = np.asarray(feats, dtype=np.float32)
+        if apply_noise and self._episode_obs_noise_std > 0.0:
+            std = self._episode_obs_noise_std
+            rng = self._obs_noise_rng
+            # Light Gaussian jitter on ego velocity & anchor/unit relative positions (preserving zero-masked channels)
+            pos_idx = np.array(
+                [6, 7]
+                + [38 + 3 * i + k for i in range(8) for k in (0, 1)]
+                + [62 + 11 * u + k for u in range(7) for k in (1, 2)],
+                dtype=np.int64,
+            )
+            nonzero = arr[pos_idx] != 0.0
+            noise = rng.normal(0.0, std, size=pos_idx.shape[0]).astype(np.float32)
+            arr[pos_idx] = np.where(nonzero, np.clip(arr[pos_idx] + noise, -1.5, 1.5), 0.0)
+
+        if self.config.enable_semantic_queue:
+            director = self.semantic_directors.get(team)
+            next_ctx = director.queue.next_context() if director is not None else None
+            sem_vec = encode_semantic_pair(self.current_semantic_context.get(team), next_ctx)
+            return np.concatenate([arr, sem_vec])
+        return arr
+
     def _build_observation(self) -> np.ndarray:
-        """Build 99-dim relative/semantic observation vector from blue_sentry's perspective."""
+        """Build observation vector from blue_sentry's perspective (176-dim V10 if enabled, else legacy 99/131-dim)."""
+        if self.config.use_v10_compliant_obs:
+            return self._build_observation_v10_for_team("blue")
         return self._build_observation_for_team("blue")
 
     def get_enemy_observation(self) -> np.ndarray:
-        """Build mirrored 99-dim observation vector from red_sentry's perspective."""
+        """Build mirrored legacy 99/131-dim observation vector from red_sentry's perspective."""
         return self._build_observation_for_team("red")
+
+    def get_enemy_observation_v10(self) -> np.ndarray:
+        """Build mirrored V10 144/176-dim compliant observation vector from red_sentry's perspective."""
+        return self._build_observation_v10_for_team("red")
