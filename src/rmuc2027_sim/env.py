@@ -743,7 +743,7 @@ class MatchConfig:
             enable_v11_tactical_actions=True,
             enable_v11_tactical_reward=True,
             strict_terrain_leap_crossing=True,
-            sentry_death_penalty=8.5,
+            sentry_death_penalty=6.5,
             terrain_leap_combat_bonus_per_dmg=0.006,
             semantic_low_hp_override_ratio=0.40,
         )
@@ -1335,6 +1335,7 @@ class RMUC2027SentryEnv:
         self._v11_opening_invasion_awarded: bool = False
         self._v11_recent_ego_dmg_taken: float = 0.0
         self._v11_backline_idle_s: float = 0.0
+        self._v11_rear_camp_s: float = 0.0
         self._step_ego_lob_heavy_dmg: float = 0.0
         self._step_ego_lob_heavy_kills: int = 0
         self._step_ego_long_range_miss_pen: float = 0.0
@@ -2261,7 +2262,10 @@ class RMUC2027SentryEnv:
             elif robot.role == "hero_engineer" and robot.phase == HeroEngineerPhase.COMBAT and self.config.enable_heavy_base_lob:
                 nav_arena = self._heavy_no_tunnels_arena if mode == "stairs_only" else self._heavy_nav_arena
             elif mode == "tunnel_only":
-                nav_arena = self._sentry_no_stairs_arena
+                if robot.role == "sentry" and robot.team == "blue" and self.config.sentry_block_steep_ramps_ge_20deg:
+                    nav_arena = self._sentry_no_stairs_no_bumpy_no_steep_arena
+                else:
+                    nav_arena = self._sentry_no_stairs_arena
             elif mode == "stairs_only":
                 nav_arena = self._sentry_no_tunnels_arena
             else:
@@ -2277,6 +2281,14 @@ class RMUC2027SentryEnv:
                 nav_arena = self.arena
         else:
             nav_arena = self.arena
+        if (
+            robot.role == "sentry"
+            and robot.team == "blue"
+            and self.config.sentry_block_steep_ramps_ge_20deg
+            and isinstance(self.arena, ArenaMap25D)
+            and self.arena.is_on_steep_ramp_ge_20deg(x, y)
+        ):
+            return False
         if limit is None:
             return _arena_is_passable(nav_arena, x, y)
         assert isinstance(nav_arena, ArenaMap25D)
@@ -2407,6 +2419,13 @@ class RMUC2027SentryEnv:
         elif act == TacticalAction.ESCORT_MINING_ROUTE:
             ally_he = self.robots[f"{team}_hero_engineer"]
             raw = (ally_he.x, ally_he.y) if ally_he.alive else _semantic_anchor(self.arena, "supply", team)
+            if (
+                team == "blue"
+                and self.config.sentry_block_steep_ramps_ge_20deg
+                and isinstance(self.arena, ArenaMap25D)
+                and self.arena.is_on_steep_ramp_ge_20deg(raw[0], raw[1])
+            ):
+                raw = _snap_to_navigable(self._sentry_no_stairs_no_bumpy_no_steep_arena, raw[0], raw[1])
         elif act == TacticalAction.HARASS_ENEMY_MINER:
             enemy_he = self.robots[f"{other}_hero_engineer"]
             own_sentry = self.robots[f"{team}_sentry"]
@@ -2599,6 +2618,14 @@ class RMUC2027SentryEnv:
         target = self._resolve_tactical_target(team, act_id)
         if abs(dx_n) > 1e-6 or abs(dy_n) > 1e-6:
             sign = 1.0 if team == "blue" else -1.0
+            # V11.4 Anti-rear-corner camping clamp on CONTEST_CENTRAL_BUFF:
+            # Prevents saturated (+0.98, +0.99) offset from drifting off the real Central Highland
+            # contest zone into the passive rear corner (3.62, 3.90) right beside own Outpost,
+            # while keeping full forward/lateral mobility across the front edge of Central Highland.
+            eff_dx_n, eff_dy_n = dx_n, dy_n
+            if self.config.enable_v11_tactical_actions and act == TacticalAction.CONTEST_CENTRAL_BUFF:
+                eff_dx_n = min(eff_dx_n, 0.25)
+                eff_dy_n = min(eff_dy_n, 0.35)
             max_m = max(0.0, float(self.config.semantic_offset_max_m))
             s_mode = self._robot_active_terrain_mode(sentry)
             if s_mode == "bumpy_only":
@@ -2622,8 +2649,8 @@ class RMUC2027SentryEnv:
                 if sc <= 0.0:
                     chosen_target = target
                     break
-                cand_x = target[0] + sign * dx_n * max_m * sc
-                cand_y = target[1] + sign * dy_n * max_m * sc
+                cand_x = target[0] + sign * eff_dx_n * max_m * sc
+                cand_y = target[1] + sign * eff_dy_n * max_m * sc
                 snapped = _snap_to_navigable(snap_arena, cand_x, cand_y)
                 cand_safe = self._apply_safety_shield(team, snapped[0], snapped[1])
                 if (not self.config.enable_v11_tactical_actions) or base_z < 0.22:
@@ -2904,6 +2931,38 @@ class RMUC2027SentryEnv:
                             reward -= 0.07
                     else:
                         self._v11_backline_idle_s = 0.0
+
+                    # V11.4 Advantage Forward-Push & Anti-Rear-Camping Shaping:
+                    # Break the passive "own-outpost-corner turret" optimum when our team holds a clear
+                    # advantage (man-advantage, enemy outpost destroyed, or enemy sentry dead) and ego is healthy.
+                    blue_alive_cnt = sum(1 for r in self.robots.values() if r.team == "blue" and r.alive)
+                    red_alive_cnt = sum(1 for r in self.robots.values() if r.team == "red" and r.alive)
+                    red_sentry_dead = not bool(self.robots["red_sentry"].alive)
+                    has_team_adv = (
+                        (blue_alive_cnt > red_alive_cnt)
+                        or (self.red_outpost_hp <= 0.0)
+                        or red_sentry_dead
+                    )
+                    if has_team_adv and hp_frac_end >= 0.58 and ego.ammo >= 50:
+                        if ego.x > 2.8:
+                            self._v11_rear_camp_s += step_elapsed_s
+                            if self._v11_rear_camp_s > 5.0:
+                                reward -= 0.08
+                        else:
+                            self._v11_rear_camp_s = 0.0
+                            if ego.x <= -1.5:
+                                reward += 0.09 + 0.008 * self._step_ego_direct_dmg
+                            elif ego.x <= 0.5:
+                                reward += 0.045 + 0.004 * self._step_ego_direct_dmg
+                            # Extra incentive to press enemy half while enemy outpost is down & awaiting capture
+                            if (
+                                ego.x <= -1.0
+                                and self.red_outpost_hp <= 0.0
+                                and self.position_owner.get("red_outpost_pos") != "blue"
+                            ):
+                                reward += 0.06
+                    else:
+                        self._v11_rear_camp_s = 0.0
                     under_fire = (self.match_time_s - ego.last_damaged_time_s) <= 1.5
                     # Compute nearest safe free-heal point (own outpost if alive/shielded/buff-on & ammo>=60 else supply)
                     sx, sy = _semantic_anchor(self.arena, "supply", "blue")

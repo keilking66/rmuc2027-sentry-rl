@@ -310,3 +310,64 @@ def test_v11_3_elevation_consistent_offset_and_tunnel_pingpong_penalty() -> None
     assert env._step_ego_tunnel_pingpong_pen >= 0.40
 
 
+def test_v11_4_destroyed_outpost_triggers_capture_and_wipe_seizes_fortress() -> None:
+    """V11.4: Destroyed enemy outpost triggers immediate outpost-pos flip, and enemy wipe seizes fortress."""
+    arena = load_default_arena()
+    cfg = MatchConfig.v11_imca_tactical(domain_randomization=False)
+    env = RMUC2027SentryEnv(arena=arena, config=cfg, seed=42)
+    env.reset(seed=42)
+    env.match_time_s = 90.0
+    env.red_outpost_hp = 0.0
+    env.position_owner["red_outpost_pos"] = "red"
+    env.position_owner["red_base_pos"] = "red"
+
+    b1 = env.robots["blue_standard"]
+    b2 = env.robots["blue_standard_2"]
+    b1.hp, b1.ammo, b1.x, b1.y = b1.max_hp, 200, 1.5, 1.5
+    b2.hp, b2.ammo, b2.x, b2.y = b2.max_hp, 200, 1.5, 2.0
+
+    ctrl = env.npc_controllers["blue"]
+    # 1) Enemy outpost destroyed while some red units are alive -> slot 2 immediately flips enemy_outpost_pos
+    ctrl.select_infantry_target(env, slot=2)
+    assert ctrl._units["blue_standard_2"].intent == "capture_enemy_outpost_pos", (
+        f"Expected capture_enemy_outpost_pos when enemy outpost is 0 HP, got {ctrl._units['blue_standard_2'].intent}"
+    )
+
+    # 2) Enemy team wiped -> slot 1 immediately rushes enemy fortress even before red_outpost_pos flips!
+    for rid, r in env.robots.items():
+        if rid.startswith("red_"):
+            r.alive = False
+            r.hp = 0.0
+    ctrl.select_infantry_target(env, slot=1)
+    assert ctrl._units["blue_standard"].intent == "attack_enemy_fortress", (
+        f"Expected attack_enemy_fortress when enemy team is wiped, got {ctrl._units['blue_standard'].intent}"
+    )
+
+
+def test_v11_4_central_offset_prevents_rear_corner_camping() -> None:
+    """V11.4: CONTEST_CENTRAL_BUFF clamps rearward offset so Blue Sentry cannot park at (3.6, 3.9) beside Outpost."""
+    arena = load_default_arena()
+    cfg = MatchConfig.v11_imca_tactical(domain_randomization=False)
+    env = RMUC2027SentryEnv(arena=arena, config=cfg, seed=7)
+    env.reset(seed=7)
+
+    bs = env.robots["blue_sentry"]
+    bs.x, bs.y, bs.z = 2.2, 2.4, 0.30
+    env._apply_sentry_action("blue", (int(TacticalAction.CONTEST_CENTRAL_BUFF), 1, 1.0, 1.0))
+    tx_rear, ty_rear = bs.planned_goal_xy
+    assert tx_rear <= 3.15 and ty_rear <= 3.45, (
+        f"Rearward CONTEST_CENTRAL_BUFF should stay out of outpost corner (3.6,3.9), got ({tx_rear:.2f},{ty_rear:.2f})"
+    )
+
+    # Forward-inward offset (-1.0, -0.5) still reaches the aggressive front edge of Central Highland
+    env._apply_sentry_action("blue", (int(TacticalAction.CONTEST_CENTRAL_BUFF), 1, -1.0, -0.5))
+    tx_fwd, _ = bs.planned_goal_xy
+    assert tx_fwd <= 1.20, f"Forward CONTEST_CENTRAL_BUFF should push toward x<=1.2, got tx={tx_fwd:.2f}"
+
+    # Physical _movement_clear hard-blocks stepping onto 23° Trapezoid Highland ramp edge for Blue Sentry
+    bs.x, bs.y, bs.z = 10.20, -1.20, 0.0
+    assert not env._movement_clear(bs, 10.55, -1.54, env._step_limit(bs))
+    assert not env._movement_clear(bs, 10.85, -2.16, env._step_limit(bs))
+
+
+

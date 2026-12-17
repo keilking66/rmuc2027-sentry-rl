@@ -176,6 +176,7 @@ def _v11_worker_loop(
     match_cfg: MatchConfig,
     frozen_v9_specs: List[Tuple[str, str]],
     frozen_v10_specs: List[Tuple[str, str]],
+    seed_v11_specs: List[Tuple[str, str]],
     hidden: int,
     random_queue_prob: float,
     mid_match_inject_prob: float,
@@ -200,6 +201,12 @@ def _v11_worker_loop(
         if p.exists():
             legacy_entries.append((f"v10:{name}", _make_frozen_v10_opponent(p, deterministic=False)))
     v11_entries: List[Tuple[str, Callable[[Dict[str, Any]], Any]]] = []
+    for name, p_str in seed_v11_specs:
+        p = Path(p_str)
+        if p.exists():
+            ckpt = torch.load(p, map_location="cpu", weights_only=True)
+            sd = ckpt["model"] if isinstance(ckpt, dict) and "model" in ckpt else ckpt
+            v11_entries.append((f"v11:{name}", _make_v11_opponent(sd, hidden=hidden, deterministic=False)))
     pfsp_weights: Dict[str, float] = {}
 
     ep_idx = 0
@@ -209,9 +216,10 @@ def _v11_worker_loop(
     def _pick_opp() -> Tuple[str, Callable[[Dict[str, Any]], Any], bool]:
         u = float(rng.random())
         if v11_entries:
-            if u < 0.25 or (not legacy_entries and u < 0.40):
+            # V11.4 stronger league mix: 55% live/seeded V11 peers, 25% PFSP scripted, 20% legacy V10/V9
+            if u < 0.25 or (not legacy_entries and u < 0.35):
                 pool, needs_q = scripted_entries, False
-            elif u < 0.55 and legacy_entries:
+            elif u < 0.45 and legacy_entries:
                 pool, needs_q = legacy_entries, True
             else:
                 pool, needs_q = v11_entries, True
@@ -300,6 +308,9 @@ def evaluate_v11(
     total_steep_viol = 0
     opening_invade_eps = 0
     total_eps_run = 0
+    alive_steps_total = 0
+    cross_mid_steps = 0
+    rear_camp_steps = 0
 
     def _run_batch(
         opponents: List[Tuple[str, Callable[[Dict[str, Any]], Any], bool]],
@@ -308,7 +319,7 @@ def evaluate_v11(
         seed_offset: int,
     ) -> Tuple[float, float, float, int]:
         nonlocal lowhp_steps, lowhp_atk_steps, lowhp_safe_steps, total_deaths, total_steep_viol
-        nonlocal opening_invade_eps, total_eps_run
+        nonlocal opening_invade_eps, total_eps_run, alive_steps_total, cross_mid_steps, rear_camp_steps
         wins = 0.0
         acc_sum = 0.0
         ctrl_sum = 0.0
@@ -348,6 +359,11 @@ def evaluate_v11(
                     total_deaths += 1
                 prev_alive = s.alive
                 if s.alive:
+                    alive_steps_total += 1
+                    if s.x < 0.0:
+                        cross_mid_steps += 1
+                    if s.x > 2.8:
+                        rear_camp_steps += 1
                     if env.arena.is_on_steep_ramp_ge_20deg(s.x, s.y):
                         total_steep_viol += 1
                     if env.match_time_s <= 22.0 and s.x <= -2.0:
@@ -390,6 +406,8 @@ def evaluate_v11(
     lowhp_safe_rate = (lowhp_safe_steps / lowhp_steps) if lowhp_steps > 0 else 1.0
     lowhp_atk_rate = (lowhp_atk_steps / lowhp_steps) if lowhp_steps > 0 else 0.0
     open_invade_rate = opening_invade_eps / max(1, total_eps_run)
+    cross_mid_rate = cross_mid_steps / max(1, alive_steps_total)
+    rear_camp_rate = rear_camp_steps / max(1, alive_steps_total)
 
     avg_acc = 0.30 * scr_acc + 0.25 * v10_acc + 0.25 * peer_acc + 0.20 * nc_acc
     avg_ctrl = 0.30 * scr_ctrl + 0.25 * v10_ctrl + 0.25 * peer_ctrl + 0.20 * nc_ctrl
@@ -404,6 +422,8 @@ def evaluate_v11(
         + 0.5 * float(goals_active)
         + 10.0 * lowhp_safe_rate
         + 4.0 * min(0.75, open_invade_rate)
+        + 6.0 * min(0.35, cross_mid_rate)
+        - 4.0 * max(0.0, rear_camp_rate - 0.55)
         - 4.5 * deaths_per_ep
         - 50.0 * (total_viol + total_steep_viol)
     )
@@ -423,6 +443,8 @@ def evaluate_v11(
         "lowhp_safe_rate": round(lowhp_safe_rate, 3),
         "lowhp_atk_rate": round(lowhp_atk_rate, 3),
         "opening_invade_rate": round(open_invade_rate, 3),
+        "cross_mid_rate": round(cross_mid_rate, 3),
+        "rear_camp_rate": round(rear_camp_rate, 3),
         "steep_viol": int(total_steep_viol),
         "viol": int(total_viol),
         "score": round(score, 2),
@@ -443,6 +465,13 @@ def main() -> None:
     parser.add_argument("--ent-end", type=float, default=0.014)
     parser.add_argument("--seed", type=int, default=2027110)
     parser.add_argument("--warm-start", type=str, default="", help="Optional V11 checkpoint (.pt) to warm-start from")
+    parser.add_argument(
+        "--seed-v11-opponents",
+        type=str,
+        nargs="*",
+        default=[],
+        help="Optional frozen V11 checkpoints (.pt) seeded into the initial self-play peer pool",
+    )
     parser.add_argument("--ts-name", type=str, default="sentry_policy_2027_v11_imca_tactical.ts.pt")
     args = parser.parse_args()
 
@@ -471,6 +500,15 @@ def main() -> None:
     ]
     frozen_v9_specs = [(n, str(p)) for n, p in frozen_v9_paths if p.exists()]
     frozen_v10_specs = [(n, str(p)) for n, p in frozen_v10_paths if p.exists()]
+    seed_v11_specs: List[Tuple[str, str]] = []
+    for idx_s, sp_str in enumerate(args.seed_v11_opponents):
+        sp = Path(sp_str).resolve()
+        if sp.exists():
+            seed_v11_specs.append((f"seed{idx_s}_{sp.parent.name}", str(sp)))
+    if not seed_v11_specs and args.warm_start:
+        ws_p = Path(args.warm_start).resolve()
+        if ws_p.exists():
+            seed_v11_specs.append((f"ws_{ws_p.parent.name}", str(ws_p)))
     frozen_v10_eval = [
         (name, _make_frozen_v10_opponent(p, deterministic=True))
         for name, p in frozen_v10_paths
@@ -505,6 +543,7 @@ def main() -> None:
                 train_cfg,
                 frozen_v9_specs,
                 frozen_v10_specs,
+                seed_v11_specs,
                 args.hidden,
                 0.35,
                 0.35,
@@ -530,12 +569,17 @@ def main() -> None:
     best_metrics: Dict[str, Any] = {}
     best_ckpt = out_dir / "best_model.pt"
     latest_peer_fn: Optional[Callable[[Dict[str, Any]], Any]] = None
+    if seed_v11_specs:
+        first_seed_ckpt = torch.load(Path(seed_v11_specs[0][1]), map_location="cpu", weights_only=True)
+        first_seed_sd = first_seed_ckpt["model"] if isinstance(first_seed_ckpt, dict) and "model" in first_seed_ckpt else first_seed_ckpt
+        latest_peer_fn = _make_v11_opponent(first_seed_sd, hidden=args.hidden, deterministic=True)
     history: List[Dict[str, Any]] = []
     t0 = time.perf_counter()
 
     print(
         f"[V11 START] total_steps={args.total_steps:,} envs={args.num_envs} hidden={args.hidden} "
-        f"obs_dim={V11_POLICY_OBS_DIM} v10_opps={len(frozen_v10_specs)} v9_opps={len(frozen_v9_specs)} ram={_read_mem_gib()}G",
+        f"obs_dim={V11_POLICY_OBS_DIM} v11_seed_opps={len(seed_v11_specs)} v10_opps={len(frozen_v10_specs)} "
+        f"v9_opps={len(frozen_v9_specs)} ram={_read_mem_gib()}G",
         flush=True,
     )
 
@@ -673,7 +717,8 @@ def main() -> None:
                     f"scr={metrics['scr_wr']:.3f} v10={metrics['v10_wr']:.3f} peer={metrics['peer_wr']:.3f} "
                     f"nc={metrics['nocomms_wr']:.3f} ctrl={metrics['ctrl_diff']:+6.1f} "
                     f"d/ep={metrics['deaths_per_ep']:.2f} lowSafe={metrics['lowhp_safe_rate']:.2f} "
-                    f"inv20={metrics['opening_invade_rate']:.2f} P={metrics['posture_shares']} "
+                    f"inv20={metrics['opening_invade_rate']:.2f} xMid={metrics['cross_mid_rate']:.2f} "
+                    f"rCamp={metrics['rear_camp_rate']:.2f} P={metrics['posture_shares']} "
                     f"g={metrics['goal_shares']} viol={metrics['viol']}+{metrics['steep_viol']} "
                     f"score={metrics['score']:.2f} | ram={_read_mem_gib()}G",
                     flush=True,

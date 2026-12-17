@@ -530,7 +530,7 @@ class SquadNPCController:
             enemy_base_hp = float(env.red_base_hp if self.team == "blue" else env.blue_base_hp)
             if enemy_base_hp > 0.0 and not env._is_base_shielded(self.enemy_team):
                 active_gain = True
-        elif st.intent in ("contest_central", "heavy_frontline") and pos_cap_sum > st.last_pos_cap_sum + 1e-4:
+        elif st.intent in ("contest_central", "heavy_frontline", "capture_enemy_outpost_pos") and pos_cap_sum > st.last_pos_cap_sum + 1e-4:
             active_gain = True
         elif rune_prog > st.last_rune_prog + 1e-4:
             active_gain = True
@@ -1031,7 +1031,7 @@ class SquadNPCController:
             )
             options["defend_fortress"] = (u_def, reason_def, self._safe_point(env, *lm_team["fortress"]))
 
-        # 2) Attack Enemy Fortress (Base Bloom at t>=180s or +3 Control/s base_pos once enemy outpost is down)
+        # 2) Attack Enemy Fortress (Base Bloom at t>=180s or +3 Control/s base_pos)
         enemy_outpost_is_enemy = (
             getattr(env, "outpost_owner", {}).get(f"{self.enemy_team}_outpost_pos", self.enemy_team)
             == self.enemy_team
@@ -1040,18 +1040,30 @@ class SquadNPCController:
         own_en_outpost_pos = env.position_owner.get(f"{self.enemy_team}_outpost_pos") == self.team
         fortress_unlock_s = float(getattr(env.config, "fortress_attack_unlock_s", 180.0))
         can_bloom = enable_fortress and own_en_outpost_pos and (t >= fortress_unlock_s) and (not enemy_base_open)
-        # Avoid rushing into enemy fortress (75% vulnerability!) before 3:00 while enemy outpost is still alive,
-        # unless already >=3s into capturing it; prioritize destroying enemy outpost first.
+        # V11.4: Under RMUC 2027 §5.6.2 Table 5-20/5-21, temporary control of enemy_base_pos (+3 Control/s)
+        # only requires 5s continuous activation of enemy fortress (does NOT require own_en_outpost_pos).
+        # When the enemy team is wiped or heavily outnumbered, healthy infantry should immediately seize
+        # enemy fortress instead of waiting idly at Central Highland!
+        enemy_wiped_or_crushed = (enemy_alive_cnt == 0) or (
+            enemy_alive_cnt <= 1 and own_alive_cnt >= 2 and ((not enemy_outpost_alive) or man_adv >= 2)
+        )
         can_cap_base_pos = (
             enable_fortress
-            and own_en_outpost_pos
             and (env.position_owner.get(f"{self.enemy_team}_base_pos") != self.team)
-            and ((not enemy_outpost_alive) or (t >= fortress_unlock_s) or (en_fort_prog >= 3.0))
+            and (
+                (own_en_outpost_pos and ((not enemy_outpost_alive) or (t >= fortress_unlock_s) or (en_fort_prog >= 3.0)))
+                or enemy_wiped_or_crushed
+                or (en_fort_prog >= 2.0 and man_adv >= 1)
+            )
         )
         if (can_bloom or can_cap_base_pos) and (hp_ratio >= 0.22 or en_fort_prog >= 3.0):
             u_af = 0.70 + 0.24 * self.params.fortress_bias + 0.14 * self.params.push_bias + blind_bonus + 0.85 * snowball_surge
             if can_bloom:
                 u_af += 0.24
+            if enemy_alive_cnt == 0:
+                u_af += 0.42
+            elif enemy_wiped_or_crushed:
+                u_af += 0.26
             if en_fort_prog >= 3.0:
                 u_af += 0.30
             if is_lead_attacker or man_adv >= 1:
@@ -1062,7 +1074,11 @@ class SquadNPCController:
                 u_af += 0.24
             if lob_counter_pressure:
                 u_af += 0.16
-            reason_af = "fortress_base_bloom" if can_bloom else "capture_enemy_base_pos"
+            reason_af = (
+                "fortress_base_bloom"
+                if can_bloom
+                else ("wipe_seize_enemy_fortress" if enemy_wiped_or_crushed else "capture_enemy_base_pos")
+            )
             options["attack_enemy_fortress"] = (u_af, reason_af, self._safe_point(env, *enemy_fortress_xy))
 
         # 3) Attack Open Enemy Base (flat-fire once bloomed & outpost shield broken)
@@ -1082,26 +1098,42 @@ class SquadNPCController:
             target_base = base_cands[(st.candidate_idx + (slot - 1)) % len(base_cands)]
             options["attack_open_base"] = (u_base, "enemy_base_armor_open", target_base)
 
-        # 4) Enemy Outpost Pressure (only if that outpost is actually owned by enemy_team)
-        enemy_outpost_is_enemy = (
-            getattr(env, "outpost_owner", {}).get(f"{self.enemy_team}_outpost_pos", self.enemy_team)
-            == self.enemy_team
-        )
-        if bool(getattr(env.config, "enable_outpost_attack", False)) and (not out_of_ammo) and enemy_outpost_is_enemy and enemy_outpost_hp > 0.0:
-            u_out = 0.60 + 0.26 * self.params.push_bias + blind_bonus + 0.90 * snowball_surge
-            if is_lead_attacker or man_adv >= 1:
-                u_out += 0.18
-            else:
-                u_out -= 0.14
-            if env._is_base_shielded(self.enemy_team):
-                u_out += 0.16
-            if enemy_outpost_hp < 0.50 * outpost_max_hp:
-                u_out += 0.14
-            if lob_counter_pressure:
-                u_out += 0.15
-            out_cands = cands["outpost_pressure"]
-            target_out = out_cands[(st.candidate_idx + (slot - 1)) % len(out_cands)]
-            options["outpost_pressure"] = (u_out, "break_enemy_outpost", target_out)
+        # 4) Enemy Outpost Pressure & Destroyed-Outpost Position Flip/Rebuild
+        if bool(getattr(env.config, "enable_outpost_attack", False)):
+            if (not out_of_ammo) and enemy_outpost_is_enemy and enemy_outpost_hp > 0.0:
+                u_out = 0.60 + 0.26 * self.params.push_bias + blind_bonus + 0.90 * snowball_surge
+                if is_lead_attacker or man_adv >= 1:
+                    u_out += 0.18
+                else:
+                    u_out -= 0.14
+                if env._is_base_shielded(self.enemy_team):
+                    u_out += 0.16
+                if enemy_outpost_hp < 0.50 * outpost_max_hp:
+                    u_out += 0.14
+                if lob_counter_pressure:
+                    u_out += 0.15
+                out_cands = cands["outpost_pressure"]
+                target_out = out_cands[(st.candidate_idx + (slot - 1)) % len(out_cands)]
+                options["outpost_pressure"] = (u_out, "break_enemy_outpost", target_out)
+            elif (not own_en_outpost_pos) and enemy_outpost_hp <= 0.0 and hp_ratio >= 0.28:
+                # V11.4 Fix: Once enemy outpost is destroyed (HP=0), immediately step onto the enemy outpost
+                # buff pad for 5s to flip enemy_outpost_pos -> own team (rebuilds 500 HP friendly outpost,
+                # grants +1 Control/s, and unlocks 3:00+ enemy Fortress Base Bloom!).
+                u_cap_out = 0.80 + 0.22 * self.params.push_bias + blind_bonus + 0.95 * snowball_surge
+                if (slot == 2 and std1_alive) or (not std2_alive):
+                    # Prefer slot 2 to flip outpost while slot 1 leads fortress/frontline push
+                    u_cap_out += 0.14
+                if enemy_alive_cnt <= 1:
+                    u_cap_out += 0.22
+                if t >= fortress_unlock_s - 25.0:
+                    u_cap_out += 0.18
+                if out_of_ammo:
+                    u_cap_out += 0.20
+                options["capture_enemy_outpost_pos"] = (
+                    u_cap_out,
+                    "flip_and_rebuild_enemy_outpost",
+                    self._safe_point(env, *lm_team["enemy_outpost"]),
+                )
 
         # 5) Counter Enemy Heavy (especially when our base is taking long-range lob fire without local fortress threat!)
         if not out_of_ammo:
