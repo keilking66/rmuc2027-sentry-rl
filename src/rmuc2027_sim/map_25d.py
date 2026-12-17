@@ -75,6 +75,22 @@ BUMPY_ROAD_BOUNDS = (
     (6.35, 8.75, 7.05, 9.10),      # Blue bumpy road
 )
 
+# Official RMUC 2027 §4.2.7 Fortresses (堡垒, 20° ramp, octagonal pad, z_max ~= 0.163m, r_elev <= 1.12m).
+# Symmetric around (0.0, 1.6243434). Blocked for IMCA sentry when >=20° ramps are forbidden.
+FORTRESS_CENTERS = (
+    (-7.43, 1.6243434),  # Red fortress (20° ramp)
+    (7.43, 1.6243434),   # Blue fortress (20° ramp)
+)
+FORTRESS_ELEVATED_RADIUS_M = 1.12
+FORTRESS_NAV_BLOCK_RADIUS_M = 1.32
+
+# Official RMUC 2027 §4.3.1 Trapezoid Highlands (梯形高地, 23° ramp, z = 0.20m).
+# Symmetric around (0.0, 1.6243434). Blocked for IMCA sentry when >=20° ramps are forbidden.
+TRAPEZOID_HIGHLAND_BOUNDS = (
+    (-13.52, -7.98, 1.82, 8.85),  # Red trapezoid highland (23° ramp)
+    (7.98, 13.52, -5.52, 1.52),   # Blue trapezoid highland (23° ramp)
+)
+
 # Official RMUC 2027 competition rectangle (28.0 m x 15.0 m)
 DEFAULT_X_MIN = -14.0
 DEFAULT_X_MAX = 14.0
@@ -451,6 +467,18 @@ class ArenaMap25D:
         self.__dict__["_stairs_blocked_view"] = view
         return view
 
+    def is_on_steep_ramp_ge_20deg(self, x: float, y: float) -> bool:
+        """Whether (x, y) lies on an elevated >=20° ramp/platform (§4.2.7 20° Fortress or §4.3.1 23° Trapezoid Highland)."""
+        for fx, fy in FORTRESS_CENTERS:
+            if math.hypot(x - fx, y - fy) <= FORTRESS_ELEVATED_RADIUS_M:
+                return True
+        r, c = self.world_to_grid(x, y)
+        z_val = float(self.height_m[r, c])
+        for xmin, xmax, ymin, ymax in TRAPEZOID_HIGHLAND_BOUNDS:
+            if xmin <= x <= xmax and ymin <= y <= ymax and z_val >= 0.03:
+                return True
+        return False
+
     def with_bumpy_road_blocked(self) -> "ArenaMap25D":
         """Return a cached ArenaMap25D view with both Red/Blue §4.4.1 Bumpy Roads masked out."""
         cached = self.__dict__.get("_bumpy_road_blocked_view")
@@ -476,6 +504,43 @@ class ArenaMap25D:
             metadata={**dict(self.metadata), "bumpy_road_blocked": True},
         )
         self.__dict__["_bumpy_road_blocked_view"] = view
+        return view
+
+    def with_steep_ramps_blocked(self) -> "ArenaMap25D":
+        """Return a cached ArenaMap25D view masking out all >=20° ramps (20° Fortresses + 23° Trapezoid Highlands).
+
+        Preserves 11° highway ramps, 12°/14° Central Highland ramps, 15° outpost tunnel ramps, and 0° flat tunnels.
+        """
+        cached = self.__dict__.get("_steep_ramps_blocked_view")
+        if cached is not None:
+            return cached
+        new_nav = self.nav_blocked.copy()
+        xs_grid = self.x_min + (np.arange(self.cols) + 0.5) * self.resolution_m
+        ys_grid = self.y_min + (np.arange(self.rows) + 0.5) * self.resolution_m
+        for fx, fy in FORTRESS_CENTERS:
+            d2 = (xs_grid[None, :] - fx) ** 2 + (ys_grid[:, None] - fy) ** 2
+            new_nav |= d2 <= (FORTRESS_NAV_BLOCK_RADIUS_M ** 2)
+        for xmin, xmax, ymin, ymax in TRAPEZOID_HIGHLAND_BOUNDS:
+            mask = (
+                ((xs_grid >= xmin - 0.15) & (xs_grid <= xmax + 0.15))[None, :]
+                & ((ys_grid >= ymin - 0.15) & (ys_grid <= ymax + 0.15))[:, None]
+                & (self.height_m >= 0.02)
+            )
+            new_nav |= mask
+        view = ArenaMap25D(
+            x_min=self.x_min,
+            x_max=self.x_max,
+            y_min=self.y_min,
+            y_max=self.y_max,
+            resolution_m=self.resolution_m,
+            body_half_extent_m=self.body_half_extent_m,
+            floor_z_m=self.floor_z_m,
+            height_m=self.height_m,
+            occupancy_raw=self.occupancy_raw,
+            nav_blocked=new_nav,
+            metadata={**dict(self.metadata), "steep_ramps_ge_20deg_blocked": True},
+        )
+        self.__dict__["_steep_ramps_blocked_view"] = view
         return view
 
     def with_central_stairs_nav(self) -> "ArenaMap25D":

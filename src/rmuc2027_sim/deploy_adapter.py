@@ -46,6 +46,8 @@ SEMANTIC_POLICY_OBS_DIM = OBS_DIM + SEMANTIC_PAIR_OBS_DIM  # 99 + 32 = 131
 NUM_ACTIONS = len(TacticalAction)
 V10_BASE_OBS_DIM = 144
 V10_POLICY_OBS_DIM = V10_BASE_OBS_DIM + SEMANTIC_PAIR_OBS_DIM  # 144 + 32 = 176
+V11_BASE_OBS_DIM = 156
+V11_POLICY_OBS_DIM = V11_BASE_OBS_DIM + SEMANTIC_PAIR_OBS_DIM  # 156 + 32 = 188
 V10_GOAL_DIM = 8
 V10_POSTURE_DIM = 3
 V10_POSTURE_NAMES: Tuple[str, str, str] = ("move", "attack", "defense")
@@ -280,7 +282,7 @@ def export_v10_policy_torchscript(
         goal_dim = int(state_dict["goal_head.weight"].shape[0])
     if "posture_head.weight" in state_dict:
         posture_dim = int(state_dict["posture_head.weight"].shape[0])
-    schema_doc["architecture"] = "decoupled_v10"
+    schema_doc["architecture"] = "decoupled_v11" if int(obs_dim) == V11_POLICY_OBS_DIM else "decoupled_v10"
     schema_doc["obs_dim"] = int(obs_dim)
     schema_doc["goal_dim"] = int(goal_dim)
     schema_doc["posture_dim"] = int(posture_dim)
@@ -503,7 +505,13 @@ class SentryPolicyAdapter:
                 candidates: Tuple[int, ...] = (
                     (inferred_obs,)
                     if inferred_obs is not None
-                    else (V10_POLICY_OBS_DIM, SEMANTIC_POLICY_OBS_DIM, OBS_DIM, OBS_DIM + SEMANTIC_OBS_DIM)
+                    else (
+                        V11_POLICY_OBS_DIM,
+                        V10_POLICY_OBS_DIM,
+                        SEMANTIC_POLICY_OBS_DIM,
+                        OBS_DIM,
+                        OBS_DIM + SEMANTIC_OBS_DIM,
+                    )
                 )
                 last_exc: Optional[Exception] = None
                 for cand_dim in candidates:
@@ -531,8 +539,9 @@ class SentryPolicyAdapter:
             elif isinstance(probe, torch.Tensor):
                 out_dim = int(probe.shape[-1])
                 arch_tag = str((self.semantic_schema or {}).get("architecture", ""))
-                if arch_tag == "decoupled_v10" or (
-                    out_dim == V10_GOAL_DIM + V10_POSTURE_DIM + 2 and resolved_obs_dim == V10_POLICY_OBS_DIM
+                if arch_tag in ("decoupled_v10", "decoupled_v11") or (
+                    out_dim == V10_GOAL_DIM + V10_POSTURE_DIM + 2
+                    and resolved_obs_dim in (V10_POLICY_OBS_DIM, V11_POLICY_OBS_DIM)
                 ):
                     self.is_decoupled_v10 = True
                     self.is_hybrid = True
@@ -853,17 +862,20 @@ class SentryPolicyAdapter:
         context: Optional[Dict[str, Any]] = None,
         next_semantic_context: Optional[Dict[str, str]] = None,
     ) -> Dict[str, Any]:
-        """Concatenate base obs (99-dim legacy or 144-dim V10) with 32-dim radar SemanticQueue context and infer."""
+        """Concatenate base obs (99-dim legacy, 144-dim V10, or 156-dim V11) with 32-dim radar SemanticQueue context and infer."""
         base = np.asarray(base_obs_99, dtype=np.float32)
-        expected_base = V10_BASE_OBS_DIM if self.is_decoupled_v10 else OBS_DIM
+        if self.obs_dim == V11_POLICY_OBS_DIM:
+            expected_base = V11_BASE_OBS_DIM
+        elif self.is_decoupled_v10:
+            expected_base = V10_BASE_OBS_DIM
+        else:
+            expected_base = OBS_DIM
         if base.ndim != 1 or base.shape[0] != expected_base:
             raise ValueError(f"Expected 1D base observation of shape ({expected_base},), got {base.shape}")
         eff_semantic_context = (
             dict(DEFAULT_FALLBACK_CONTEXT) if semantic_context is None else semantic_context
         )
-        if self.obs_dim == V10_POLICY_OBS_DIM:
-            full_obs = np.concatenate([base, encode_semantic_pair(eff_semantic_context, next_semantic_context)])
-        elif self.obs_dim == SEMANTIC_POLICY_OBS_DIM:
+        if self.obs_dim in (V11_POLICY_OBS_DIM, V10_POLICY_OBS_DIM, SEMANTIC_POLICY_OBS_DIM):
             full_obs = np.concatenate([base, encode_semantic_pair(eff_semantic_context, next_semantic_context)])
         elif self.obs_dim == OBS_DIM + SEMANTIC_OBS_DIM:
             full_obs = np.concatenate([base, encode_semantic_context(eff_semantic_context)])

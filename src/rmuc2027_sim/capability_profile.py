@@ -560,6 +560,7 @@ def sample_match_capability_profiles(
     blue_archetype_override: str | None = None,
     red_archetype_override: str | None = None,
     use_empirical_imca_split: bool = False,
+    upgrade_blue_sentry_2027: bool = False,
 ) -> MatchCapabilityProfile:
     """Deterministically sample a complete MatchCapabilityProfile from `seed` and `prior`."""
     p = prior if prior is not None else CapabilityPriorConfig()
@@ -633,9 +634,17 @@ def sample_match_capability_profiles(
                     else 0.0
                 )
                 s_base_scale = float(emp["sentry_hit_mult"]) if emp is not None else 1.0
-                s_anti = max(0.5, p.blue_sentry_anti_spin_mult * s_base_scale * (1.0 + jitter))
-                s_non = max(0.5, p.blue_sentry_non_spin_mult * s_base_scale * (1.0 + jitter))
-                s_vision: VisionTier = "mid"
+                if upgrade_blue_sentry_2027:
+                    # V11 upgraded IMCA 2026->2027 progression band: stronger fire control & anti-spin vision,
+                    # randomized across [1.06x, 1.24x] so the policy works both now and on upgraded 2027 hardware.
+                    up_boost = float(rng.uniform(1.06, 1.24))
+                    s_anti = float(np.clip(p.blue_sentry_anti_spin_mult * s_base_scale * up_boost * (1.0 + jitter), 1.02, 1.32))
+                    s_non = float(np.clip(p.blue_sentry_non_spin_mult * s_base_scale * (0.96 * up_boost) * (1.0 + jitter), 1.00, 1.28))
+                    s_vision: VisionTier = "strong"
+                else:
+                    s_anti = max(0.5, p.blue_sentry_anti_spin_mult * s_base_scale * (1.0 + jitter))
+                    s_non = max(0.5, p.blue_sentry_non_spin_mult * s_base_scale * (1.0 + jitter))
+                    s_vision = "mid"
             else:
                 s_anti, s_non, s_vision = base_anti, base_non, team_vision
         else:

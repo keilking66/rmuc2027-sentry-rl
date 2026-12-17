@@ -16,6 +16,7 @@ OPPONENT_STYLES: Tuple[str, ...] = (
     "defend",
     "aggressive_miner_escort",
     "posture_counter",
+    "focus_punisher",
 )
 
 
@@ -166,6 +167,35 @@ class ScriptedOpponent:
             if blue_he.alive and blue_he.phase == HeroEngineerPhase.MINING and hp_ratio > 0.60:
                 return int(TacticalAction.HARASS_ENEMY_MINER)
             return int(TacticalAction.HOLD_TUNNEL_CHOKE)
+
+        if self.style == "focus_punisher":
+            # V11 strong punishing script: ruthlessly focuses low-HP greedy blue sentries in mid-field,
+            # while properly retreating and switching to Defense/Move when low itself.
+            blue_hp_ratio = blue_sentry.hp / max(1.0, blue_sentry.max_hp)
+            can_switch = red_sentry.posture_cooldown_s <= 0.0
+            match_time_s = float(state_view.get("match_time_s", 0.0))
+            last_dmg_t = float(getattr(red_sentry, "last_damaged_time_s", -1e9))
+            taking_fire = (match_time_s - last_dmg_t) < 1.2
+            if hp_ratio < 0.32:
+                if can_switch and taking_fire and red_sentry.posture != SentryPosture.DEFENSE:
+                    return int(TacticalAction.SWITCH_POSTURE_DEFENSE)
+                if can_switch and (not taking_fire) and red_sentry.posture != SentryPosture.MOVE:
+                    return int(TacticalAction.SWITCH_POSTURE_MOVE)
+                return int(TacticalAction.RETREAT_TO_SUPPLY)
+            if blue_sentry.alive and blue_hp_ratio < 0.50 and dist_to_blue_sentry < 10.0:
+                if can_switch and hp_ratio >= 0.45 and red_sentry.posture != SentryPosture.ATTACK:
+                    return int(TacticalAction.SWITCH_POSTURE_ATTACK)
+                return int(TacticalAction.CONTEST_CENTRAL_BUFF)
+            if can_switch:
+                if taking_fire and hp_ratio < 0.50 and red_sentry.posture != SentryPosture.DEFENSE:
+                    return int(TacticalAction.SWITCH_POSTURE_DEFENSE)
+                if dist_to_blue_sentry < 7.5 and hp_ratio >= 0.55 and red_sentry.posture != SentryPosture.ATTACK:
+                    return int(TacticalAction.SWITCH_POSTURE_ATTACK)
+                if dist_to_blue_sentry > 9.5 and red_sentry.posture != SentryPosture.MOVE:
+                    return int(TacticalAction.SWITCH_POSTURE_MOVE)
+            if state_view["central_buff_owner"] != -1:
+                return int(TacticalAction.CONTEST_CENTRAL_BUFF)
+            return int(TacticalAction.HARASS_ENEMY_MINER)
 
         # style == "defend"
         if (

@@ -626,6 +626,14 @@ class MatchConfig:
     enable_v10_empirical_profiles: bool = False
     enable_radar_electromagnetic_wave: bool = False
     use_v10_compliant_obs: bool = False
+    # V11 upgrades: >=20° steep-ramp blocking for Blue Sentry (20° Fortresses + 23° Trapezoid Highlands),
+    # upgraded IMCA 2026->2027 Sentry progression band, 156+32=188-dim compliant situational awareness obs,
+    # opening <20s enemy below-central invasion + nearest-free-heal + dual-infantry support, and survival-balanced reward.
+    sentry_block_steep_ramps_ge_20deg: bool = False
+    enable_v11_upgraded_imca_sentry: bool = False
+    use_v11_situational_obs: bool = False
+    enable_v11_tactical_actions: bool = False
+    enable_v11_tactical_reward: bool = False
 
     @classmethod
     def v8_realistic(cls, **overrides: Any) -> "MatchConfig":
@@ -722,6 +730,23 @@ class MatchConfig:
         )
         v10_defaults.update(overrides)
         return cls.v9_realistic(**v10_defaults)
+
+    @classmethod
+    def v11_imca_tactical(cls, **overrides: Any) -> "MatchConfig":
+        """Factory for V11 IMCA real-hardware (<20° slopes only), upgraded 2027 sentry progression,
+        188-dim situational awareness obs, opening <20s enemy below-central invasion, smart retreat & posture reward."""
+        v11_defaults: Dict[str, Any] = dict(
+            sentry_block_steep_ramps_ge_20deg=True,
+            enable_v11_upgraded_imca_sentry=True,
+            use_v11_situational_obs=True,
+            enable_v11_tactical_actions=True,
+            enable_v11_tactical_reward=True,
+            sentry_death_penalty=7.5,
+            terrain_leap_combat_bonus_per_dmg=0.006,
+            semantic_low_hp_override_ratio=0.40,
+        )
+        v11_defaults.update(overrides)
+        return cls.v10_imca_selfplay(**v11_defaults)
 
 
 @dataclass
@@ -932,6 +957,14 @@ class RMUC2027SentryEnv:
             if (self.config.sentry_block_bumpy_road and isinstance(self._sentry_no_tunnels_arena, ArenaMap25D))
             else self._sentry_no_tunnels_arena
         )
+        self._sentry_no_stairs_no_bumpy_no_steep_arena: ArenaLike = (
+            self._sentry_no_stairs_no_bumpy_arena.with_steep_ramps_blocked()
+            if (
+                self.config.sentry_block_steep_ramps_ge_20deg
+                and isinstance(self._sentry_no_stairs_no_bumpy_arena, ArenaMap25D)
+            )
+            else self._sentry_no_stairs_no_bumpy_arena
+        )
         # Per-team nav arenas that mask out enemy R57 Assembly Restricted Zone so A* naturally
         # routes around it instead of deadlocking at the restricted zone boundary.
         self._team_nav_arena: Dict[str, ArenaLike] = {"blue": self.arena, "red": self.arena}
@@ -962,6 +995,10 @@ class RMUC2027SentryEnv:
         self._team_sentry_no_tunnels_no_bumpy_nav_arena: Dict[str, ArenaLike] = {
             "blue": self._sentry_no_tunnels_no_bumpy_arena,
             "red": self._sentry_no_tunnels_no_bumpy_arena,
+        }
+        self._team_sentry_no_stairs_no_bumpy_no_steep_nav_arena: Dict[str, ArenaLike] = {
+            "blue": self._sentry_no_stairs_no_bumpy_no_steep_arena,
+            "red": self._sentry_no_stairs_no_bumpy_no_steep_arena,
         }
         if self.config.enable_assembly_restricted_zone and isinstance(self.arena, ArenaMap25D):
             r_mask = float(self.config.restricted_assembly_radius_m) + 0.08
@@ -996,6 +1033,10 @@ class RMUC2027SentryEnv:
                 if isinstance(self._sentry_no_tunnels_no_bumpy_arena, ArenaMap25D):
                     self._team_sentry_no_tunnels_no_bumpy_nav_arena[team] = self._sentry_no_tunnels_no_bumpy_arena.with_restricted_circle(
                         ax, ay, r_mask
+                    )
+                if isinstance(self._sentry_no_stairs_no_bumpy_no_steep_arena, ArenaMap25D):
+                    self._team_sentry_no_stairs_no_bumpy_no_steep_nav_arena[team] = (
+                        self._sentry_no_stairs_no_bumpy_no_steep_arena.with_restricted_circle(ax, ay, r_mask)
                     )
         self.match_capability_profile: Optional[MatchCapabilityProfile] = None
         self.last_substep_hit_events: List[Dict[str, Any]] = []
@@ -1151,6 +1192,7 @@ class RMUC2027SentryEnv:
                 blue_archetype_override=self.config.npc_archetype_blue,
                 red_archetype_override=self.config.npc_archetype_red,
                 use_empirical_imca_split=self.config.enable_v10_empirical_profiles,
+                upgrade_blue_sentry_2027=self.config.enable_v11_upgraded_imca_sentry,
             )
             self.red_sentry_can_cross_steps = (
                 self.match_capability_profile.robot("red_sentry").terrain_mode == "stairs_only"
@@ -1277,6 +1319,11 @@ class RMUC2027SentryEnv:
         self._radar_wave_window_accum_s: float = 0.0
         self._radar_key_parse_schedule: Dict[str, List[float]] = {"blue": [], "red": []}
         self._observed_special_terrain: Dict[str, Dict[str, bool]] = {"blue": {}, "red": {}}
+        # V11 survival & opening invasion episode trackers
+        self._v11_low_hp_flagged: bool = False
+        self._v11_recovery_cd_until_s: float = -1e9
+        self._v11_opening_invasion_awarded: bool = False
+        self._v11_recent_ego_dmg_taken: float = 0.0
         if self.config.enable_radar_electromagnetic_wave:
             for t in ("blue", "red"):
                 tp = self.match_capability_profile.teams.get(t) if self.match_capability_profile is not None else None
@@ -2017,6 +2064,10 @@ class RMUC2027SentryEnv:
                 return self._team_heavy_nav_arena.get(robot.team, self._heavy_nav_arena)
             if robot.role == "sentry" and self.config.sentry_block_bumpy_road:
                 if mode == "tunnel_only":
+                    if robot.team == "blue" and self.config.sentry_block_steep_ramps_ge_20deg:
+                        return self._team_sentry_no_stairs_no_bumpy_no_steep_nav_arena.get(
+                            robot.team, self._sentry_no_stairs_no_bumpy_no_steep_arena
+                        )
                     return self._team_sentry_no_stairs_no_bumpy_nav_arena.get(
                         robot.team, self._sentry_no_stairs_no_bumpy_arena
                     )
@@ -2354,7 +2405,29 @@ class RMUC2027SentryEnv:
                     )
                 )
             )
-            if can_locate_enemy_he:
+            if self.config.enable_v11_tactical_actions and isinstance(self.arena, ArenaMap25D):
+                # V11: Opening (<35s) & aggressive invasion pocket directly below enemy Central Highland
+                # (pure 0.0m flat floor outside enemy fortress 20° ramp and R57 restricted zone, reachable
+                # in ~7-10s via tunnel with 1.5x cooling buff!). Also presses exposed enemy miner when nearby.
+                cy = 0.5 * (self.arena.y_min + self.arena.y_max)
+                invade_pt = (-5.45, cy) if team == "blue" else (5.45, cy)
+                if self.match_time_s <= 35.0:
+                    raw = invade_pt
+                elif (
+                    can_locate_enemy_he
+                    and (not self.is_in_restricted_zone(team, enemy_he.x, enemy_he.y))
+                    and (
+                        not (
+                            team == "blue"
+                            and self.config.sentry_block_steep_ramps_ge_20deg
+                            and self.arena.is_on_steep_ramp_ge_20deg(enemy_he.x, enemy_he.y)
+                        )
+                    )
+                ):
+                    raw = (enemy_he.x, enemy_he.y)
+                else:
+                    raw = invade_pt
+            elif can_locate_enemy_he:
                 if self.is_in_restricted_zone(team, enemy_he.x, enemy_he.y):
                     raw = _semantic_anchor(self.arena, "resource_pickup", other)
                 else:
@@ -2364,14 +2437,58 @@ class RMUC2027SentryEnv:
         elif act == TacticalAction.HOLD_TUNNEL_CHOKE:
             raw = _tunnel_guard_target(self.arena, team)
         elif act == TacticalAction.SUPPORT_ALLY:
-            ally_std = self.robots[f"{team}_standard"]
-            raw = (
-                (ally_std.x, ally_std.y)
-                if ally_std.alive
-                else _semantic_anchor(self.arena, "central_highland", team)
-            )
+            if self.config.enable_v11_tactical_actions:
+                # Dynamically support whichever alive ally infantry (standard or standard_2) is actively
+                # engaging / closer to enemy or central highland rather than hardcoding standard 1.
+                own_s = self.robots[f"{team}_sentry"]
+                candidates = [
+                    self.robots[rid]
+                    for rid in (f"{team}_standard", f"{team}_standard_2")
+                    if rid in self.robots and self.robots[rid].alive
+                ]
+                if candidates:
+                    def _ally_priority(a: RobotState) -> float:
+                        recent_fight = 1.0 if (self.match_time_s - a.last_damaged_time_s) <= 3.0 else 0.0
+                        d_center = math.hypot(a.x, a.y - 1.62)
+                        d_self = math.hypot(a.x - own_s.x, a.y - own_s.y)
+                        return 4.0 * recent_fight - 0.35 * d_center - 0.15 * d_self
+                    best_ally = max(candidates, key=_ally_priority)
+                    raw = (best_ally.x, best_ally.y)
+                else:
+                    raw = _semantic_anchor(self.arena, "central_highland", team)
+            else:
+                ally_std = self.robots[f"{team}_standard"]
+                raw = (
+                    (ally_std.x, ally_std.y)
+                    if ally_std.alive
+                    else _semantic_anchor(self.arena, "central_highland", team)
+                )
         elif act == TacticalAction.RETREAT_TO_SUPPLY:
-            raw = _semantic_anchor(self.arena, "supply", team)
+            if self.config.enable_v11_tactical_actions:
+                # V11 smart nearest-free-heal: prefer closer own Outpost heal pad (50% supply rate,
+                # half the travel distance) when own outpost is alive, owned, buff enabled, ammo >= 60,
+                # and no enemy is camping within 4.5m of own outpost; otherwise retreat to own Supply.
+                own_s = self.robots[f"{team}_sentry"]
+                ox, oy = _semantic_anchor(self.arena, "outpost", team)
+                sx, sy = _semantic_anchor(self.arena, "supply", team)
+                outpost_hp = self.blue_outpost_hp if team == "blue" else self.red_outpost_hp
+                outpost_ok = (
+                    outpost_hp > 0.0
+                    and self._is_base_shielded(team)
+                    and self.team_outpost_buff_disabled_s.get(team, 0.0) <= 0.0
+                    and own_s.ammo >= 60
+                    and math.hypot(own_s.x - ox, own_s.y - oy) + 1.5 < math.hypot(own_s.x - sx, own_s.y - sy)
+                )
+                if outpost_ok:
+                    enemy_near_outpost = any(
+                        er.alive and er.team == other and math.hypot(er.x - ox, er.y - oy) <= 4.5
+                        for er in self.robots.values()
+                    )
+                    raw = (sx, sy) if enemy_near_outpost else (ox, oy)
+                else:
+                    raw = (sx, sy)
+            else:
+                raw = _semantic_anchor(self.arena, "supply", team)
         elif act == TacticalAction.DEFEND_OUTPOST:
             raw = _semantic_anchor(self.arena, "outpost", team)
         else:
@@ -2461,7 +2578,10 @@ class RMUC2027SentryEnv:
             elif s_mode == "stairs_only":
                 snap_arena = self._sentry_no_tunnels_no_bumpy_arena if self.config.sentry_block_bumpy_road else self._sentry_no_tunnels_arena
             elif s_mode == "tunnel_only":
-                snap_arena = self._sentry_no_stairs_no_bumpy_arena if self.config.sentry_block_bumpy_road else self._sentry_no_stairs_arena
+                if team == "blue" and self.config.sentry_block_steep_ramps_ge_20deg:
+                    snap_arena = self._sentry_no_stairs_no_bumpy_no_steep_arena
+                else:
+                    snap_arena = self._sentry_no_stairs_no_bumpy_arena if self.config.sentry_block_bumpy_road else self._sentry_no_stairs_arena
             else:
                 snap_arena = self.arena
             snapped = _snap_to_navigable(snap_arena, cand_x, cand_y)
@@ -2482,10 +2602,14 @@ class RMUC2027SentryEnv:
                     val = env_ref.get_enemy_observation_v10()
                     super().__setitem__(key, val)
                     return val
+                if key == "enemy_obs_v11" and super().__getitem__(key) is None:
+                    val = env_ref.get_enemy_observation_v11()
+                    super().__setitem__(key, val)
+                    return val
                 return super().__getitem__(key)
 
             def get(self, key: str, default: Any = None) -> Any:
-                if key in ("enemy_obs", "enemy_obs_v10"):
+                if key in ("enemy_obs", "enemy_obs_v10", "enemy_obs_v11"):
                     return self[key]
                 return super().get(key, default)
 
@@ -2504,6 +2628,7 @@ class RMUC2027SentryEnv:
                 "position_owner": self.position_owner,
                 "enemy_obs": None,
                 "enemy_obs_v10": None,
+                "enemy_obs_v11": None,
             }
         )
 
@@ -2668,7 +2793,71 @@ class RMUC2027SentryEnv:
             # Direct Sentry duel shaping + symmetric team HP (zero free-drift from respawning NPCs)
             ego_dmg_taken = max(0.0, start_ego_hp - ego.hp)
             enemy_sentry_dmg = max(0.0, start_enemy_sentry_hp - enemy_sentry.hp)
-            if self.config.v9_aggressive_combat_reward:
+            if self.config.enable_v11_tactical_reward:
+                # V11 situational-awareness, survival-balanced, opening-aggression reward:
+                # 1) Removes Attack-posture damage bribe (no artificial lock into +25% vuln all match).
+                # 2) Nonlinear low-HP damage penalty: full-HP trades are cheap (-0.010/dmg),
+                #    low-HP reckless trading hurts up to -0.026/dmg.
+                # 3) Low-HP posture & closed-loop recovery shaping + opening (<35s / <20s) aggression bonus.
+                hp_frac_start = start_ego_hp / max(1.0, ego.max_hp)
+                hp_frac_end = ego.hp / max(1.0, ego.max_hp)
+                low_hp_risk = max(0.0, (0.45 - hp_frac_start) / 0.45)
+                dmg_taken_coef = 0.010 + 0.016 * low_hp_risk
+                self._v11_recent_ego_dmg_taken = 0.65 * self._v11_recent_ego_dmg_taken + ego_dmg_taken
+                reward = (
+                    0.018 * self._step_ego_direct_dmg
+                    + 2.5 * self._step_ego_direct_kills
+                    + 0.012 * enemy_sentry_dmg
+                    - dmg_taken_coef * ego_dmg_taken
+                    + 0.006 * dmg_dealt
+                    - 0.004 * dmg_taken
+                    + 0.14 * ctrl_delta
+                    + 0.12 * mining_delta
+                    - self._step_supply_camp_penalty
+                    - 0.012 * self._step_ego_def_turtle_s
+                )
+                if ego.alive:
+                    local_enemies_7m = sum(
+                        1
+                        for er in self.robots.values()
+                        if er.team == "red" and er.alive and math.hypot(er.x - ego.x, er.y - ego.y) <= 7.0
+                    )
+                    under_fire = (self.match_time_s - ego.last_damaged_time_s) <= 1.5
+                    # Penalize suicidally holding Attack (+25% vuln) while low-HP & under fire / outnumbered;
+                    # reward smart Defense (under fire) or Move (disengaging to heal).
+                    if hp_frac_end < 0.38 and (local_enemies_7m >= 2 or under_fire or hp_frac_end < 0.25):
+                        if ego.posture == SentryPosture.ATTACK:
+                            reward -= 0.045
+                        elif ego.posture == SentryPosture.DEFENSE and under_fire:
+                            reward += 0.020
+                        elif ego.posture == SentryPosture.MOVE and ego_act_id == int(TacticalAction.RETREAT_TO_SUPPLY):
+                            reward += 0.025
+                    # Track closed-loop survival recovery: dipped <35% HP -> survived & healed back >=75% HP
+                    if hp_frac_end < 0.35:
+                        self._v11_low_hp_flagged = True
+                    elif (
+                        self._v11_low_hp_flagged
+                        and hp_frac_end >= 0.75
+                        and self.match_time_s >= self._v11_recovery_cd_until_s
+                    ):
+                        reward += 1.8
+                        self._v11_low_hp_flagged = False
+                        self._v11_recovery_cd_until_s = self.match_time_s + 45.0
+                    # Opening high-tempo aggression (<35s): Central Highland contest or <20s enemy half
+                    # below-central invasion while healthy (hp >= 45%) with real combat impact.
+                    if self.match_time_s <= 35.0 and hp_frac_end >= 0.45:
+                        if ego.x <= -1.8 and self._step_ego_direct_dmg > 0.0:
+                            reward += 0.008 * self._step_ego_direct_dmg
+                            if (
+                                (not self._v11_opening_invasion_awarded)
+                                and self.match_time_s <= 22.0
+                                and ego.terrain_leap_cool_remaining_s > 0.0
+                            ):
+                                reward += 0.65
+                                self._v11_opening_invasion_awarded = True
+                else:
+                    self._v11_low_hp_flagged = False
+            elif self.config.v9_aggressive_combat_reward:
                 # Combat-forward shaping under §5.3.2 free respawn: actively trading, attacking,
                 # and securing kills is strongly positive while blind feeding stays negative.
                 reward = (
@@ -6280,8 +6469,106 @@ class RMUC2027SentryEnv:
             return np.concatenate([arr, sem_vec])
         return arr
 
+    def _build_observation_v11_for_team(
+        self, team: str, apply_noise: bool = True
+    ) -> np.ndarray:
+        """Build 100% real-robot compliant 156-dim base (+32 semantic = 188-dim) V11 situational observation.
+
+        Appends 12 compliant derived situational-awareness features (strictly computed from own state +
+        V10 compliant radar/LOS channels, zero new communication protocol fields) right after the 144-dim
+        V10 base vector and before the 32-dim SemanticQueue pair:
+          [144] local_ally_cnt_7m / 3.0
+          [145] local_enemy_cnt_7m / 4.0 (strictly visible via comms or local LOS)
+          [146] local_num_advantage = clip((local_allies + 1 - local_enemies) / 3.0, -1, 1)
+          [147] taking_focus_fire (1.0 if hit <=1.5s ago and >=2 local enemies or heavy recent DPS)
+          [148] hp_critical_urgency = max(0, (0.45 - hp_ratio) / 0.45)
+          [149] nearest_free_heal_dist / 20.0 (own outpost if alive/owned/buff-on else own supply)
+          [150] own_outpost_heal_available (1.0 if own outpost alive, shielded, buff enabled)
+          [151] attack_posture_degrade_margin = clip((180 - attack_cum_s) / 180, 0, 1)
+          [152] reinforced_move_rem / 15.0
+          [153] reinforced_attack_rem / 15.0
+          [154] reinforced_defense_rem / 15.0
+          [155] opening_invasion_window (1.0 if match_time_s <= 30.0 else 0.0)
+        """
+        v10_full = self._build_observation_v10_for_team(team, apply_noise=apply_noise)
+        if self.config.enable_semantic_queue:
+            base144 = v10_full[:144]
+            sem32 = v10_full[144:]
+        else:
+            base144 = v10_full
+            sem32 = None
+
+        ego = self.robots[f"{team}_sentry"]
+        enemy_team = "red" if team == "blue" else "blue"
+        has_comms = (not self.config.enable_comms_dropout) or self.team_has_radar_comms.get(team, True)
+
+        local_allies = 0
+        local_enemies = 0
+        if ego.alive:
+            for r in self.robots.values():
+                if not r.alive or r.robot_id == ego.robot_id:
+                    continue
+                d = math.hypot(r.x - ego.x, r.y - ego.y)
+                if d > 7.0:
+                    continue
+                if r.team == team:
+                    local_allies += 1
+                else:
+                    in_los = d <= self.config.sentry_target_range_m and self._has_sensor_vision(ego, r)
+                    if has_comms or in_los:
+                        local_enemies += 1
+
+        local_adv = max(-1.0, min(1.0, float(local_allies + 1 - local_enemies) / 3.0))
+        under_fire = (self.match_time_s - ego.last_damaged_time_s) <= 1.5
+        recent_heavy_dps = (team == "blue") and (self._v11_recent_ego_dmg_taken >= 45.0)
+        taking_focus_fire = 1.0 if (under_fire and (local_enemies >= 2 or recent_heavy_dps)) else 0.0
+        hp_ratio = ego.hp / max(1.0, ego.max_hp)
+        hp_crit = max(0.0, min(1.0, (0.45 - hp_ratio) / 0.45))
+
+        sx, sy = _semantic_anchor(self.arena, "supply", team)
+        ox, oy = _semantic_anchor(self.arena, "outpost", team)
+        outpost_hp = self.blue_outpost_hp if team == "blue" else self.red_outpost_hp
+        outpost_heal_ok = (
+            outpost_hp > 0.0
+            and self._is_base_shielded(team)
+            and self.team_outpost_buff_disabled_s.get(team, 0.0) <= 0.0
+        )
+        d_supply = math.hypot(ego.x - sx, ego.y - sy)
+        d_outpost = math.hypot(ego.x - ox, ego.y - oy)
+        nearest_heal_dist = min(d_supply, d_outpost) if outpost_heal_ok else d_supply
+
+        atk_cum_s = float(ego.posture_time_s.get(SentryPosture.ATTACK, 0.0))
+        atk_margin = max(0.0, min(1.0, (180.0 - atk_cum_s) / 180.0))
+        rm_rem = max(0.0, min(1.0, float(ego.reinforced_remaining_s.get(SentryPosture.MOVE, 0.0)) / 15.0))
+        ra_rem = max(0.0, min(1.0, float(ego.reinforced_remaining_s.get(SentryPosture.ATTACK, 0.0)) / 15.0))
+        rd_rem = max(0.0, min(1.0, float(ego.reinforced_remaining_s.get(SentryPosture.DEFENSE, 0.0)) / 15.0))
+        open_win = 1.0 if self.match_time_s <= 30.0 else 0.0
+
+        sit12 = np.asarray(
+            [
+                min(1.0, local_allies / 3.0),
+                min(1.0, local_enemies / 4.0),
+                local_adv,
+                taking_focus_fire,
+                hp_crit,
+                min(1.0, nearest_heal_dist / 20.0),
+                1.0 if outpost_heal_ok else 0.0,
+                atk_margin,
+                rm_rem,
+                ra_rem,
+                rd_rem,
+                open_win,
+            ],
+            dtype=np.float32,
+        )
+        if sem32 is not None:
+            return np.concatenate([base144, sit12, sem32])
+        return np.concatenate([base144, sit12])
+
     def _build_observation(self) -> np.ndarray:
-        """Build observation vector from blue_sentry's perspective (176-dim V10 if enabled, else legacy 99/131-dim)."""
+        """Build observation vector from blue_sentry's perspective (188-dim V11, 176-dim V10, or legacy 99/131-dim)."""
+        if self.config.use_v11_situational_obs:
+            return self._build_observation_v11_for_team("blue")
         if self.config.use_v10_compliant_obs:
             return self._build_observation_v10_for_team("blue")
         return self._build_observation_for_team("blue")
@@ -6293,3 +6580,7 @@ class RMUC2027SentryEnv:
     def get_enemy_observation_v10(self) -> np.ndarray:
         """Build mirrored V10 144/176-dim compliant observation vector from red_sentry's perspective."""
         return self._build_observation_v10_for_team("red")
+
+    def get_enemy_observation_v11(self) -> np.ndarray:
+        """Build mirrored V11 156/188-dim compliant situational observation vector from red_sentry's perspective."""
+        return self._build_observation_v11_for_team("red")

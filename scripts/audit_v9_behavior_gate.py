@@ -356,7 +356,8 @@ def run_audit_episode(
 
         def _red_cand_policy(state_view: Dict[str, Any]) -> Any:
             if cand_adapter.is_decoupled_v10:
-                g_id, p_id, (dx_n, dy_n) = cand_adapter.predict_v10_action(state_view["enemy_obs_v10"])
+                obs_key = "enemy_obs_v11" if cand_adapter.obs_dim == 188 else "enemy_obs_v10"
+                g_id, p_id, (dx_n, dy_n) = cand_adapter.predict_v10_action(state_view[obs_key])
                 return (g_id, p_id, dx_n, dy_n)
             act_id, (dx_n, dy_n) = cand_adapter.predict_action_and_offset(state_view["enemy_obs"])
             return act_id, dx_n, dy_n
@@ -1298,6 +1299,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Run Gate 2 audit under MatchConfig.v10_imca_selfplay() (auto-detects V10 decoupled or V9 hybrid model)",
     )
+    parser.add_argument(
+        "--v11",
+        action="store_true",
+        help="Run Gate 2 audit under MatchConfig.v11_imca_tactical() (188-dim situational decoupled model)",
+    )
     return parser
 
 
@@ -1327,7 +1333,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     # Load arena & models once to keep RSS <= 350 MiB.
     arena = load_default_arena()
-    if args.v10:
+    use_v10_or_v11 = bool(args.v10 or args.v11)
+    if args.v11:
+        config = MatchConfig.v11_imca_tactical(
+            domain_randomization=False,
+            radar_comms_probability=0.80,
+        )
+    elif args.v10:
         config = MatchConfig.v10_imca_selfplay(
             domain_randomization=False,
             radar_comms_probability=0.80,
@@ -1342,9 +1354,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         team="blue",
         arena=arena,
         config=config,
-        obs_dim=None if args.v10 else SEMANTIC_POLICY_OBS_DIM,
+        obs_dim=None if use_v10_or_v11 else SEMANTIC_POLICY_OBS_DIM,
     )
-    if args.v10 and not cand_adapter.is_decoupled_v10:
+    if args.v10 and not args.v11 and not cand_adapter.is_decoupled_v10:
         # Allow auditing a V9 model under V10 empirical rules by keeping legacy obs for Blue
         config = MatchConfig.v10_imca_selfplay(
             domain_randomization=False,
@@ -1405,9 +1417,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "quick": bool(args.quick),
         "base_seed": int(args.base_seed),
         "config_factory": (
-            "MatchConfig.v10_imca_selfplay(domain_randomization=False, radar_comms_probability=0.80)"
-            if args.v10
-            else "MatchConfig.v9_realistic(domain_randomization=False, radar_comms_probability=0.80)"
+            "MatchConfig.v11_imca_tactical(domain_randomization=False, radar_comms_probability=0.80)"
+            if args.v11
+            else (
+                "MatchConfig.v10_imca_selfplay(domain_randomization=False, radar_comms_probability=0.80)"
+                if args.v10
+                else "MatchConfig.v9_realistic(domain_randomization=False, radar_comms_probability=0.80)"
+            )
         ),
         "enable_assembly_restricted_zone": bool(config.enable_assembly_restricted_zone),
         "wall_time_s": round(wall_time_s, 3),
@@ -1415,7 +1431,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "current_rss_mib": round(curr_rss_mib, 2),
     }
 
-    report = aggregate_and_evaluate(episodes, meta=meta, v10_mode=bool(args.v10))
+    report = aggregate_and_evaluate(episodes, meta=meta, v10_mode=bool(args.v10 or args.v11))
     write_json_atomic(out_path, report)
     print(format_markdown_summary(report, out_path))
 

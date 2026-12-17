@@ -402,8 +402,11 @@ def run_v8_replay(
     title: Optional[str],
     v9_realistic: bool = False,
     v10_imca: bool = False,
+    v11_tactical: bool = False,
 ) -> Dict[str, Any]:
-    """Run one deterministic V8/V9/V10 realistic episode and collect all replay telemetry."""
+    """Run one deterministic V8/V9/V10/V11 realistic episode and collect all replay telemetry."""
+    if v11_tactical:
+        v10_imca = True
     if v10_imca:
         v9_realistic = True
     if comms_mode == "on":
@@ -414,7 +417,12 @@ def run_v8_replay(
         comms_prob = 0.80
 
     opp_fn, opp_label, opp_is_hybrid = build_opponent(opponent_spec, opp_label_override)
-    if v10_imca:
+    if v11_tactical:
+        cfg = MatchConfig.v11_imca_tactical(
+            domain_randomization=False,
+            radar_comms_probability=comms_prob,
+        )
+    elif v10_imca:
         cfg = MatchConfig.v10_imca_selfplay(
             domain_randomization=False,
             radar_comms_probability=comms_prob,
@@ -2347,6 +2355,11 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         action="store_true",
         help="Enable V10 IMCA-vs-Non-IMCA empirical calibration, radar info-wave & decoupled policy",
     )
+    parser.add_argument(
+        "--v11",
+        action="store_true",
+        help="Enable V11 IMCA (<20° slopes only, 188-dim situational obs, <20s invasion & survival reward)",
+    )
     return parser.parse_args(argv)
 
 
@@ -2362,8 +2375,9 @@ def main(argv: Optional[List[str]] = None) -> None:
         seed=args.seed,
         max_steps=args.max_steps,
         title=args.title,
-        v9_realistic=args.v9_realistic or args.v10,
-        v10_imca=args.v10,
+        v9_realistic=args.v9_realistic or args.v10 or args.v11,
+        v10_imca=args.v10 or args.v11,
+        v11_tactical=args.v11,
     )
     safe_title = payload["title"].replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
     safe_json = (
