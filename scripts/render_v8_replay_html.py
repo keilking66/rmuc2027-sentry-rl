@@ -772,6 +772,8 @@ def run_v8_replay(
             "obj": {
                 "bo": round(float(env.blue_outpost_hp), 1),
                 "ro": round(float(env.red_outpost_hp), 1),
+                "bo_own": str(env.position_owner.get("blue_outpost_pos") or "blue"),
+                "ro_own": str(env.position_owner.get("red_outpost_pos") or "red"),
                 "bb": round(float(env.blue_base_hp), 1),
                 "rb": round(float(env.red_base_hp), 1),
                 "bo_fc": bool(env.position_full_control.get("blue_outpost_pos", False)),
@@ -1697,15 +1699,17 @@ function drawMap(fi) {
     ctx.restore();
   }
 
-  // Outposts (HP + Full-Control Shield)
-  for (const [team, lbl, hp, fc, col] of [
-    ['blue', '蓝前哨', f.obj.bo, f.obj.bo_fc, '#4ea8ff'],
-    ['red', '红前哨', f.obj.ro, f.obj.ro_fc, '#ff6b6b'],
+  // Outposts (HP + Full-Control Shield; color & label follow actual rebuilt owner!)
+  for (const [team, hp, fc, own] of [
+    ['blue', f.obj.bo, f.obj.bo_fc, f.obj.bo_own || 'blue'],
+    ['red', f.obj.ro, f.obj.ro_fc, f.obj.ro_own || 'red'],
   ]) {
+    const col = own === 'blue' ? '#4ea8ff' : '#ff6b6b';
+    const lbl = (hp > 0 && own !== team) ? (own === 'red' ? '红占前哨' : '蓝占前哨') : (team === 'blue' ? '蓝前哨' : '红前哨');
     const [ox, oy] = toPx(GEO.outpost[team][0], GEO.outpost[team][1]);
     ctx.save();
     if (fc && hp > 0) {
-      ctx.strokeStyle = team === 'blue' ? 'rgba(103,232,249,0.9)' : 'rgba(255,150,150,0.9)';
+      ctx.strokeStyle = own === 'blue' ? 'rgba(103,232,249,0.9)' : 'rgba(255,150,150,0.9)';
       ctx.lineWidth = 2.5;
       ctx.beginPath(); ctx.arc(ox, oy, 18, 0, Math.PI * 2); ctx.stroke();
     }

@@ -567,6 +567,17 @@ class SquadNPCController:
             ((t - st.anchor_t) >= self.IDLE_ROTATE_S and (t - st.last_combat_or_capture_t) >= self.IDLE_ROTATE_S)
             or ((t - st.anchor_t) >= 16.0 and st.intent in ("contest_central", "flank_support", "escort_heavy"))
         )
+        # Smooth infantry micro-patrol rotation on central/escort spots (only once arrived at mid-field spot!)
+        if (
+            r.role == "standard"
+            and st.intent in ("contest_central", "escort_heavy")
+            and (t - st.anchor_t) >= 5.5
+            and (t - st.last_rotate_t) >= 5.5
+            and dist_to_goal <= 1.0
+        ):
+            st.candidate_idx = (st.candidate_idx + 1) % 12
+            st.last_rotate_t = t
+            st.anchor_t = t
         if (stalled or idle_too_long) and (t - st.last_rotate_t) >= 2.0:
             st.candidate_idx = (st.candidate_idx + 1) % 12
             st.last_rotate_t = t

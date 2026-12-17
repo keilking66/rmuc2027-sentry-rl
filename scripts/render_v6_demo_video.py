@@ -447,6 +447,8 @@ def render_demo(
                 "r_base": float(env.red_base_hp),
                 "b_outpost": float(env.blue_outpost_hp),
                 "r_outpost": float(env.red_outpost_hp),
+                "b_outpost_owner": str(env.position_owner.get("blue_outpost_pos") or "blue"),
+                "r_outpost_owner": str(env.position_owner.get("red_outpost_pos") or "red"),
                 "b_outpost_full": bool(env.position_full_control.get("blue_outpost_pos", False)),
                 "r_outpost_full": bool(env.position_full_control.get("red_outpost_pos", False)),
                 "b_rune_prog": float(env.rune_channel_progress_s["blue"]),
@@ -629,7 +631,7 @@ def render_demo(
             outcome = _decide_outcome(env)
             won_blue = outcome > 0
             if outcome > 0:
-                winner = "蓝方 V9 获胜" if v9_realistic else ("蓝方 V8 获胜" if v8_physics else "蓝方 V6 获胜")
+                winner = "蓝方 V10 获胜" if v10_imca else ("蓝方 V9 获胜" if v9_realistic else ("蓝方 V8 获胜" if v8_physics else "蓝方 V6 获胜"))
             elif outcome < 0:
                 winner = "红方获胜"
             else:
@@ -870,15 +872,21 @@ def render_demo(
             lbl_x = gx - 140 if gx > MAP_W - 170 else gx + 13
             mdraw.text((lbl_x, gy - 10), f"模型点位 ({fr['blue_goal'][0]:.1f},{fr['blue_goal'][1]:.1f})", fill=(92, 225, 184), font=f_small)
 
-        # Draw official CAD outposts, bases & fortresses on map
-        for t_op, op_lbl, op_hp, op_col in (
-            ("blue", "蓝前哨", fr["b_outpost"], (78, 168, 255)),
-            ("red", "红前哨", fr["r_outpost"], (255, 107, 107)),
+        # Draw official CAD outposts, bases & fortresses on map (color & label dynamically follow rebuilt owner!)
+        for t_op, op_hp, op_owner in (
+            ("blue", fr["b_outpost"], fr.get("b_outpost_owner", "blue")),
+            ("red", fr["r_outpost"], fr.get("r_outpost_owner", "red")),
         ):
             ox, oy = to_map_px(*_objective_physical_center(env.arena, "outpost", t_op))
             pts = [(ox, oy - 12), (ox + 11, oy), (ox, oy + 12), (ox - 11, oy)]
-            mdraw.polygon(pts, fill=op_col if op_hp > 0 else (75, 85, 95), outline=(240, 248, 255))
-            mdraw.text((ox - 20, oy + 14), f"{op_lbl} {op_hp:.0f}", fill=op_col if op_hp > 0 else (120, 130, 140), font=f_small)
+            is_rebuilt_enemy = op_hp > 0 and op_owner != t_op
+            eff_col = (78, 168, 255) if op_owner == "blue" else (255, 107, 107)
+            if is_rebuilt_enemy:
+                op_lbl = "红占前哨" if op_owner == "red" else "蓝占前哨"
+            else:
+                op_lbl = "蓝前哨" if t_op == "blue" else "红前哨"
+            mdraw.polygon(pts, fill=eff_col if op_hp > 0 else (75, 85, 95), outline=(240, 248, 255))
+            mdraw.text((ox - 24, oy + 14), f"{op_lbl} {op_hp:.0f}", fill=eff_col if op_hp > 0 else (120, 130, 140), font=f_small)
         if v8_physics:
             for t_b, b_lbl, b_hp, b_open, op_full, b_col in (
                 ("blue", "蓝基地", fr["b_base"], fr["b_base_open"], fr["b_outpost_full"], (78, 168, 255)),
@@ -1039,7 +1047,12 @@ def render_demo(
         BH = H - BY - 20
         # Left card: Model output & V8 economy/fortress HUD
         draw.rounded_rectangle([MAP_X, BY, MAP_X + 620, BY + BH], radius=12, fill=(22, 31, 42), outline=(44, 60, 76), width=2)
-        draw.text((MAP_X + 16, BY + 10), "下层 RL 模型实时输出（131维输入 → 混合点位输出）", fill=(92, 225, 184), font=f_h2)
+        draw.text(
+            (MAP_X + 16, BY + 10),
+            "下层 RL 模型实时输出（176维合规 → 解耦目标+姿态+偏移）" if v10_imca else "下层 RL 模型实时输出（131维输入 → 混合点位输出）",
+            fill=(92, 225, 184),
+            font=f_h2,
+        )
         act_cn = ACTION_ZH.get(fr["action_name"], fr["action_name"])
         dx_n, dy_n = fr["offset"]
         draw.text((MAP_X + 16, BY + 42), f"大方向动作：{act_cn} ({fr['action_name']})", fill=(235, 244, 252), font=f_body)
@@ -1160,7 +1173,7 @@ def render_demo(
 
         # Clean 2-column HP bar grid with compact V8/V9 ammo/phase/status tags
         bars_grid = [
-            ("蓝哨兵(V9)" if v9_realistic else ("蓝哨兵(V8)" if v8_physics else "蓝哨兵(V6)"), b_s["hp"], b_s["max_hp"], True, f"弹{b_s['ammo']}" if v8_physics else "", ammo_col),
+            ("蓝哨兵(V10)" if v10_imca else ("蓝哨兵(V9)" if v9_realistic else ("蓝哨兵(V8)" if v8_physics else "蓝哨兵(V6)")), b_s["hp"], b_s["max_hp"], True, f"弹{b_s['ammo']}" if v8_physics else "", ammo_col),
             ("红哨兵", r_s["hp"], r_s["max_hp"], False, f"弹{r_s['ammo']}" if v8_physics else "", ammo_col),
             ("蓝重装", b_he["hp"], b_he["max_hp"], True, _heavy_tag(b_he, fr["b_asm"]) if v8_physics else f"L{fr['b_asm']}", (255, 214, 102)),
             ("红重装", r_he["hp"], r_he["max_hp"], False, _heavy_tag(r_he, fr["r_asm"]) if v8_physics else f"L{fr['r_asm']}", (255, 214, 102)),
@@ -1168,8 +1181,22 @@ def render_demo(
             ("红1号步兵", r_st1["hp"], r_st1["max_hp"], False, f"弹{r_st1['ammo']}" if v8_physics else "", ammo_col),
             ("蓝2号步(符)", b_st2["hp"], b_st2["max_hp"], True, f"弹{b_st2['ammo']}" if v8_physics else "", ammo_col),
             ("红2号步(符)", r_st2["hp"], r_st2["max_hp"], False, f"弹{r_st2['ammo']}" if v8_physics else "", ammo_col),
-            ("蓝前哨站", fr["b_outpost"], 1000.0, True, "已毁" if fr["b_outpost"] <= 0 else "", (140, 150, 162)),
-            ("红前哨站", fr["r_outpost"], 1000.0, False, "已毁" if fr["r_outpost"] <= 0 else "", (140, 150, 162)),
+            (
+                "蓝前哨阵地",
+                fr["b_outpost"],
+                1000.0,
+                fr.get("b_outpost_owner", "blue") == "blue",
+                "已毁" if fr["b_outpost"] <= 0 else ("红方重建" if fr.get("b_outpost_owner", "blue") == "red" else ""),
+                (255, 107, 107) if (fr["b_outpost"] > 0 and fr.get("b_outpost_owner", "blue") == "red") else (140, 150, 162),
+            ),
+            (
+                "红前哨阵地",
+                fr["r_outpost"],
+                1000.0,
+                fr.get("r_outpost_owner", "red") == "blue",
+                "已毁" if fr["r_outpost"] <= 0 else ("蓝方重建" if fr.get("r_outpost_owner", "red") == "blue" else ""),
+                (78, 168, 255) if (fr["r_outpost"] > 0 and fr.get("r_outpost_owner", "red") == "blue") else (140, 150, 162),
+            ),
             ("蓝方基地", fr["b_base"], 10000.0, True, b_base_tag if v8_physics else "", b_base_tcol),
             ("红方基地", fr["r_base"], 10000.0, False, r_base_tag if v8_physics else "", r_base_tcol),
         ]

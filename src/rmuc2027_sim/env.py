@@ -3128,12 +3128,12 @@ class RMUC2027SentryEnv:
                 return (speed_m, cool_m, 0.01, 1.0)  # Table 5-28: 99% defense reduction
             return (speed_m, cool_m, 0.75 if degraded else 0.50, 1.0)  # 50% (25% degraded)
 
-        # MOVE posture
+        # MOVE posture (Table 5-28: normal 150W -> ~3.36 m/s; reinforced 200W -> ~3.72 m/s)
         cool_m = 1.0 / 3.0
         dmg_m = 1.25  # +25% vulnerability
         if reinforced:
-            return (1.35, cool_m, dmg_m, 1.0)
-        return (1.05 if degraded else 1.15, cool_m, dmg_m, 1.0)
+            return (1.24, cool_m, dmg_m, 1.0)
+        return (1.05 if degraded else 1.12, cool_m, dmg_m, 1.0)
 
     def _update_battlefield_control(self, dt: float) -> None:
         """RMUC 2027 V1.0.0 Battlefield Control Positions & Control Score."""
@@ -4359,7 +4359,12 @@ class RMUC2027SentryEnv:
             return
 
         # Infantry & Combat Heavy: spin when an enemy is within engagement threat range (<= 7.0m),
-        # and stop spinning once clear so robots transit at 100% chassis power.
+        # and stop spinning once clear (or while transiting through own fortress) so robots move at 100% power.
+        if r.role == "standard" and goal_d > 2.5 and self.config.enable_fortress_mechanics:
+            fx_s, fy_s = _build_arena_landmarks(self.arena)[r.team]["fortress"]
+            if (r.x - fx_s) ** 2 + (r.y - fy_s) ** 2 <= 3.24:
+                r.is_spinning = False
+                return
         if nearest_enemy_d <= 7.0:
             hp_ratio = r.hp / max(1.0, r.max_hp)
             if goal_d <= 2.5 and r.spin_tendency >= 0.30:
@@ -4997,7 +5002,14 @@ class RMUC2027SentryEnv:
                             bn = math.hypot(bx, by)
                             if bn > 1e-6:
                                 ux, uy = bx / bn, by / bn
-                    step_dist = min(dist, r.speed_mps * speed_mult * dt)
+                    target_speed = r.speed_mps * speed_mult
+                    if self.config.enable_capability_profiles and r.role == "sentry":
+                        # Realistic 20 kg sentry chassis acceleration limit (~4.5 m/s^2, ~0.82s 0->3.7m/s)
+                        cur_speed = math.hypot(r.vx, r.vy)
+                        eff_speed = min(target_speed, cur_speed + 4.5 * dt)
+                    else:
+                        eff_speed = target_speed
+                    step_dist = min(dist, eff_speed * dt)
                     nx = r.x + ux * step_dist
                     ny = r.y + uy * step_dist
                     if self.config.enable_robot_collision:
