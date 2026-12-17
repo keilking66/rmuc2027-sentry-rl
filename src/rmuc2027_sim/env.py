@@ -741,7 +741,7 @@ class MatchConfig:
             use_v11_situational_obs=True,
             enable_v11_tactical_actions=True,
             enable_v11_tactical_reward=True,
-            sentry_death_penalty=7.5,
+            sentry_death_penalty=12.0,
             terrain_leap_combat_bonus_per_dmg=0.006,
             semantic_low_hp_override_ratio=0.40,
         )
@@ -1829,6 +1829,8 @@ class RMUC2027SentryEnv:
                     TacticalAction.HOLD_TUNNEL_CHOKE,
                     TacticalAction.SWITCH_POSTURE_ATTACK,
                 }
+                if self.config.enable_v11_tactical_actions and self.match_time_s <= 25.0:
+                    aligned.add(TacticalAction.HARASS_ENEMY_MINER)
             else:
                 aligned = {
                     TacticalAction.CONTEST_CENTRAL_BUFF,
@@ -2709,6 +2711,7 @@ class RMUC2027SentryEnv:
         ego = self.robots["blue_sentry"]
         enemy_sentry = self.robots["red_sentry"]
         start_ego_hp = ego.hp
+        start_ego_xy = (ego.x, ego.y)
         start_enemy_sentry_hp = enemy_sentry.hp
         start_enemy_alive = {
             rid for rid, r in self.robots.items() if r.team == "red" and r.alive
@@ -2794,18 +2797,33 @@ class RMUC2027SentryEnv:
             ego_dmg_taken = max(0.0, start_ego_hp - ego.hp)
             enemy_sentry_dmg = max(0.0, start_enemy_sentry_hp - enemy_sentry.hp)
             if self.config.enable_v11_tactical_reward:
-                # V11 situational-awareness, survival-balanced, opening-aggression reward:
+                # V11.1 situational-awareness, survival-balanced, opening-aggression reward:
                 # 1) Removes Attack-posture damage bribe (no artificial lock into +25% vuln all match).
-                # 2) Nonlinear low-HP damage penalty: full-HP trades are cheap (-0.010/dmg),
-                #    low-HP reckless trading hurts up to -0.026/dmg.
-                # 3) Low-HP posture & closed-loop recovery shaping + opening (<35s / <20s) aggression bonus.
+                # 2) Nonlinear low-HP damage penalty & gated low-HP trading reward so reckless
+                #    suicide trading at <36% HP never out-pays disengaging to free heal.
+                # 3) Dense retreat-progress & posture shaping + closed-loop recovery (+2.0) +
+                #    opening (<22s) tunnel-buffed below-central invasion bonus.
                 hp_frac_start = start_ego_hp / max(1.0, ego.max_hp)
                 hp_frac_end = ego.hp / max(1.0, ego.max_hp)
                 low_hp_risk = max(0.0, (0.45 - hp_frac_start) / 0.45)
-                dmg_taken_coef = 0.010 + 0.016 * low_hp_risk
+                dmg_taken_coef = 0.010 + 0.022 * low_hp_risk
                 self._v11_recent_ego_dmg_taken = 0.65 * self._v11_recent_ego_dmg_taken + ego_dmg_taken
+
+                local_enemies_7m = sum(
+                    1
+                    for er in self.robots.values()
+                    if er.team == "red" and er.alive and math.hypot(er.x - ego.x, er.y - ego.y) <= 7.0
+                )
+                local_allies_7m = sum(
+                    1
+                    for ar in self.robots.values()
+                    if ar.team == "blue" and ar.alive and ar.robot_id != "blue_sentry" and math.hypot(ar.x - ego.x, ar.y - ego.y) <= 7.0
+                )
+                outnumbering = (local_allies_7m + 1) > local_enemies_7m
+                dmg_dealt_coef = 0.018 if (hp_frac_start >= 0.36 or outnumbering) else 0.005
+
                 reward = (
-                    0.018 * self._step_ego_direct_dmg
+                    dmg_dealt_coef * self._step_ego_direct_dmg
                     + 2.5 * self._step_ego_direct_kills
                     + 0.012 * enemy_sentry_dmg
                     - dmg_taken_coef * ego_dmg_taken
@@ -2817,22 +2835,40 @@ class RMUC2027SentryEnv:
                     - 0.012 * self._step_ego_def_turtle_s
                 )
                 if ego.alive:
-                    local_enemies_7m = sum(
-                        1
-                        for er in self.robots.values()
-                        if er.team == "red" and er.alive and math.hypot(er.x - ego.x, er.y - ego.y) <= 7.0
-                    )
                     under_fire = (self.match_time_s - ego.last_damaged_time_s) <= 1.5
-                    # Penalize suicidally holding Attack (+25% vuln) while low-HP & under fire / outnumbered;
-                    # reward smart Defense (under fire) or Move (disengaging to heal).
-                    if hp_frac_end < 0.38 and (local_enemies_7m >= 2 or under_fire or hp_frac_end < 0.25):
-                        if ego.posture == SentryPosture.ATTACK:
-                            reward -= 0.045
+                    # Compute nearest safe free-heal point (own outpost if alive/shielded/buff-on & ammo>=60 else supply)
+                    sx, sy = _semantic_anchor(self.arena, "supply", "blue")
+                    ox, oy = _semantic_anchor(self.arena, "outpost", "blue")
+                    outpost_ok = (
+                        self.blue_outpost_hp > 0.0
+                        and self._is_base_shielded("blue")
+                        and self.team_outpost_buff_disabled_s.get("blue", 0.0) <= 0.0
+                        and ego.ammo >= 60
+                    )
+                    hx, hy = (
+                        (ox, oy)
+                        if (outpost_ok and math.hypot(ego.x - ox, ego.y - oy) + 1.5 < math.hypot(ego.x - sx, ego.y - sy))
+                        else (sx, sy)
+                    )
+                    prev_hdist = math.hypot(start_ego_xy[0] - hx, start_ego_xy[1] - hy)
+                    cur_hdist = math.hypot(ego.x - hx, ego.y - hy)
+
+                    # Strong dense survival & retreat gradient when HP < 36%
+                    if hp_frac_end < 0.36:
+                        if ego.posture == SentryPosture.ATTACK and (under_fire or local_enemies_7m >= 1):
+                            reward -= 0.18
                         elif ego.posture == SentryPosture.DEFENSE and under_fire:
-                            reward += 0.020
-                        elif ego.posture == SentryPosture.MOVE and ego_act_id == int(TacticalAction.RETREAT_TO_SUPPLY):
-                            reward += 0.025
-                    # Track closed-loop survival recovery: dipped <35% HP -> survived & healed back >=75% HP
+                            reward += 0.06
+                        if ego_act_id == int(TacticalAction.RETREAT_TO_SUPPLY):
+                            if ego.posture in (SentryPosture.MOVE, SentryPosture.DEFENSE):
+                                reward += 0.10
+                            reward += 0.08 * max(-1.0, min(2.5, prev_hdist - cur_hdist))
+                        elif cur_hdist > 3.0 and (under_fire or local_enemies_7m >= 1):
+                            # Penalize ignoring retreat when critically low (<28%) and still fighting far from heal
+                            if hp_frac_end < 0.28:
+                                reward -= 0.12
+
+                    # Closed-loop survival recovery: dipped <35% HP -> survived & healed back >=75% HP
                     if hp_frac_end < 0.35:
                         self._v11_low_hp_flagged = True
                     elif (
@@ -2840,20 +2876,22 @@ class RMUC2027SentryEnv:
                         and hp_frac_end >= 0.75
                         and self.match_time_s >= self._v11_recovery_cd_until_s
                     ):
-                        reward += 1.8
+                        reward += 2.0
                         self._v11_low_hp_flagged = False
                         self._v11_recovery_cd_until_s = self.match_time_s + 45.0
-                    # Opening high-tempo aggression (<35s): Central Highland contest or <20s enemy half
-                    # below-central invasion while healthy (hp >= 45%) with real combat impact.
-                    if self.match_time_s <= 35.0 and hp_frac_end >= 0.45:
-                        if ego.x <= -1.8 and self._step_ego_direct_dmg > 0.0:
-                            reward += 0.008 * self._step_ego_direct_dmg
+
+                    # Opening high-tempo aggression (<25s): reward <20s tunnel-buffed invasion into
+                    # enemy half below Central Highland (x <= -1.5) while healthy (hp >= 55%).
+                    if self.match_time_s <= 25.0 and hp_frac_end >= 0.55:
+                        if ego.x <= -1.5:
+                            reward += 0.08 + 0.010 * self._step_ego_direct_dmg
                             if (
                                 (not self._v11_opening_invasion_awarded)
-                                and self.match_time_s <= 22.0
+                                and self.match_time_s <= 20.5
+                                and ego.x <= -2.5
                                 and ego.terrain_leap_cool_remaining_s > 0.0
                             ):
-                                reward += 0.65
+                                reward += 1.5
                                 self._v11_opening_invasion_awarded = True
                 else:
                     self._v11_low_hp_flagged = False

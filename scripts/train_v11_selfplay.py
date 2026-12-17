@@ -398,12 +398,13 @@ def evaluate_v11(
         + 26.0 * v10_wr
         + 26.0 * peer_wr
         + 20.0 * nc_wr
-        + 22.0 * avg_acc
+        + 20.0 * avg_acc
         + 0.10 * max(-100.0, min(140.0, avg_ctrl))
         + 3.0 * min(1.8, goal_ent)
         + 0.5 * float(goals_active)
-        + 4.0 * lowhp_safe_rate
-        - 3.0 * deaths_per_ep
+        + 10.0 * lowhp_safe_rate
+        + 4.0 * min(0.75, open_invade_rate)
+        - 4.5 * deaths_per_ep
         - 50.0 * (total_viol + total_steep_viol)
     )
     return {
@@ -441,6 +442,7 @@ def main() -> None:
     parser.add_argument("--ent-start", type=float, default=0.032)
     parser.add_argument("--ent-end", type=float, default=0.014)
     parser.add_argument("--seed", type=int, default=2027110)
+    parser.add_argument("--warm-start", type=str, default="", help="Optional V11 checkpoint (.pt) to warm-start from")
     parser.add_argument("--ts-name", type=str, default="sentry_policy_2027_v11_imca_tactical.ts.pt")
     args = parser.parse_args()
 
@@ -481,6 +483,12 @@ def main() -> None:
         posture_dim=V10_POSTURE_DIM,
         hidden=args.hidden,
     )
+    if args.warm_start:
+        ws_path = Path(args.warm_start).resolve()
+        ws_ckpt = torch.load(ws_path, map_location="cpu", weights_only=True)
+        ws_sd = ws_ckpt["model"] if isinstance(ws_ckpt, dict) and "model" in ws_ckpt else ws_ckpt
+        model.load_state_dict(ws_sd)
+        print(f"[V11 WARM-START] Loaded weights from {ws_path}", flush=True)
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr_start, eps=1e-5, weight_decay=1e-4)
 
     ctx = mp.get_context("fork")
