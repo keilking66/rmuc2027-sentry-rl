@@ -1,10 +1,39 @@
-# RMUC2027 哨兵当前交接入口（V9.2.5 官方 148 队雷达标定、我方步兵分配与 §5.8 胜负全对齐完成）
+# RMUC2027 哨兵当前交接入口（V10 IMCA 标定、雷达信息波/密钥反制、176 维合规观测与解耦自博弈完成）
 
-核对日期：2026-12-17 03:48（Asia/Shanghai）。项目：`/home/zwz666/rmuc2027_sentry_rl`（GitHub 公开仓库：`https://github.com/keilking66/rmuc2027-sentry-rl`）。
+核对日期：2026-12-17 14:00（Asia/Shanghai）。项目：`/home/zwz666/rmuc2027_sentry_rl`（GitHub 公开仓库：`https://github.com/keilking66/rmuc2027-sentry-rl`）。
 
-## ✅ 最新已完成阶段（V9.2.5 官方 148 队雷达四档 + 我方步兵 10/90 分配 + 前哨未破不冲堡垒 + 严格 §5.8 胜负顺位）
+## ✅ 最新已完成阶段（V10 架构升级：IMCA vs 非 IMCA 146 队实测标定 + §5.7.4 雷达电磁波 + 176 维真机合规观测 + 解耦动作头从零 PFSP 自博弈）
 
-### 1. 本轮核心变更（提交 `b67bbac` / `aa85bba` / 本轮收尾提交）
+### 1. 本轮核心升级（提交 `4a7d408` + 本轮交接提交）
+- **官方 RMUC 2026 IMCA vs 非 IMCA 146 队实测标定（`src/rmuc2027_sim/rmuc2026_empirical_data.py` & `capability_profile.py`）**：
+  - **我方（蓝方 IMCA）**：在五邑大学 IMCA 官方南部赛区与全国赛实测区间随机采样（`70%` 偏全国赛强态 + `30%` 分区赛波动，±8% 单局抖动）；升级版飞镖按 RMUC 2026 随机移动靶命中率区间（`0.22–0.38`，均值 `~0.30`）标定；锁定硬件约束不变（我方哨兵仅过洞禁起伏、我方步兵 `10%` 双过洞 / `90%` 一洞一台阶）。
+  - **敌方（红方）**：逐局从官方 **146 条非 IMCA 战队记录**做经验抽样（完整保留雷达标定/接码 `50%` 分布与相关性 `r=0.758`、大符、重装装配/吊射、飞镖分布），保留敌哨兵 `10%` 上台阶 / `10%` 起伏路 / `80%` 过洞。
+- **RMUC 2027 §5.7.4 雷达信息波与 3 级干扰波密钥反制（`src/rmuc2027_sim/env.py`）**：
+  - 双方开局干扰波均为 1 级，解析 6 位密钥最多升对方干扰难度至 3 级（`team_jam_difficulty`）；被压制方（`own_jam > enemy_jam`）雷达标记**不产生易伤、不累计双倍易伤**，且信息波在线率随干扰等级平滑下降（L1 `98%` / L2 `85%` / L3 `65%`）。
+- **100% 真机合规 176 维观测 + 解耦动作头（`env.py` & `deploy_adapter.py`）**：
+  - 观测扩充为 `144` 维基础 + `32` 维语义队列 = `176` 维：补齐双方 2 号步兵（全 7 台非本机地面车），加入 `radar_info_valid` 标志位及断联/无信息波整块归零掩码，剔除旧版敌方热量作弊通道，敌方地形能力改为因果观测记忆位；
+  - 动作空间解耦为 **战术目标头（8 选 1：`0..7`）+ 姿态头（攻/防/移 3 选 1）+ 连续偏移 `(dx, dy)`**（`DecoupledSemanticActorCritic`，`256×256 LayerNorm`）；**对外导航（Nav2 `goal_xy_m`）与电控（`posture`）接口协议零改动**，向后兼容加载旧 V9 模型。
+- **V10 从零 CPU-only PFSP 自博弈训练与验收（`scripts/train_v10_selfplay.py`，独立目录 `outputs/v10_imca_main/`，冻结 V8/V9 基线均未覆写）**：
+  - 训练：`1,600,512` 步（6 fork envs，0% GPU，`60m55s`，`438.0 sps`，动态 PFSP 混排脚本 + 冻结 V9 + 同代 V10 快照），最佳得分 **`best_score = 121.62`**（`scr=87.5%`, `v9=100%`, `peer=100%`, `nocomms=100%`, `ctrl=+88.4`, `viol=0`）；
+  - 导出：`outputs/v10_imca_main/best_model.pt`、`outputs/v10_imca_main/sentry_policy_2027_v10_imca_decoupled.ts.pt`（SHA-256 前缀 `8655f881c45b9046`）；`.pt` vs `.ts.pt` 100 步实测 **`0` 目标误差、`0` 姿态误差、`0.00e+00` 偏移误差**；
+  - **动作多样性显著改善（8 局 V10 vs V9.2.5，胜率 `6/8 = 75%`）**：彻底消除 V9 时代 `SWITCH_POSTURE_*` 绑架走位导致 `CONTEST_CENTRAL_BUFF / ESCORT_MINING_ROUTE / DEFEND_BASE` 全为 `0%` 的坍缩，现为 `CONTEST_CENTRAL_BUFF 54.0% / SUPPORT_ALLY 19.1% / ESCORT_MINING_ROUTE 15.3% / DEFEND_BASE 11.3% / DEFEND_OUTPOST 0.3%`，姿态头独立调度 `attack 87.5% / move 7.9% / defense 4.7%`；
+  - **`pytest -q`**：**235/235 passed**；
+  - **Gate 2 10 局审计（`outputs/v10_imca_main/v10_gate2_check.json`）**：**8/8 ALL PASS**（重装抖动 `0`、单趟 `145.3/161.3/199.1 s (n=18)`、无理守堡 `0.00 s`、空弹蹲吊射 `0.00 s`、前线无产出卡死率 **`0.00%`**、后半场存活 `73.4% (4.41/6), respawns=114`、飞镖致盲 `15 hits / 116.6 s`、禁区违规 `0`）。
+- **桌面当前保留的唯一最新 RMUC2027 仿真交付件（seed=`2033`，蓝 V10 IMCA 于 `04:28` 摧毁红 V9.2.5 非 IMCA `#139` 基地 `[T1·基地摧毁]` 获胜，`jam=3/3`, `parses=2/2`, `0` 违规，已抽帧核验并清理 `preview_frames/`）**：
+  - `/home/zwz666/桌面/RMUC2027_V10_IMCA解耦自博弈实战视频.mp4`
+  - `/home/zwz666/桌面/RMUC2027_V10_IMCA解耦自博弈实战回放.html`
+
+### 2. 已归档清理的过时桌面交付件（留痕）
+| 文件名 | 大小 | 修改时间 | SHA-256 (前 16 位) | 说明 |
+| :--- | ---: | :--- | :--- | :--- |
+| RMUC2027_V9_2_5_全规则最终版实战回放.html | 2616.2 KiB | 2026-12-17 03:44 | `baeb7cf081b2a266` | V9.2.5 旧版（已被 V10 取代并清理） |
+| RMUC2027_V9_2_5_全规则最终版实战视频.mp4 | 14630.0 KiB | 2026-12-17 03:46 | `f3313150c72db5fb` | V9.2.5 旧版（已被 V10 取代并清理） |
+
+---
+
+## 历史阶段：V9.2.5 官方 148 队雷达标定、我方步兵分配与 §5.8 胜负全对齐（2026-12-17）
+
+### 1. 本轮核心变更（提交 `b67bbac` / `aa85bba` / `de8bc24`）
 - **雷达四档标定（基于 RMUC 2026 官方开源 148 队 `robot_data.json`）**：按实测 `eaRadarMarkerTime` 与 `eaRadarParseSuccCnt` 分为 `offline (12%) / weak (38%) / mid (30%) / strong (20%)`，每队每局独立随机抽档驱动 5 Hz 识别率与双倍易伤响应概率/延迟。
 - **我方（蓝方）步兵地形分布锁定**：`10%` 两台均为 `tunnel_only`（两台仅过洞车），`90%` 一台 `tunnel_only` + 一台 `stairs_only`（过洞+上台阶，随机分给 1/2 号步兵）；敌方步兵保持 `5% all_terrain / 70% tunnel_only / 25% stairs_only`。
 - **步兵前哨未破不冲敌方堡垒**：在 `npc_controller.py` 中，敌方前哨站仍存活且未满 3 分钟时不再主动发起 `attack_enemy_fortress`（除非已占 ≥3 s），避免顶着 75% 易伤无意义单车送头；同步补齐重装近补给先补血、空弹护卫避开吊射点、步兵等待远程兑血不重复回补给、基地补弹环带物理半径 1.5 m 等细节修复。
