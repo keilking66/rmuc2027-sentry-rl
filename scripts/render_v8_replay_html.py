@@ -347,12 +347,17 @@ def _make_checkpoint_opponent(path: Path) -> Tuple[Callable[[Dict[str, Any]], An
             net_v12.load_state_dict(sd)
             net_v12.eval()
 
+            _prev_opp_goal: List[Optional[int]] = [None]
+
             @torch.inference_mode()
             def _v12_policy(state: Dict[str, Any]) -> Tuple[int, int, float, float, float]:
+                from rmuc2027_sim.env import apply_goal_logit_hysteresis
                 obs = np.asarray(state["enemy_obs_v12"], dtype=np.float32)
                 gl, pl, om, hl, _ = net_v12(torch.from_numpy(obs).unsqueeze(0))
+                g_id = apply_goal_logit_hysteresis(gl[0].cpu().numpy(), _prev_opp_goal[0], margin=0.30)
+                _prev_opp_goal[0] = g_id
                 return (
-                    int(torch.argmax(gl, dim=-1).item()),
+                    g_id,
                     int(torch.argmax(pl, dim=-1).item()),
                     float(torch.clamp(om[0, 0], -1.0, 1.0).item()),
                     float(torch.clamp(om[0, 1], -1.0, 1.0).item()),
@@ -909,12 +914,16 @@ def run_v8_replay(
     )
 
     ended = False
+    prev_v12_goal: Optional[int] = None
     for _ in range(max_steps):
         step_hits_acc.clear()
         step_events_acc.clear()
 
         if getattr(adapter, "is_v12_preheal", False):
-            act_id, posture_id, (dx_n, dy_n), h_req = adapter.predict_v12_action(obs)
+            act_id, posture_id, (dx_n, dy_n), h_req = adapter.predict_v12_action(
+                obs, prev_goal=prev_v12_goal, goal_hysteresis_margin=0.30
+            )
+            prev_v12_goal = act_id
             obs, _, term, trunc, info = env.step((act_id, posture_id, dx_n, dy_n, 1.0 if h_req else 0.0))
         elif adapter.is_decoupled_v10:
             act_id, posture_id, (dx_n, dy_n) = adapter.predict_v10_action(obs)

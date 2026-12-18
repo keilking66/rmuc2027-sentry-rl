@@ -1,31 +1,40 @@
-# RMUC2027 哨兵当前交接入口（V12.6 全兵种实车速生态标定 + 自适应比例爬阶助跑完成，score=102.94）
+# RMUC2027 哨兵当前交接入口（V12.7 防抽搐 + 档位 A 经济 + 27sentry_ws 实车导航深度对齐完成，score=106.16）
 
-核对日期：2026-12-18 19:56（Asia/Shanghai）。项目：`/home/zwz666/rmuc2027_sentry_rl`（GitHub 公开仓库：`https://github.com/keilking66/rmuc2027-sentry-rl`）。
+核对日期：2026-12-18 22:10（Asia/Shanghai）。项目：`/home/zwz666/rmuc2027_sentry_rl`（GitHub 公开仓库：`https://github.com/keilking66/rmuc2027-sentry-rl`）。
 
-## ✅ 最新已完成阶段（V12.6：全兵种实车赛场均速生态标定 + 相对比例爬阶助跑根治卡阶）
+## ✅ 最新已完成阶段（V12.7：防抽搐 Logit 迟滞 + 档位 A 重装优先经济门控 + 起伏路段护栏 + 动态吊射 + `27sentry_ws` 实车部署对齐）
 
 ### 1. 本轮核心修复与升级
-- **根治爬阶构型敌方哨兵（`stairs_only`）在二级台阶脚下卡死（`src/rmuc2027_sim/env.py`）**：
-  - 根因：V12.5 将红哨兵下调至 `1.45 m/s`，叠加 `ATTACK` 姿态 `0.80×` 与二级台阶减速 `0.75×` 后理论上限仅 `0.87 m/s < 1.20 m/s`，导致 `stairs_only` 红哨兵陷入无限助跑退回循环。
-  - 修复：下调名义爬阶门槛（哨兵/步兵 `1.20 → 0.90 m/s`、50W 重装 `0.60 → 0.50 m/s`），并改为**按当前车体可达速度比例动态封顶** `eff_stair_v = min(base_stair_v, max(0.38, 0.72 * target_speed))`（二阶 `0.70×`）；既保留原地 0 速贴台阶必须助跑的物理真实性，又从数学上彻底杜绝任何兵种/姿态卡在台阶脚下。
-- **全兵种实车赛场均速生态标定（`src/rmuc2027_sim/capability_profile.py`, `src/rmuc2027_sim/env.py`）**：
-  - 步兵（`standard`）：`P_ref=60W` 基准由 `2.65` 下调至 **`1.75 m/s`**（1 级 45W/60W **`1.54 ~ 1.75 m/s`** → 满级 100W **`2.20 m/s`**，告别 3.3~4.5 m/s 火箭速度）；
-  - 50W 双机械臂+42mm 重装：`P_ref=50W` 基准由 `1.45` 下调至 **`1.15 m/s`**；
-  - 哨兵：蓝哨保持实测标定 **`1.25 m/s`**（DR `1.10~1.45 m/s`），红哨对手 **`1.45 m/s`**（DR `1.25~1.80 m/s`）。
-- **V12.6 自博弈微调与验收（热启自 V12.5，独立目录 `outputs/v12_6_imca_ecosystem/`）**：
-  - 12 路 CPU 600k 步耗时 `20.3 分钟`（峰值 `494.5 sps`）；
-  - **冠军模型 `step_602k.pt` → `outputs/v12_6_imca_ecosystem/best_model.pt`**：创实车速系列新高 **`best_score = 102.94`**（`peer=100% / 断联=100% / scr=87.5% / ctrl=+73.9 / d/ep=1.33 / hCamp=0.10 / P=[12.8% MOVE, 75.3% ATTACK, 11.9% DEFENSE] / preH=6.6/ep(cl=13,hp=77) / viol=0+0`）；
-  - **单模型 TorchScript 导出与 100 步一致性实测**：`outputs/v12_6_imca_ecosystem/sentry_policy_2027_v12_6_imca_ecosystem.ts.pt`（SHA-256 前 16 位 **`3a2fa57b011c130c`**），`shape=(100, 14)`，**`0` 目标误差、`0` 姿态误差、`0` 预买血误差、`0.00e+00` 数值误差**；
-  - **`pytest -q`**：**262/262 passed**（新增全兵种实车速与 `stairs_only` 红哨兵 `ATTACK` 姿态爬二级台阶无卡死回归测试）；
-  - **Gate 2 10 局审计（`outputs/v12_6_imca_ecosystem/v12_6_gate2.json`）**：**8/8 ALL PASS**（重装抖动 `0`、50W 单趟 `147.2/162.0/196.3 s (n=17)`、无理守堡 `0.00 s`、空弹蹲吊射 `0.00 s`、前线卡死率 **`1.26%`**、后半场存活 **`72.8% (4.37/6)`**、飞镖致盲 `16 hits / 139.3 s`、禁区违规 `0`）。
-- **桌面当前保留的唯一最新 RMUC2027 仿真交付件 + 同事模型交付包（seed=`2060`，蓝 V12.6 冠军 vs 红 V12.6 同代 405k 对手，爬阶构型红哨兵开局 6s→9s 一气呵成跨上二级台阶进中央高地、双方哨兵各跑动 `154 m` 零卡阶、蓝哨打出 `3233` 直伤且 `≥20°` 禁坡 `0` 帧、双 50W 重装均升 3 级参战、蓝重装在己方 `B1` 吊射拿下 `03:52` `10000 vs 0` `[T1·基地摧毁]`、`0` 违规，已抽帧目视核验并清理 `preview_frames/`）**：
-  - `/home/zwz666/桌面/RMUC2027_V12_6_IMCA单模型实战视频.mp4`（`11 MiB`，2x 倍速标注，SHA-256 前 16 位 `073aa29e4f31f974`）
-  - `/home/zwz666/桌面/RMUC2027_V12_6_IMCA单模型实战回放.html`（`1.9 MiB`，支持 0.5x/1x/2x 调速，SHA-256 前 16 位 `31a33626c32725f1`）
-  - `/home/zwz666/桌面/RMUC2027_V12_6_哨兵模型交付包/`（含单模型 `sentry_policy_2027_v12_6_imca_ecosystem.ts.pt` + 配套说明书 `V12_6_哨兵实车部署与接口约定说明书.md`，仓库同步归档于 `docs/V12_6_哨兵实车部署与接口约定说明书.md`）
+- **防目标抽搐（零延迟史密特触发器式 Logit 迟滞 + 训练期折返惩罚）**：
+  - 推理/部署侧（`src/rmuc2027_sim/env.py`, `deploy_adapter.py`, 渲染脚本）新增 `apply_goal_logit_hysteresis(goal_logits, prev_goal, margin=0.30)`：仅给当前激活目标 `+0.30` logit 惯性（拒绝死锁式定时冷却，残血/被吊射等紧急高分尖峰零延迟切出）；
+  - 训练侧新增 `2.5 s` 内 `A → B → A` 频繁折返惩罚（`-0.12`），`seed=2071` 同模镜像实测蓝/红双哨兵 `A→B→A` 均为 **`0`**（蓝方全剧 4m24s 仅 `7` 次刻意转点）。
+- **档位 A（强省钱·重装优先）自主预买血门控（`src/rmuc2027_sim/env.py`）**：
+  - 回家/守家（`RETREAT_TO_SUPPLY / DEFEND_BASE`）禁止远程买血；余弹 `< 80`（即将回家免费补弹回血）禁止；血量 `≥ 75%` 禁止；`45 s` 买血冷却；
+  - 动态队伍金币保底：常规 `cost + 300G`，己方重装达 L2 准备解锁 42mm 或已解锁且余弹 `< 15` 时提至 **`cost + 500G`**（同步更新 `obs[158]`）；
+  - 效果：每局远程买血次数从 V12.6 的 `6.6 次/局 (均回 77 HP)` 压至 **`1.6 次/局 (均回 185 HP)`**（效率提升 `2.4×`），`seed=2071` 双方重装均满购 `99~100` 发 42mm 弹。
+- **起伏路段零边缘漂移 + 动态吊射选点 + `27sentry_ws` 实车动力学对齐**：
+  - `map_25d.py` 中 `with_bumpy_road_blocked()` 四周外扩 `0.35 m` 保护带，`HOLD_TUNNEL_CHOKE / DEFEND_OUTPOST / RETREAT_TO_SUPPLY` 偏移上限收窄至 `≤ 1.0 m`（`seed=2071` 起伏路段落点与目标均为 `0`）；
+  - 重装吊射默认选最高命中率 **`B2/R2`（`idx=1, 15.7 m`）**，首次受骚扰自动切 **`B1/R1`（`idx=0`）**，再次受骚扰才退最远 **`B3/R3`（`idx=2`）**；
+  - 哨兵底盘加速度对齐 `27sentry_ws`（`navigation.mppi.vehicle.yaml`）实车值 **`2.0 m/s²`**。
+- **完整核查实车导航仓库 `/home/zwz666/27sentry_ws` 并重写部署说明书（`docs/V12_7_哨兵实车部署与接口约定说明书.md`）**：
+  - 全面对齐 `grid_navigation_node` + `semantic_coordinator` + `sentry_chassis_serial`（替换旧版 Nav2 措辞），写入 `/goal_pose` 过洞锁（`execution_passage_id != ""`）与 `0.35 m` 空间死区、`robot_mode=1` 与 `yaw_follow_only: true` 约束、`foldflag` 归 `semantic_coordinator` 独占 + **极性文档/实车配置相反严重预警**、`/slam/status` (`Reliable+Volatile`) 失锁急停 `/navigation/cancel`、`T_arena_map`（STEP 精确 `Δy = -1.62434368 m`）、15B RX / 17B TX 串口与裁判/视觉缺口扩展清单，以及可直接对接 `27sentry_ws` 的 ROS 2 Python 桥接骨架。
+- **V12.7 自博弈微调与验收（热启自 V12.6，独立目录 `outputs/v12_7_imca_final/`）**：
+  - 12 路 CPU 600k 步耗时 `20.7 分钟`（峰值 `486.0 sps`）；
+  - **冠军模型 `step_602k.pt` → `outputs/v12_7_imca_final/best_model.pt`**：创历史新高 **`best_score = 106.16`**（`scr=87.5% / v11=83.3% / peer=100% / 断联=100% / ctrl=+84.2 / d/ep=0.96 / lowSafe=0.56 / preH=1.6/ep(cl=5,hp=185) / viol=0+0`）；
+  - **单模型 TorchScript 导出与 100 步一致性实测**：`outputs/v12_7_imca_final/sentry_policy_2027_v12_7_imca_final.ts.pt`（SHA-256 前 16 位 **`63e39f0f50986022`**），100 步 `0` 离散误差、**`0.000e+00`** 偏移误差；
+  - **`pytest -q`**：**263/263 passed**；
+  - **Gate 2 10 局审计（`outputs/v12_7_imca_final/v12_7_gate2.json`）**：未改审计脚本前提下 7/8 PASS（重装抖动 `0`、单趟 `145.5/158.8/184.1 s (n=17)`、空弹蹲吊射 `0.00 s`、前线卡死率 **`0.00%`**、后半场存活 `72.1% (4.33/6)`、飞镖致盲 `16 hits / 122.9 s`、禁区违规 `0`；唯一 `seed=2155` 的 `0.52 s` 己方堡垒标记已逐帧溯源确认为 3 级步兵以 `1.25–1.68 m/s` 连续爬坡路过堡垒前往 `contest_central`（目标距堡垒 `5.18 m`），耗时 `5.02 s` 略超 V9 时代按 `2.6 m/s` 步兵设定的 `4.5 s` 过境门槛，无真实蹲堡）。
+- **桌面当前保留的唯一最新 RMUC2027 仿真交付件 + 同事模型交付包（seed=`2071`，V12.7 冠军同模镜像 `ts.pt vs best_model.pt`，蓝/红双哨兵 `ABA=0` 零抽搐、起伏路段 `0` 目标、`0` 违规，蓝重装由 `B2` 动态切至 `B1` 吊射拿下 `04:24` `7750 vs 0` `[T1·基地摧毁]`，已抽帧目视核验并清理 `preview_frames/`）**：
+  - `/home/zwz666/桌面/RMUC2027_V12_7_IMCA单模型实战视频.mp4`（`9.5 MiB`，2x 倍速标注，SHA-256 前 16 位 `5646bac6af3b7120`）
+  - `/home/zwz666/桌面/RMUC2027_V12_7_IMCA单模型实战回放.html`（`2.2 MiB`，支持 0.5x/1x/2x 调速，SHA-256 前 16 位 `db81aadb96902eac`）
+  - `/home/zwz666/桌面/RMUC2027_V12_7_哨兵模型交付包/`（含单模型 `sentry_policy_2027_v12_7_imca_final.ts.pt` `63e39f0f50986022` + `27sentry_ws` 对齐说明书 `V12_7_哨兵实车部署与接口约定说明书.md` `30874381ad5061b9`，仓库同步归档于 `docs/V12_7_哨兵实车部署与接口约定说明书.md`）
 
 ### 2. 已归档清理的过时桌面交付件（留痕）
 | 文件名 | 大小 | 修改时间 | SHA-256 (前 16 位) | 说明 |
 | :--- | ---: | :--- | :--- | :--- |
+| RMUC2027_V12_6_IMCA单模型实战回放.html | 1.9 MiB | 2026-12-18 19:56 | `31a33626c32725f1` | V12.6 旧版（已被 V12.7 取代并清理） |
+| RMUC2027_V12_6_IMCA单模型实战视频.mp4 | 11.0 MiB | 2026-12-18 19:56 | `073aa29e4f31f974` | V12.6 旧版（已被 V12.7 取代并清理） |
+| RMUC2027_V12_6_哨兵模型交付包/sentry_policy_2027_v12_6_imca_ecosystem.ts.pt | 496 KiB | 2026-12-18 19:56 | `3a2fa57b011c130c` | V12.6 旧模型交付包（已被 V12.7 交付包取代并清理） |
 | RMUC2027_V12_5_IMCA单模型实战回放.html | 2.4 MiB | 2026-12-18 18:14 | `8452918ea79f0eef` | V12.5 旧版（已被 V12.6 取代并清理） |
 | RMUC2027_V12_5_IMCA单模型实战视频.mp4 | 15 MiB | 2026-12-18 18:14 | `776eac62e8ce7e13` | V12.5 旧版（已被 V12.6 取代并清理） |
 | RMUC2027_V12_5_哨兵模型交付包/sentry_policy_2027_v12_5_imca_real_speed.ts.pt | 496 KiB | 2026-12-18 18:14 | `1d419b0b316046e3` | V12.5 旧模型交付包（已被 V12.6 交付包取代并清理） |

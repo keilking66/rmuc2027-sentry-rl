@@ -521,7 +521,11 @@ class ArenaMap25D:
         xs_grid = self.x_min + (np.arange(self.cols) + 0.5) * self.resolution_m
         ys_grid = self.y_min + (np.arange(self.rows) + 0.5) * self.resolution_m
         for xmin, xmax, ymin, ymax in BUMPY_ROAD_BOUNDS:
-            mask = ((xs_grid >= xmin) & (xs_grid <= xmax))[None, :] & ((ys_grid >= ymin) & (ys_grid <= ymax))[:, None]
+            # V12.7: Add 0.35m safety pad around Bumpy Road so snapped Sentry goals stay well clear of the ridge lip
+            mask = (
+                ((xs_grid >= xmin - 0.35) & (xs_grid <= xmax + 0.35))[None, :]
+                & ((ys_grid >= ymin - 0.35) & (ys_grid <= ymax + 0.35))[:, None]
+            )
             new_nav |= mask
         view = ArenaMap25D(
             x_min=self.x_min,

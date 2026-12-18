@@ -1451,28 +1451,33 @@ class SquadNPCController:
                     st, "heavy_frontline", "strip_outpost_full_control", target_front, t + 3.0
                 )
 
-            # A2) Enemy base is vulnerable: select lob spot, relocating B1/B2 -> B3 (or B1<->B2 if flat_only) if pressured
-            spot_idx = int(getattr(env, "team_heavy_lob_spot_idx", {}).get(self.team, 0))
+            # A2) Enemy base is vulnerable: V12.7 dynamic lobbing spot progression:
+            # Start at highest-accuracy B2/R2 (idx=1); on 1st harassment switch to alternate high-accuracy
+            # B1/R1 (idx=0); only fall back to safest/farthest B3/R3 (idx=2) after repeated (>=2) harassments!
+            spot_idx = int(getattr(env, "team_heavy_lob_spot_idx", {}).get(self.team, 1))
             if not can_climb_b3 and spot_idx >= 2:
-                spot_idx = 0
-                env.team_heavy_lob_spot_idx[self.team] = 0
+                spot_idx = 1
+                env.team_heavy_lob_spot_idx[self.team] = 1
             if spot_idx in (0, 1):
                 pressured = (hp_ratio < 0.65) or (
                     hp_ratio < 0.80 and any((ex - he.x) ** 2 + (ey - he.y) ** 2 <= 30.25 for _, ex, ey in known_enemies)
                 )
-                if pressured:
-                    if can_climb_b3:
+                harass_last = float(getattr(env, "team_heavy_lob_harass_last_t", {}).get(self.team, -1e9))
+                if pressured and (t - harass_last) >= 8.0 and t >= st.commit_until_s:
+                    harass_cnt = int(getattr(env, "team_heavy_lob_harass_count", {}).get(self.team, 0)) + 1
+                    if hasattr(env, "team_heavy_lob_harass_count"):
+                        env.team_heavy_lob_harass_count[self.team] = harass_cnt
+                        env.team_heavy_lob_harass_last_t[self.team] = t
+                    if harass_cnt >= 2 and can_climb_b3:
                         spot_idx = 2
                         env.team_heavy_lob_spot_idx[self.team] = 2
-                    elif t >= st.commit_until_s:
-                        # Flat-only Heavy cannot climb B3/R3: only switch between B1/B2 once commit expires
-                        # and only if the alternate spot is genuinely farther from known enemies (no A->B->A ping-pong).
+                    else:
                         alt_idx = 1 - spot_idx
                         cur_xy = spots[spot_idx]
                         alt_xy = spots[alt_idx]
                         d_cur = min((math.hypot(ex - cur_xy[0], ey - cur_xy[1]) for _, ex, ey in known_enemies), default=99.0)
                         d_alt = min((math.hypot(ex - alt_xy[0], ey - alt_xy[1]) for _, ex, ey in known_enemies), default=99.0)
-                        if d_alt > d_cur + 2.0:
+                        if d_alt >= d_cur - 0.5 or harass_cnt == 1:
                             spot_idx = alt_idx
                             env.team_heavy_lob_spot_idx[self.team] = alt_idx
 

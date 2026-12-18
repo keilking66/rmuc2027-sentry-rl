@@ -395,6 +395,24 @@ class SentryPosture(IntEnum):
     DEFENSE = 2
 
 
+def apply_goal_logit_hysteresis(
+    goal_logits: np.ndarray,
+    prev_goal: Optional[int],
+    margin: float = 0.30,
+) -> int:
+    """Schmitt-trigger logit hysteresis for tactical goal selection (zero latency on urgent spikes, zero tie jitter).
+
+    Keeps `prev_goal` unless the best alternative beats `goal_logits[prev_goal]` by at least `margin`.
+    """
+    arr = np.asarray(goal_logits, dtype=np.float32).reshape(-1)
+    best = int(np.argmax(arr))
+    if prev_goal is None or not (0 <= int(prev_goal) < arr.size) or best == int(prev_goal):
+        return best
+    if float(arr[best]) >= float(arr[int(prev_goal)]) + float(margin):
+        return best
+    return int(prev_goal)
+
+
 class TacticalAction(IntEnum):
     """High-level 2 Hz discrete tactical + posture actions for the sentry."""
 
@@ -938,8 +956,9 @@ class RobotState:
     # §5.1.1 / §5.4.2: 42mm firing & death timestamps for 42mm damage shielding
     last_42mm_fire_time_s: float = -1e9
     death_time_s: float = -1e9
-    # §5.3.1 / §5.3.2: Pending remote HP exchange (6s delay) & cumulative buyback count
+    # §5.3.1 / §5.3.2: Pending remote HP exchange (6s delay), last order timestamp & cumulative buyback count
     pending_remote_heal_eta_s: float = -1.0
+    last_remote_heal_order_t: float = -1e9
     buyback_count: int = 0
     # §5.7.4: Radar marking progress P in [0, 150] (preserved on respawn) & step increment x (reset on respawn)
     radar_mark_p: float = 0.0
@@ -1142,7 +1161,10 @@ class RMUC2027SentryEnv:
         self.rune_activated: Dict[str, bool] = {"blue": False, "red": False}
         self.rune_buff_remaining_s: Dict[str, float] = {"blue": 0.0, "red": 0.0}
         self.team_heavy_lob_enabled: Dict[str, bool] = {"blue": False, "red": False}
-        self.team_heavy_lob_spot_idx: Dict[str, int] = {"blue": 0, "red": 0}
+        self.team_heavy_lob_spot_idx: Dict[str, int] = {"blue": 1, "red": 1}
+        self.team_heavy_lob_harass_count: Dict[str, int] = {"blue": 0, "red": 0}
+        self.team_heavy_lob_harass_last_t: Dict[str, float] = {"blue": -1e9, "red": -1e9}
+        self._ego_goal_history: List[Tuple[float, int]] = []
         self.team_has_radar_comms: Dict[str, bool] = {"blue": True, "red": True}
         self.base_armor_open: Dict[str, bool] = {"blue": False, "red": False}
         self.fortress_attack_progress_s: Dict[str, float] = {"blue": 0.0, "red": 0.0}
@@ -1303,6 +1325,9 @@ class RMUC2027SentryEnv:
         if self.config.blue_heavy_no_deep_push and self.config.enable_heavy_base_lob:
             self.team_heavy_lob_enabled["blue"] = True
         self.team_heavy_lob_spot_idx = {}
+        self.team_heavy_lob_harass_count = {"blue": 0, "red": 0}
+        self.team_heavy_lob_harass_last_t = {"blue": -1e9, "red": -1e9}
+        self._ego_goal_history = []
         for t in ("blue", "red"):
             can_climb_b3 = True
             if self.match_capability_profile is not None:
@@ -1310,7 +1335,12 @@ class RMUC2027SentryEnv:
                     self.match_capability_profile.robot(f"{t}_hero_engineer").post_barrel_terrain_mode
                     != "flat_only"
                 )
-            self.team_heavy_lob_spot_idx[t] = int(lob_rng.integers(0, 3 if can_climb_b3 else 2))
+            if self.config.enable_v12_preheal_action:
+                # V12.7: Default to highest-accuracy lobbing spot B2/R2 (idx=1, 15.7m, ~76-82%);
+                # dynamically switch B2 -> B1 -> B3 only if harassed by enemies!
+                self.team_heavy_lob_spot_idx[t] = 1
+            else:
+                self.team_heavy_lob_spot_idx[t] = int(lob_rng.integers(0, 3 if can_climb_b3 else 2))
         comms_rng = np.random.default_rng(np.random.SeedSequence([self._base_seed, 9227]))
         self.team_has_radar_comms = {
             "blue": bool((not self.config.enable_comms_dropout) or (comms_rng.random() < self.config.radar_comms_probability)),
@@ -2857,6 +2887,13 @@ class RMUC2027SentryEnv:
                 eff_dx_n = min(eff_dx_n, 0.25)
                 eff_dy_n = min(eff_dy_n, 0.35)
             max_m = max(0.0, float(self.config.semantic_offset_max_m))
+            if self.config.enable_v11_tactical_actions and act in (
+                TacticalAction.HOLD_TUNNEL_CHOKE,
+                TacticalAction.DEFEND_OUTPOST,
+                TacticalAction.RETREAT_TO_SUPPLY,
+            ):
+                # V12.7: Prevent saturated (+1,+1) offsets on Tunnel/Outpost/Supply from drifting to Bumpy Road edge
+                max_m = min(max_m, 1.00)
             if self.config.enable_v11_tactical_actions and act == TacticalAction.HARASS_ENEMY_MINER:
                 other_team = "red" if team == "blue" else "blue"
                 ehe = self.robots.get(f"{other_team}_hero_engineer")
@@ -2939,12 +2976,25 @@ class RMUC2027SentryEnv:
             return math.isfinite(val) and (val > 0.5)
         return False
 
+    def _v12_remote_heal_gold_reserve(self, team: str) -> float:
+        """V12.7 Tier-A dynamic gold reserve: 300G normally, 500G when own Heavy needs 42mm ammo/unlock."""
+        own_he = self.robots.get(f"{team}_hero_engineer")
+        heavy_needs_42_gold = (
+            own_he is not None
+            and (
+                (own_he.phase == HeroEngineerPhase.MINING and own_he.assembly_level >= 2)
+                or (own_he.launcher_unlocked and own_he.ammo < 15)
+            )
+        )
+        return 500.0 if heavy_needs_42_gold else 300.0
+
     def _try_sentry_v12_preheal(self, team: str, requested: bool) -> bool:
         """Simulated onboard电控/裁判系统 gate for V12 single-model autonomous Pre-Heal (0x0120) request.
 
         The RL model outputs a pure tactical intent `request_remote_heal`; the execution layer enforces
-        official RMUC 2027 §5.3.1 legality (alive, not weakened, not returning to free supply, not in
-        supply, strict 6s OOC, no heal already in flight, and reserving 180 Gold for infantry ammo).
+        official RMUC 2027 §5.3.1 legality + V12.7 Tier-A economy protection (alive, not weakened, not
+        returning to free supply / defending base, ammo >= 80, HP < 75%, strict 6s OOC, 45s cooldown,
+        no heal already in flight, and dynamic 300G/500G gold reserve protecting Heavy 42mm ammo).
         """
         if not requested or not self.config.enable_v12_preheal_action or not self.config.enable_gold_economy:
             return False
@@ -2961,12 +3011,25 @@ class RMUC2027SentryEnv:
         if (sentry.x - sx) ** 2 + (sentry.y - sy) ** 2 <= 9.0:
             return False
         last_act = self._last_ego_action if team == "blue" else self._last_opp_action
-        if last_act == int(TacticalAction.RETREAT_TO_SUPPLY):
+        # V12.7 Tier-A economy-protective remote-heal gate:
+        # 1) Never waste Gold when already heading home / defending base, or when ammo < 80 (about to reload at free Supply)
+        # 2) Never waste Gold when already healthy (HP >= 75%)
+        # 3) Enforce 45s cooldown between remote-heal orders
+        # 4) Dynamic team gold reserve: 300G normally, 500G when own Heavy is L2/L3 preparing or needing 42mm ammo!
+        if last_act in (int(TacticalAction.RETREAT_TO_SUPPLY), int(TacticalAction.DEFEND_BASE)):
+            return False
+        if sentry.ammo < 80:
+            return False
+        if (sentry.hp / max(1.0, sentry.max_hp)) >= 0.75:
+            return False
+        if (self.match_time_s - float(sentry.last_remote_heal_order_t)) < 45.0:
             return False
         cost = self.remote_heal_cost()
-        if self.team_gold.get(team, 0.0) < cost + 180.0:
+        reserve_gold = self._v12_remote_heal_gold_reserve(team)
+        if self.team_gold.get(team, 0.0) < cost + reserve_gold:
             return False
         if self.try_remote_heal(sentry):
+            sentry.last_remote_heal_order_t = self.match_time_s
             if team == "blue":
                 self._step_ego_preheal_ordered_cost += cost
                 self._episode_ego_preheal_orders += 1
@@ -3047,6 +3110,21 @@ class RMUC2027SentryEnv:
 
         ego_act_id, ego_dx, ego_dy, ego_posture = self._parse_action_full(action)
         ego_preheal_req = self._extract_preheal_request(action)
+        # V12.7 Track A->B->A goal thrashing within 2.5s (penalizes jitter, NOT genuine one-way A->B switches)
+        ego_goal_thrashed = False
+        if self.config.enable_v11_tactical_reward and self._ego_goal_history:
+            prev_t, prev_g = self._ego_goal_history[-1]
+            if ego_act_id != prev_g:
+                # Check if we just bounced back to a goal seen within the last 2.5s
+                for ht, hg in reversed(self._ego_goal_history[:-1]):
+                    if (self.match_time_s - ht) > 2.5:
+                        break
+                    if hg == ego_act_id:
+                        ego_goal_thrashed = True
+                        break
+        self._ego_goal_history.append((float(self.match_time_s), int(ego_act_id)))
+        if len(self._ego_goal_history) > 10:
+            self._ego_goal_history = self._ego_goal_history[-10:]
         self._last_ego_action = ego_act_id
         self._last_ego_offset = (ego_dx, ego_dy)
         self._last_ego_posture = ego_posture
@@ -3429,6 +3507,8 @@ class RMUC2027SentryEnv:
                     # -0.45, effective non-overflow heal pays +0.011/HP (up to +2.64), and mid-combat clutch >=100 HP
                     # pays an extra +0.80. Prevents spamming preH=1 while rewarding true predictive pre-heals!
                     if self.config.enable_v12_preheal_action:
+                        if ego_goal_thrashed:
+                            reward -= 0.12
                         if self._step_ego_preheal_ordered_cost > 0.0:
                             reward -= 0.20
                         if self._step_ego_preheal_landed:
@@ -5084,16 +5164,21 @@ class RMUC2027SentryEnv:
                     if not self.is_in_restricted_zone(team, *cand):
                         return cand
                 return _semantic_anchor(self.arena, "central_highland", team)
-            # Enemy base is vulnerable -> relocate to R3/B3 (制高点) if pressured at R1/R2 and stair-capable
+            # Enemy base is vulnerable -> V12.7 dynamic lob spot: start at highest-accuracy B2/R2 (idx=1);
+            # switch B2 -> B1 (idx=0) on 1st harassment, fall back to farthest B3/R3 (idx=2) after >=2 harassments.
             can_climb_b3 = getattr(he, "post_barrel_terrain_mode", "stairs_only") != "flat_only"
-            spot_idx = self.team_heavy_lob_spot_idx.get(team, 0)
+            spot_idx = self.team_heavy_lob_spot_idx.get(team, 1)
             if not can_climb_b3 and spot_idx >= 2:
-                spot_idx = 0
-                self.team_heavy_lob_spot_idx[team] = 0
-            if spot_idx in (0, 1) and he.hp < 0.65 * he.max_hp:
-                if can_climb_b3:
+                spot_idx = 1
+                self.team_heavy_lob_spot_idx[team] = 1
+            if spot_idx in (0, 1) and he.hp < 0.65 * he.max_hp and (self.match_time_s - self.team_heavy_lob_harass_last_t.get(team, -1e9)) >= 8.0:
+                self.team_heavy_lob_harass_count[team] = self.team_heavy_lob_harass_count.get(team, 0) + 1
+                self.team_heavy_lob_harass_last_t[team] = self.match_time_s
+                if self.team_heavy_lob_harass_count[team] >= 2 and can_climb_b3:
                     spot_idx = 2
-                    self.team_heavy_lob_spot_idx[team] = 2
+                else:
+                    spot_idx = 1 - spot_idx
+                self.team_heavy_lob_spot_idx[team] = spot_idx
             spots = _heavy_lob_spots(self.arena, team)
             return spots[spot_idx % len(spots)]
 
@@ -6010,9 +6095,10 @@ class RMUC2027SentryEnv:
                                 ux, uy = bx / bn, by / bn
                     target_speed = r.speed_mps * speed_mult
                     if self.config.enable_capability_profiles and r.role == "sentry":
-                        # Realistic 20 kg sentry chassis acceleration limit (~4.5 m/s^2, ~0.82s 0->3.7m/s)
+                        # V12.7: Align real Sentry chassis acceleration to 27sentry_ws measured 2.0 m/s^2 (vs legacy 4.5)
+                        s_acc = 2.0 if self.config.enable_v12_preheal_action else 4.5
                         cur_speed = math.hypot(r.vx, r.vy)
-                        eff_speed = min(target_speed, cur_speed + 4.5 * dt)
+                        eff_speed = min(target_speed, cur_speed + s_acc * dt)
                     elif self.config.enable_strict_stair_physics:
                         # Realistic RMUC chassis acceleration (~8.5 m/s^2) so standstill robots still need run-up to climb stairs
                         cur_speed = math.hypot(r.vx, r.vy)
@@ -7844,7 +7930,9 @@ class RMUC2027SentryEnv:
             1.0
             if (
                 self.config.enable_gold_economy
-                and self.team_gold.get(team, 0.0) >= self.remote_heal_cost() + 180.0
+                and ego.ammo >= 80
+                and (self.match_time_s - float(ego.last_remote_heal_order_t)) >= 45.0
+                and self.team_gold.get(team, 0.0) >= self.remote_heal_cost() + self._v12_remote_heal_gold_reserve(team)
             )
             else 0.0
         )

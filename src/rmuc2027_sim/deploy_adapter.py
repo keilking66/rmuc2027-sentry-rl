@@ -853,15 +853,31 @@ class SentryPolicyAdapter:
         return float(cx), float(cy), True
 
     @torch.inference_mode()
-    def predict_v12_action(self, obs: Any) -> Tuple[int, int, Tuple[float, float], bool]:
-        """Run deterministic CPU inference for a V12 Pre-Heal model -> (goal_id, posture_id, (dx, dy), pre_heal)."""
+    def predict_v12_action(
+        self,
+        obs: Any,
+        prev_goal: Optional[int] = None,
+        goal_hysteresis_margin: float = 0.0,
+    ) -> Tuple[int, int, Tuple[float, float], bool]:
+        """Run deterministic CPU inference for a V12 Pre-Heal model -> (goal_id, posture_id, (dx, dy), pre_heal).
+
+        When `goal_hysteresis_margin > 0.0` and `prev_goal` is given, applies Schmitt-trigger logit hysteresis
+        (keeps `prev_goal` unless best alternative exceeds `goal_logits[prev_goal]` by >= margin).
+        """
+        from .env import apply_goal_logit_hysteresis
+
         arr = self.validate_obs(obs)
         t = torch.from_numpy(arr).unsqueeze(0)
         out = self.model(t)
         if isinstance(out, tuple) and len(out) == 5:
             goal_logits, posture_logits, offset_mean, heal_logit, _ = out
+            g_id = (
+                apply_goal_logit_hysteresis(goal_logits[0].cpu().numpy(), prev_goal, goal_hysteresis_margin)
+                if goal_hysteresis_margin > 0.0 and prev_goal is not None
+                else int(torch.argmax(goal_logits, dim=-1).item())
+            )
             return (
-                int(torch.argmax(goal_logits, dim=-1).item()),
+                g_id,
                 int(torch.argmax(posture_logits, dim=-1).item()),
                 (float(offset_mean[0, 0].item()), float(offset_mean[0, 1].item())),
                 bool(float(heal_logit[0].item()) > 0.0),
@@ -872,8 +888,13 @@ class SentryPolicyAdapter:
             dx_n = float(out[0, V10_GOAL_DIM + V10_POSTURE_DIM].item())
             dy_n = float(out[0, V10_GOAL_DIM + V10_POSTURE_DIM + 1].item())
             heal_logit = float(out[0, V10_GOAL_DIM + V10_POSTURE_DIM + 2].item())
+            g_id = (
+                apply_goal_logit_hysteresis(goal_logits[0].cpu().numpy(), prev_goal, goal_hysteresis_margin)
+                if goal_hysteresis_margin > 0.0 and prev_goal is not None
+                else int(torch.argmax(goal_logits, dim=-1).item())
+            )
             return (
-                int(torch.argmax(goal_logits, dim=-1).item()),
+                g_id,
                 int(torch.argmax(posture_logits, dim=-1).item()),
                 (dx_n, dy_n),
                 bool(heal_logit > 0.0),

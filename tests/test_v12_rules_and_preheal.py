@@ -180,11 +180,11 @@ def test_v12_single_model_preheal_export_parity_and_clutch_delivery(tmp_path: Pa
         assert float((o1 - ts_out[:, 11:13]).abs().max()) < 1e-6
         assert float((h1 - ts_out[:, 13]).abs().max()) < 1e-6
 
-    # 2) Pre-Heal while OOC at full HP -> take combat damage during 6s flight -> +240 HP lands mid-combat!
+    # 2) Pre-Heal while OOC below 75% HP -> take combat damage during 6s flight -> +240 HP lands mid-combat!
     bs = env.robots["blue_sentry"]
     env.match_time_s = 30.0
     bs.x, bs.y = 2.0, 2.0
-    bs.hp = 400.0
+    bs.hp = 260.0
     bs.last_damaged_time_s = 10.0
     bs.last_fired_time_s = 10.0
     env.team_gold["blue"] = 600.0
@@ -662,6 +662,90 @@ def test_v12_6_realistic_infantry_heavy_speeds_and_stairs_only_sentry_no_stall()
         if rs.x >= -3.4:
             break
     assert rs.x >= -3.4, f"stairs_only Red Sentry stalled at 2-step stairs foot! Ended at x={rs.x:.2f}, y={rs.y:.2f}"
+
+
+def test_v12_7_hysteresis_tier_a_economy_bumpy_guard_and_dynamic_lob() -> None:
+    """V12.7: Schmitt-trigger logit hysteresis, Tier-A economy-protective remote-heal gate,
+    Bumpy Road 0.35m buffer + <=1.0m offset clamp, and dynamic B2->B1->B3 heavy lobbing spots."""
+    import numpy as np
+    from rmuc2027_sim.env import HeroEngineerPhase, apply_goal_logit_hysteresis
+
+    # 1) Logit hysteresis: suppresses tie jitter (0.48 vs 0.47), instant switch on urgent spike (+2.0)
+    assert apply_goal_logit_hysteresis(np.array([0.48, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.47]), prev_goal=7, margin=0.30) == 7
+    assert apply_goal_logit_hysteresis(np.array([2.50, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.47]), prev_goal=7, margin=0.30) == 0
+
+    arena = load_default_arena()
+    cfg = MatchConfig.v12_imca_preheal(domain_randomization=False)
+    env = RMUC2027SentryEnv(arena=arena, config=cfg, seed=1270)
+    env.reset(seed=1270)
+    bs = env.robots["blue_sentry"]
+    bh = env.robots["blue_hero_engineer"]
+
+    # 2) Bumpy Road safety buffer: HOLD_TUNNEL_CHOKE / DEFEND_OUTPOST with (+1,+1) never touches Bumpy Road
+    for act in (TacticalAction.HOLD_TUNNEL_CHOKE, TacticalAction.DEFEND_OUTPOST, TacticalAction.RETREAT_TO_SUPPLY):
+        env._apply_sentry_action("blue", int(act), offset_norm=(1.0, 1.0))
+        gx, gy = bs.target_xy
+        assert not arena.is_on_bumpy_road(gx, gy), f"{act.name} landed on Bumpy Road: {(gx, gy)}"
+        # Must stay at least 0.30m outside Blue Bumpy Road [6.35..8.75, 7.05..9.10]
+        assert not (6.05 <= gx <= 9.05 and 6.75 <= gy <= 9.40), f"{act.name} landed on Bumpy Road lip: {(gx, gy)}"
+
+    # 3) Tier-A remote-heal economy gate
+    bs.alive = True
+    bs.weakened = False
+    bs.needs_supply_heal = False
+    bs.x, bs.y = 0.0, 1.62
+    bs.last_damaged_time_s = -100.0
+    bs.last_fired_time_s = -100.0
+    env.match_time_s = 60.0
+    env.team_gold["blue"] = 800.0
+    env._last_ego_action = int(TacticalAction.CONTEST_CENTRAL_BUFF)
+
+    # Blocked when healthy (HP >= 75%)
+    bs.hp = 320.0
+    bs.ammo = 200
+    assert env._try_sentry_v12_preheal("blue", True) is False
+
+    # Blocked when ammo < 80 (about to go home to reload for free anyway!)
+    bs.hp = 200.0
+    bs.ammo = 60
+    assert env._try_sentry_v12_preheal("blue", True) is False
+
+    # Blocked when heading home (DEFEND_BASE)
+    bs.ammo = 200
+    env._last_ego_action = int(TacticalAction.DEFEND_BASE)
+    assert env._try_sentry_v12_preheal("blue", True) is False
+
+    # Blocked during Heavy L2/L3 42mm-unlock window if gold < cost + 500
+    env._last_ego_action = int(TacticalAction.CONTEST_CENTRAL_BUFF)
+    bh.phase = HeroEngineerPhase.MINING
+    bh.assembly_level = 2
+    env.team_gold["blue"] = env.remote_heal_cost() + 420.0
+    assert env._try_sentry_v12_preheal("blue", True) is False
+
+    # Allowed when gold >= cost + 500, HP < 75%, ammo >= 80, OOC, then 45s cooldown blocks immediate repeat
+    env.team_gold["blue"] = env.remote_heal_cost() + 550.0
+    assert env._try_sentry_v12_preheal("blue", True) is True
+    bs.pending_remote_heal_eta_s = -1.0  # simulate landed
+    env.match_time_s += 20.0  # < 45s cooldown
+    assert env._try_sentry_v12_preheal("blue", True) is False
+
+    # 4) Dynamic Heavy lobbing spot progression: starts at highest-accuracy B2 (idx=1), switches B2->B1->B3 on harass
+    assert env.team_heavy_lob_spot_idx["blue"] == 1
+    bh.phase = HeroEngineerPhase.COMBAT
+    bh.launcher_unlocked = True
+    bh.ammo = 30
+    bh.hp = 300.0  # pressured (<65% of 600)
+    bh.max_hp = 600.0
+    bh.post_barrel_terrain_mode = "stairs_only"
+    env.red_outpost_hp = 0.0
+    env.position_owner["red_outpost_pos"] = "blue"
+    env.match_time_s = 200.0
+    env._heavy_combat_target("blue")
+    assert env.team_heavy_lob_spot_idx["blue"] == 0, "1st harassment at B2 must switch to alternate high-accuracy B1"
+    env.match_time_s = 215.0  # >8s later, harassed again
+    env._heavy_combat_target("blue")
+    assert env.team_heavy_lob_spot_idx["blue"] == 2, "Repeated harassment (>=2) must fall back to farthest safest B3"
+
 
 
 
