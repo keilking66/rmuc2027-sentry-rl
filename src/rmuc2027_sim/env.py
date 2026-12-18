@@ -647,9 +647,9 @@ class MatchConfig:
     gimbal_align_tolerance_deg: float = 5.5
     enable_proactive_local_avoidance: bool = False
     enable_strict_stair_physics: bool = False
-    stair_climb_min_speed_mps: float = 1.20
-    # V12.5: 50W dual-arm Heavy has lower cruise speed (1.45 m/s), so its stair run-up threshold is reduced.
-    heavy_stair_climb_min_speed_mps: float = 0.60
+    stair_climb_min_speed_mps: float = 0.90
+    # V12.6: 50W dual-arm Heavy realistic speed (1.15 m/s) -> proportionally lower stair run-up threshold.
+    heavy_stair_climb_min_speed_mps: float = 0.50
     # V12.4 Team realism: 50W dual-arm Blue Heavy never charges deep into enemy base/fortress
     blue_heavy_no_deep_push: bool = False
     # V12.5 Realism & real-robot speed calibration:
@@ -791,7 +791,8 @@ class MatchConfig:
             enable_gimbal_tracking_gate=True,
             enable_proactive_local_avoidance=True,
             enable_strict_stair_physics=True,
-            heavy_stair_climb_min_speed_mps=0.60,
+            stair_climb_min_speed_mps=0.90,
+            heavy_stair_climb_min_speed_mps=0.50,
             blue_heavy_no_deep_push=True,
             forbid_firing_on_terrain_crossing=True,
             enforce_firmware_heat_limit=True,
@@ -1844,9 +1845,9 @@ class RMUC2027SentryEnv:
                         elif rob.team == "red" and self.config.red_sentry_speed_mps is not None:
                             base_r_spd = float(self.config.red_sentry_speed_mps)
                             if self.config.domain_randomization:
-                                # Competitor autonomous Nav2 speed DR (~1.15..2.00 m/s)
+                                # Competitor autonomous Nav2 speed DR (~1.25..1.80 m/s)
                                 spd_rng = np.random.default_rng(np.random.SeedSequence([self._base_seed, 9229]))
-                                base_r_spd *= float(spd_rng.uniform(0.80, 1.38))
+                                base_r_spd *= float(spd_rng.uniform(0.86, 1.24))
                             rob.speed_mps = round(base_r_spd, 3)
                         else:
                             rob.speed_mps = estimate_speed_from_power_w("sentry", s_pow)
@@ -6055,10 +6056,14 @@ class RMUC2027SentryEnv:
                                 if r.role == "hero_engineer"
                                 else float(self.config.stair_climb_min_speed_mps)
                             )
+                            # V12.6: Cap stair run-up threshold proportionally to the robot's current achievable
+                            # speed so stairs_only Sentry/Heavy in ATTACK or low-speed mode never loop infinitely,
+                            # while 0-speed standstill climbs remain blocked until a run-up completes.
+                            eff_stair_v = min(base_stair_v, max(0.38, 0.72 * target_speed))
                             req_stair_v = (
-                                base_stair_v
+                                eff_stair_v
                                 if r.z <= 0.08
-                                else 0.70 * base_stair_v
+                                else 0.70 * eff_stair_v
                             )
                             if v_approach < req_stair_v:
                                 stair_ascent_blocked = True

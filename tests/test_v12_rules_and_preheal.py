@@ -474,7 +474,7 @@ def test_v12_4_no_spinning_on_terrain_crossings_and_50w_heavy() -> None:
     std.spin_tendency = 1.0
     he.spin_tendency = 1.0
     he.hp = 300.0
-    assert he.speed_mps == pytest.approx(1.45, abs=0.05)
+    assert he.speed_mps == pytest.approx(1.15, abs=0.05)
 
     # 1) 50W Heavy never spins even under close enemy fire in COMBAT phase
     from rmuc2027_sim.env import HeroEngineerPhase
@@ -627,6 +627,42 @@ def test_v12_5_forbid_firing_on_terrain_crossing_and_full_trapezoid_blocking() -
             bs.x, bs.y, bs.z = pos
             env._physics_substep(0.04)
         assert bs.ammo == ammo_before, f"Robot fired during terrain crossing ({label})! ammo {ammo_before}->{bs.ammo}"
+
+
+def test_v12_6_realistic_infantry_heavy_speeds_and_stairs_only_sentry_no_stall() -> None:
+    """V12.6: Infantry (1.54..2.20 m/s) & 50W Heavy (1.15 m/s) calibrated to realistic arena speeds;
+    stairs_only Red Sentry in ATTACK posture climbs 2-step stairs cleanly without looping at x=-4.66."""
+    arena = load_default_arena()
+    cfg = MatchConfig.v12_imca_preheal(domain_randomization=False)
+    env = RMUC2027SentryEnv(arena=arena, config=cfg, seed=2053)
+    env.reset(seed=2053)
+
+    # 1) Realistic speeds verified
+    assert env.robots["blue_sentry"].speed_mps == pytest.approx(1.25, abs=0.02)
+    assert env.robots["blue_hero_engineer"].speed_mps == pytest.approx(1.15, abs=0.02)
+    assert 1.50 <= env.robots["blue_standard"].speed_mps <= 1.80
+    assert 1.50 <= env.robots["blue_standard_2"].speed_mps <= 1.80
+
+    # 2) stairs_only Red Sentry at 1.45 m/s in ATTACK posture climbs Red 2-step stairs smoothly (no stall!)
+    from rmuc2027_sim.env import SentryPosture
+    rs = env.robots["red_sentry"]
+    rs.terrain_mode = "stairs_only"
+    rs.posture = SentryPosture.ATTACK
+    rs.alive = True
+    rs.x, rs.y, rs.z = -5.50, 1.62, 0.0
+    rs.vx, rs.vy = 0.0, 0.0
+    rs.target_xy = (-2.60, 1.62)
+    rs.planned_goal_xy = None
+    rs.waypoints = []
+    for rid, r in env.robots.items():
+        if r.team == "blue":
+            r.alive = False
+    for _ in range(200):  # 8.0s at 25Hz
+        env._physics_substep(0.04)
+        if rs.x >= -3.4:
+            break
+    assert rs.x >= -3.4, f"stairs_only Red Sentry stalled at 2-step stairs foot! Ended at x={rs.x:.2f}, y={rs.y:.2f}"
+
 
 
 
