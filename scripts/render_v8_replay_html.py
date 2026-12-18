@@ -336,7 +336,30 @@ def _make_checkpoint_opponent(path: Path) -> Tuple[Callable[[Dict[str, Any]], An
     hidden = int(sd["net.0.weight"].shape[0])
     in_dim = int(sd["net.0.weight"].shape[1])
     if "goal_head.weight" in sd and "posture_head.weight" in sd:
-        from rmuc2027_sim.deploy_adapter import DecoupledSemanticActorCritic, V11_POLICY_OBS_DIM
+        from rmuc2027_sim.deploy_adapter import (
+            DecoupledSemanticActorCritic,
+            V11_POLICY_OBS_DIM,
+            V12PreHealActorCritic,
+            V12_POLICY_OBS_DIM,
+        )
+        if "heal_head.weight" in sd or in_dim == V12_POLICY_OBS_DIM:
+            net_v12 = V12PreHealActorCritic(obs_dim=in_dim, hidden=hidden)
+            net_v12.load_state_dict(sd)
+            net_v12.eval()
+
+            @torch.inference_mode()
+            def _v12_policy(state: Dict[str, Any]) -> Tuple[int, int, float, float, float]:
+                obs = np.asarray(state["enemy_obs_v12"], dtype=np.float32)
+                gl, pl, om, hl, _ = net_v12(torch.from_numpy(obs).unsqueeze(0))
+                return (
+                    int(torch.argmax(gl, dim=-1).item()),
+                    int(torch.argmax(pl, dim=-1).item()),
+                    float(torch.clamp(om[0, 0], -1.0, 1.0).item()),
+                    float(torch.clamp(om[0, 1], -1.0, 1.0).item()),
+                    1.0 if float(hl[0].item()) > 0.0 else 0.0,
+                )
+
+            return _v12_policy, True
         net_dec = DecoupledSemanticActorCritic(obs_dim=in_dim, hidden=hidden)
         net_dec.load_state_dict(sd)
         net_dec.eval()
@@ -422,8 +445,11 @@ def run_v8_replay(
     v9_realistic: bool = False,
     v10_imca: bool = False,
     v11_tactical: bool = False,
+    v12_preheal: bool = False,
 ) -> Dict[str, Any]:
-    """Run one deterministic V8/V9/V10/V11 realistic episode and collect all replay telemetry."""
+    """Run one deterministic V8/V9/V10/V11/V12 realistic episode and collect all replay telemetry."""
+    if v12_preheal:
+        v11_tactical = True
     if v11_tactical:
         v10_imca = True
     if v10_imca:
@@ -436,7 +462,12 @@ def run_v8_replay(
         comms_prob = 0.80
 
     opp_fn, opp_label, opp_is_hybrid = build_opponent(opponent_spec, opp_label_override)
-    if v11_tactical:
+    if v12_preheal:
+        cfg = MatchConfig.v12_imca_preheal(
+            domain_randomization=False,
+            radar_comms_probability=comms_prob,
+        )
+    elif v11_tactical:
         cfg = MatchConfig.v11_imca_tactical(
             domain_randomization=False,
             radar_comms_probability=comms_prob,
@@ -882,7 +913,10 @@ def run_v8_replay(
         step_hits_acc.clear()
         step_events_acc.clear()
 
-        if adapter.is_decoupled_v10:
+        if getattr(adapter, "is_v12_preheal", False):
+            act_id, posture_id, (dx_n, dy_n), h_req = adapter.predict_v12_action(obs)
+            obs, _, term, trunc, info = env.step((act_id, posture_id, dx_n, dy_n, 1.0 if h_req else 0.0))
+        elif adapter.is_decoupled_v10:
             act_id, posture_id, (dx_n, dy_n) = adapter.predict_v10_action(obs)
             obs, _, term, trunc, info = env.step((act_id, posture_id, dx_n, dy_n))
         else:
@@ -2379,6 +2413,11 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         action="store_true",
         help="Enable V11 IMCA (<20° slopes only, 188-dim situational obs, <20s invasion & survival reward)",
     )
+    parser.add_argument(
+        "--v12",
+        action="store_true",
+        help="Enable V12 IMCA (official Base Starting Zone spawn, strict weakened/OOC, 192->14 single-model Pre-Heal)",
+    )
     return parser.parse_args(argv)
 
 
@@ -2394,9 +2433,10 @@ def main(argv: Optional[List[str]] = None) -> None:
         seed=args.seed,
         max_steps=args.max_steps,
         title=args.title,
-        v9_realistic=args.v9_realistic or args.v10 or args.v11,
-        v10_imca=args.v10 or args.v11,
-        v11_tactical=args.v11,
+        v9_realistic=args.v9_realistic or args.v10 or args.v11 or args.v12,
+        v10_imca=args.v10 or args.v11 or args.v12,
+        v11_tactical=args.v11 or args.v12,
+        v12_preheal=args.v12,
     )
     safe_title = payload["title"].replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
     safe_json = (

@@ -364,6 +364,7 @@ def test_v9_section_532_non_sentry_respawn_weakened_and_invuln() -> None:
             env.blue_base_hp = 3900.0
         else:
             env.red_base_hp = 3900.0
+        env.team_gold[team] = 0.0  # Test pure free 4x respawn countdown without gold buyback
         std.x, std.y = 14.0, 3.0  # far from supply
         std.alive = False
         std.hp = 0.0

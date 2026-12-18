@@ -635,6 +635,10 @@ class MatchConfig:
     enable_v11_tactical_actions: bool = False
     enable_v11_tactical_reward: bool = False
     strict_terrain_leap_crossing: bool = False
+    # V12: Official §4.2.1 Base Starting Zone spawn + 192-dim OOC/Pre-Heal obs + RL Autonomous Pre-Heal decision head
+    enable_official_starting_zone_spawn: bool = False
+    use_v12_preheal_obs: bool = False
+    enable_v12_preheal_action: bool = False
 
     @classmethod
     def v8_realistic(cls, **overrides: Any) -> "MatchConfig":
@@ -750,6 +754,18 @@ class MatchConfig:
         v11_defaults.update(overrides)
         return cls.v10_imca_selfplay(**v11_defaults)
 
+    @classmethod
+    def v12_imca_preheal(cls, **overrides: Any) -> "MatchConfig":
+        """Factory for V12 IMCA: official Base Starting Zone spawn (§4.2.1), strict §5.3.2 weakened lock &
+        strict 6s OOC, 192-dim OOC/Pre-Heal obs, and single-model 14-dim RL autonomous Pre-Heal decision head."""
+        v12_defaults: Dict[str, Any] = dict(
+            enable_official_starting_zone_spawn=True,
+            use_v12_preheal_obs=True,
+            enable_v12_preheal_action=True,
+        )
+        v12_defaults.update(overrides)
+        return cls.v11_imca_tactical(**v12_defaults)
+
 
 @dataclass
 class RobotState:
@@ -797,6 +813,7 @@ class RobotState:
     mining_shuttle_timer_s: float = 0.0
     carrying_energy_unit: bool = False
     last_damaged_time_s: float = -1e9
+    last_fired_time_s: float = -1e9
     assembly_invuln_used_s: float = 0.0
     assembly_exchange_start_s: Optional[float] = None
 
@@ -1280,6 +1297,15 @@ class RMUC2027SentryEnv:
         self._step_ego_lob_heavy_kills = 0
         self._step_ego_long_range_miss_pen = 0.0
         self._step_ego_tunnel_pingpong_pen = 0.0
+        self._step_ego_preheal_ordered_cost = 0.0
+        self._step_ego_preheal_ordered_imminent = False
+        self._step_ego_preheal_ordered_wasted_spot = False
+        self._step_ego_preheal_landed = False
+        self._step_ego_preheal_actual_hp = 0.0
+        self._step_ego_preheal_clutch_hp = 0.0
+        self._episode_ego_preheal_orders = 0
+        self._episode_ego_preheal_clutch_hits = 0
+        self._episode_ego_preheal_effective_hp = 0.0
         mining_time_rng = np.random.default_rng(np.random.SeedSequence([self._base_seed, 9229]))
         jitter = max(0.0, float(self.config.heavy_single_total_jitter_s))
         mean_t = float(self.config.heavy_single_total_mean_s)
@@ -1530,9 +1556,22 @@ class RMUC2027SentryEnv:
 
         self.robots = {}
         for team in ("blue", "red"):
-            bx, by = _maybe_jitter(team, *_semantic_anchor(self.arena, "base", team))
-            mx, my = _maybe_jitter(team, *_semantic_anchor(self.arena, "supply", team))
-            ox, oy = _maybe_jitter(team, *_semantic_anchor(self.arena, "outpost", team))
+            if self.config.enable_official_starting_zone_spawn and isinstance(self.arena, ArenaMap25D):
+                # RMUC 2027 §4.2.1 (p.36) & Tables 3-3..3-10: ALL ground robots start inside the
+                # hexagonal Starting Zone surrounding their own Base pedestal (non-overlapping flat floor).
+                base_x, base_y = _build_arena_landmarks(self.arena)[team]["base"]
+                s_dir = 1.0 if team == "blue" else -1.0
+                bx, by = _maybe_jitter(team, *_snap_to_navigable(self.arena, base_x - 1.35 * s_dir, base_y + 1.05))
+                mx, my = _maybe_jitter(team, *_snap_to_navigable(self.arena, base_x - 1.35 * s_dir, base_y - 1.05))
+                ox, oy = _maybe_jitter(team, *_snap_to_navigable(self.arena, base_x + 0.35 * s_dir, base_y + 1.55))
+                ox2_init, oy2_init = _maybe_jitter(
+                    team, *_snap_to_navigable(self.arena, base_x + 0.35 * s_dir, base_y - 1.55)
+                )
+            else:
+                bx, by = _maybe_jitter(team, *_semantic_anchor(self.arena, "base", team))
+                mx, my = _maybe_jitter(team, *_semantic_anchor(self.arena, "supply", team))
+                ox, oy = _maybe_jitter(team, *_semantic_anchor(self.arena, "outpost", team))
+                ox2_init, oy2_init = _snap_to_navigable(self.arena, ox + (0.6 if team == "blue" else -0.6), oy)
 
             # 2027 Autonomous Sentry: 400 HP, 260 heat, 30/s cooling, 300 ammo, 20 dmg, +10 heat
             self.robots[f"{team}_sentry"] = RobotState(
@@ -1613,7 +1652,7 @@ class RMUC2027SentryEnv:
                 planned_goal_xy=(ox, oy),
             )
             if self.config.enable_second_infantry:
-                ox2, oy2 = _snap_to_navigable(self.arena, ox + (0.6 if team == "blue" else -0.6), oy)
+                ox2, oy2 = ox2_init, oy2_init
                 self.robots[f"{team}_standard_2"] = RobotState(
                     robot_id=f"{team}_standard_2",
                     team=team,
@@ -2663,6 +2702,68 @@ class RMUC2027SentryEnv:
             target = chosen_target
         self._plan_waypoints(self.robots[f"{team}_sentry"], target)
 
+    def _is_out_of_combat(self, robot: RobotState) -> bool:
+        """RMUC 2027 Table 2-1 (p.16): Out-of-combat = >= 6.0s since BOTH last damage taken and last shot fired."""
+        last_combat_t = max(float(robot.last_damaged_time_s), float(robot.last_fired_time_s))
+        return (self.match_time_s - last_combat_t) >= 6.0
+
+    @staticmethod
+    def _extract_preheal_request(action: Any) -> bool:
+        """Extract V12 autonomous remote-heal request flag from 5-tuple or dict action."""
+        if isinstance(action, dict):
+            return bool(action.get("request_remote_heal", False))
+        if isinstance(action, (tuple, list, np.ndarray)) and len(action) >= 5:
+            val = float(action[4])
+            return math.isfinite(val) and (val > 0.5)
+        return False
+
+    def _try_sentry_v12_preheal(self, team: str, requested: bool) -> bool:
+        """Simulated onboard电控/裁判系统 gate for V12 single-model autonomous Pre-Heal (0x0120) request.
+
+        The RL model outputs a pure tactical intent `request_remote_heal`; the execution layer enforces
+        official RMUC 2027 §5.3.1 legality (alive, not weakened, not returning to free supply, not in
+        supply, strict 6s OOC, no heal already in flight, and reserving 180 Gold for infantry ammo).
+        """
+        if not requested or not self.config.enable_v12_preheal_action or not self.config.enable_gold_economy:
+            return False
+        sentry = self.robots[f"{team}_sentry"]
+        if (
+            not sentry.alive
+            or sentry.weakened
+            or sentry.needs_supply_heal
+            or sentry.pending_remote_heal_eta_s >= 0.0
+            or not self._is_out_of_combat(sentry)
+        ):
+            return False
+        sx, sy = _semantic_anchor(self.arena, "supply", team)
+        if (sentry.x - sx) ** 2 + (sentry.y - sy) ** 2 <= 9.0:
+            return False
+        last_act = self._last_ego_action if team == "blue" else self._last_opp_action
+        if last_act == int(TacticalAction.RETREAT_TO_SUPPLY):
+            return False
+        cost = self.remote_heal_cost()
+        if self.team_gold.get(team, 0.0) < cost + 180.0:
+            return False
+        if self.try_remote_heal(sentry):
+            if team == "blue":
+                self._step_ego_preheal_ordered_cost += cost
+                self._episode_ego_preheal_orders += 1
+                min_en_d = min(
+                    (
+                        math.hypot(er.x - sentry.x, er.y - sentry.y)
+                        for er in self.robots.values()
+                        if er.team == "red" and er.alive
+                    ),
+                    default=99.0,
+                )
+                hp_frac = sentry.hp / max(1.0, sentry.max_hp)
+                if sentry.x <= 3.5 and (hp_frac < 0.85 or min_en_d <= 13.0):
+                    self._step_ego_preheal_ordered_imminent = True
+                elif sentry.x > 5.0 and hp_frac >= 0.90 and min_en_d > 13.0:
+                    self._step_ego_preheal_ordered_wasted_spot = True
+            return True
+        return False
+
     def _get_opponent_state_view(self) -> Dict[str, Any]:
         """Structured state dictionary passed to opponent policies (lazy `enemy_obs`)."""
         env_ref = self
@@ -2681,10 +2782,14 @@ class RMUC2027SentryEnv:
                     val = env_ref.get_enemy_observation_v11()
                     super().__setitem__(key, val)
                     return val
+                if key == "enemy_obs_v12" and super().__getitem__(key) is None:
+                    val = env_ref.get_enemy_observation_v12()
+                    super().__setitem__(key, val)
+                    return val
                 return super().__getitem__(key)
 
             def get(self, key: str, default: Any = None) -> Any:
-                if key in ("enemy_obs", "enemy_obs_v10", "enemy_obs_v11"):
+                if key in ("enemy_obs", "enemy_obs_v10", "enemy_obs_v11", "enemy_obs_v12"):
                     return self[key]
                 return super().get(key, default)
 
@@ -2704,6 +2809,7 @@ class RMUC2027SentryEnv:
                 "enemy_obs": None,
                 "enemy_obs_v10": None,
                 "enemy_obs_v11": None,
+                "enemy_obs_v12": None,
             }
         )
 
@@ -2718,12 +2824,15 @@ class RMUC2027SentryEnv:
             }
 
         ego_act_id, ego_dx, ego_dy, ego_posture = self._parse_action_full(action)
+        ego_preheal_req = self._extract_preheal_request(action)
         self._last_ego_action = ego_act_id
         self._last_ego_offset = (ego_dx, ego_dy)
         self._last_ego_posture = ego_posture
+        opp_preheal_req = False
         if self.opponent_policy is not None:
             opp_raw = self.opponent_policy(self._get_opponent_state_view())
             opp_act_id, opp_dx, opp_dy, opp_posture = self._parse_action_full(opp_raw)
+            opp_preheal_req = self._extract_preheal_request(opp_raw)
             self._last_opp_action = opp_act_id
             self._last_opp_offset = (opp_dx, opp_dy)
             self._last_opp_posture = opp_posture
@@ -2821,6 +2930,15 @@ class RMUC2027SentryEnv:
         self._step_ego_lob_heavy_kills = 0
         self._step_ego_long_range_miss_pen = 0.0
         self._step_ego_tunnel_pingpong_pen = 0.0
+        self._step_ego_preheal_ordered_cost = 0.0
+        self._step_ego_preheal_ordered_imminent = False
+        self._step_ego_preheal_ordered_wasted_spot = False
+        self._step_ego_preheal_landed = False
+        self._step_ego_preheal_actual_hp = 0.0
+        self._step_ego_preheal_clutch_hp = 0.0
+        if self.config.enable_v12_preheal_action:
+            self._try_sentry_v12_preheal("blue", ego_preheal_req)
+            self._try_sentry_v12_preheal("red", opp_preheal_req)
 
         for _ in range(n_substeps):
             self._physics_substep(self.config.physics_dt)
@@ -3008,19 +3126,41 @@ class RMUC2027SentryEnv:
                         self._v11_low_hp_flagged = False
                         self._v11_recovery_cd_until_s = self.match_time_s + 45.0
 
-                    # Opening high-tempo aggression (<25s): reward <20s tunnel-buffed invasion into
-                    # enemy half below Central Highland (x <= -1.5) while healthy (hp >= 55%).
-                    if self.match_time_s <= 25.0 and hp_frac_end >= 0.55:
+                    # Opening high-tempo aggression: now that all robots spawn in Base Starting Zone (§4.2.1),
+                    # strongly reward early forward tempo (0-40s) and <22s tunnel-buffed below-central invasion,
+                    # and penalize passive early backline camping after t>=12s while full HP.
+                    if self.match_time_s <= 40.0 and hp_frac_end >= 0.55:
                         if ego.x <= -1.5:
-                            reward += 0.08 + 0.010 * self._step_ego_direct_dmg
+                            reward += 0.10 + 0.012 * self._step_ego_direct_dmg
                             if (
                                 (not self._v11_opening_invasion_awarded)
-                                and self.match_time_s <= 20.5
-                                and ego.x <= -2.5
+                                and self.match_time_s <= 22.5
+                                and ego.x <= -2.0
                                 and ego.terrain_leap_cool_remaining_s > 0.0
                             ):
-                                reward += 1.5
+                                reward += 2.0
                                 self._v11_opening_invasion_awarded = True
+                        elif ego.x <= 1.2:
+                            reward += 0.045 + 0.006 * self._step_ego_direct_dmg
+                        elif self.match_time_s >= 12.0 and ego.x > 2.6 and ego.ammo >= 100:
+                            reward -= 0.055
+
+                    # V12.1 Outcome-based Pre-Heal economic shaping:
+                    # Discourage ordering in spawn backline with no enemies nearby (-0.35), gently encourage
+                    # timely pre-orders right before mid/enemy-half engagement (+0.18), penalize wasted overflow
+                    # landings (<40 HP -> -0.55), and strongly reward effective + mid-combat clutch saves!
+                    if self.config.enable_v12_preheal_action:
+                        if self._step_ego_preheal_ordered_imminent:
+                            reward += 0.18
+                        elif self._step_ego_preheal_ordered_wasted_spot:
+                            reward -= 0.35
+                        if self._step_ego_preheal_landed:
+                            if self._step_ego_preheal_actual_hp < 40.0:
+                                reward -= 0.55
+                            else:
+                                reward += 0.012 * self._step_ego_preheal_actual_hp
+                            if self._step_ego_preheal_clutch_hp >= 100.0:
+                                reward += 0.80
                 else:
                     self._v11_low_hp_flagged = False
             elif self.config.v9_aggressive_combat_reward:
@@ -3781,38 +3921,40 @@ class RMUC2027SentryEnv:
             def_buff = max(def_buff, float(self.team_assembly_def_buff.get(team, 0.0)))
 
         add_cool = 0.0
-        if self.config.enable_fortress_mechanics:
-            if self.fortress_defender_id.get(team) == robot.robot_id:
-                def_buff = max(def_buff, float(self.config.fortress_defend_defense_buff))
-                delta_hp = max(0.0, self.config.base_max_hp - self.base_min_hp.get(team, self.config.base_max_hp))
-                add_cool = float(min(75, int(delta_hp // 80.0)))
-            if robot.robot_id in self._fortress_attackers:
-                vuln_buff = max(vuln_buff, float(self.config.fortress_attack_vuln_buff))
+        # RMUC 2027 §5.3.2 (p.75): Weakened robots receive ZERO effects from activating buff zones.
+        if not robot.weakened:
+            if self.config.enable_fortress_mechanics:
+                if self.fortress_defender_id.get(team) == robot.robot_id:
+                    def_buff = max(def_buff, float(self.config.fortress_defend_defense_buff))
+                    delta_hp = max(0.0, self.config.base_max_hp - self.base_min_hp.get(team, self.config.base_max_hp))
+                    add_cool = float(min(75, int(delta_hp // 80.0)))
+                if robot.robot_id in self._fortress_attackers:
+                    vuln_buff = max(vuln_buff, float(self.config.fortress_attack_vuln_buff))
 
-        if self._is_on_own_highground(robot):
-            def_buff = max(def_buff, 0.50)
-
-        # §5.6.4.2 Own Base Buff Zone: 50% defense buff while active (unless dart-disabled for 30s)
-        if self.config.enable_fortress_mechanics and self.team_base_buff_disabled_s.get(team, 0.0) <= 0.0:
-            bx_d, by_d = _build_arena_landmarks(self.arena)[team]["base"]
-            if (robot.x - bx_d) ** 2 + (robot.y - by_d) ** 2 <= 2.25:
+            if self._is_on_own_highground(robot):
                 def_buff = max(def_buff, 0.50)
 
-        # Central Highland 25% defense buff (§5.6.4.4)
-        if self.config.enable_fortress_mechanics:
-            owner_sign = 1 if team == "blue" else -1
-            if self.central_buff_owner == owner_sign:
-                chx, chy = _semantic_anchor(self.arena, "central_highland", team)
-                if math.hypot(robot.x - chx, robot.y - chy) < 2.2:
-                    def_buff = max(def_buff, 0.25)
+            # §5.6.4.2 Own Base Buff Zone: 50% defense buff while active (unless dart-disabled for 30s)
+            if self.config.enable_fortress_mechanics and self.team_base_buff_disabled_s.get(team, 0.0) <= 0.0:
+                bx_d, by_d = _build_arena_landmarks(self.arena)[team]["base"]
+                if (robot.x - bx_d) ** 2 + (robot.y - by_d) ** 2 <= 2.25:
+                    def_buff = max(def_buff, 0.50)
 
-        # Terrain Leap temporary buffs (§5.6.4.5: Highland 25%/30s, Highway 25%/5s, Tunnel-through 1.5x cool/120s,
-        # Tunnel-over 25%/30s, Dual-type upgrade -> 50% defense)
-        if self.config.enable_terrain_leap_buffs:
-            if robot.terrain_leap_def_remaining_s > 0.0 and robot.terrain_leap_def_buff > 0.0:
-                def_buff = max(def_buff, float(robot.terrain_leap_def_buff))
-            if robot.terrain_leap_cool_remaining_s > 0.0 and robot.terrain_leap_cool_mult > 1.0:
-                mult_cool = max(mult_cool, float(robot.terrain_leap_cool_mult))
+            # Central Highland 25% defense buff (§5.6.4.4)
+            if self.config.enable_fortress_mechanics:
+                owner_sign = 1 if team == "blue" else -1
+                if self.central_buff_owner == owner_sign:
+                    chx, chy = _semantic_anchor(self.arena, "central_highland", team)
+                    if math.hypot(robot.x - chx, robot.y - chy) < 2.2:
+                        def_buff = max(def_buff, 0.25)
+
+            # Terrain Leap temporary buffs (§5.6.4.5: Highland 25%/30s, Highway 25%/5s, Tunnel-through 1.5x cool/120s,
+            # Tunnel-over 25%/30s, Dual-type upgrade -> 50% defense)
+            if self.config.enable_terrain_leap_buffs:
+                if robot.terrain_leap_def_remaining_s > 0.0 and robot.terrain_leap_def_buff > 0.0:
+                    def_buff = max(def_buff, float(robot.terrain_leap_def_buff))
+                if robot.terrain_leap_cool_remaining_s > 0.0 and robot.terrain_leap_cool_mult > 1.0:
+                    mult_cool = max(mult_cool, float(robot.terrain_leap_cool_mult))
 
         # §5.7.4 Radar Vulnerability Marking (15%/20%, doubled to 30%/40% during Double Vulnerability)
         radar_vuln = self.radar_vulnerability_for(robot)
@@ -3934,7 +4076,7 @@ class RMUC2027SentryEnv:
                     k for k in robot.terrain_leap_active_kinds if k != "tunnel_through" and robot.terrain_leap_def_remaining_s > 0.0
                 ]
 
-        if cad_arena is None or not robot.alive:
+        if cad_arena is None or not robot.alive or robot.weakened:
             return
         t = self.match_time_s
         x, y, z = robot.x, robot.y, robot.z
@@ -4166,9 +4308,18 @@ class RMUC2027SentryEnv:
                 r.pending_remote_ammo_eta_s = -1.0
             if r.pending_remote_heal_eta_s >= 0.0 and self.match_time_s >= r.pending_remote_heal_eta_s:
                 # §5.3.1 & Table 5-19: +60% Max HP * logistics factor λ (clamped to Max HP)
+                prev_hp_rh = float(r.hp)
                 heal_gain = 0.60 * r.max_hp * self._logistics_factor(r.team)
                 r.hp = min(r.max_hp, r.hp + heal_gain)
+                actual_rh = max(0.0, float(r.hp) - prev_hp_rh)
                 r.pending_remote_heal_eta_s = -1.0
+                if r.robot_id == "blue_sentry":
+                    self._step_ego_preheal_landed = True
+                    self._step_ego_preheal_actual_hp += actual_rh
+                    self._episode_ego_preheal_effective_hp += actual_rh
+                    if (self.match_time_s - float(r.last_damaged_time_s)) <= 3.5 and actual_rh >= 100.0:
+                        self._step_ego_preheal_clutch_hp += actual_rh
+                        self._episode_ego_preheal_clutch_hits += 1
 
             team = r.team
             sx, sy = lm[team]["supply"]
@@ -4257,14 +4408,26 @@ class RMUC2027SentryEnv:
                         r.pending_remote_ammo = 100
                         r.pending_remote_ammo_eta_s = self.match_time_s + self.config.remote_ammo_delay_s
 
-            # 7) §5.3.1 Remote Gold -> HP exchange when out of combat >= 6s (6s delay, +60% Max HP * λ)
-            # Skip wasteful remote HP purchase when already within 8m of own Supply (where healing is free).
+            # 7) §5.3.1 Remote Gold -> HP exchange when strictly out of combat >= 6s (6s delay, +60% Max HP * λ)
+            # Never auto-buy remote HP while weakened, returning to free supply, or when V12 RL model
+            # directly owns the Pre-Heal decision head (for blue_sentry).
+            npc_ctrl_rh = self.npc_controllers.get(team)
+            npc_retreating_supply = bool(
+                npc_ctrl_rh is not None
+                and r.robot_id in npc_ctrl_rh._units
+                and npc_ctrl_rh._units[r.robot_id].intent in ("retreat_supply", "retreat_weakened")
+            )
+            skip_auto_rh_v12 = bool(self.config.enable_v12_preheal_action and r.robot_id == "blue_sentry")
             if (
-                (not in_supply)
+                (not skip_auto_rh_v12)
+                and (not in_supply)
+                and (not r.weakened)
+                and (not r.needs_supply_heal)
+                and (not npc_retreating_supply)
                 and ((r.x - sx) ** 2 + (r.y - sy) ** 2 > 64.0)
                 and r.pending_remote_heal_eta_s < 0.0
                 and r.hp < 0.50 * r.max_hp
-                and (self.match_time_s - r.last_damaged_time_s) >= 6.0
+                and self._is_out_of_combat(r)
                 and self.team_gold[team] >= self.remote_heal_cost() + 180.0
             ):
                 self.try_remote_heal(r)
@@ -4279,12 +4442,13 @@ class RMUC2027SentryEnv:
         return float(math.ceil(max(1e-6, self.match_time_s) / 60.0) * 80 + lv * 20)
 
     def try_remote_heal(self, robot: RobotState) -> bool:
-        """§5.3.1 Schedule a 6s-delayed remote HP exchange (+60% Max HP * λ) if OOC >= 6s and gold suffices."""
+        """§5.3.1 Schedule a 6s-delayed remote HP exchange (+60% Max HP * λ) if strictly OOC >= 6s and gold suffices."""
         if (
             not self.config.enable_gold_economy
             or not robot.alive
+            or robot.weakened
             or robot.pending_remote_heal_eta_s >= 0.0
-            or (self.match_time_s - robot.last_damaged_time_s) < 6.0
+            or not self._is_out_of_combat(robot)
         ):
             return False
         cost = self.remote_heal_cost()
@@ -4874,6 +5038,8 @@ class RMUC2027SentryEnv:
                     r.heat = 0.0
                     r.weakened = True
                     r.needs_supply_heal = True
+                    # Reset combat timestamp upon respawn so freshly respawned robots are not treated as 6s OOC
+                    r.last_damaged_time_s = self.match_time_s
                     r.respawn_invuln_remaining_s = 30.0
                     r.respawn_invuln_elapsed_s = 0.0
                     r.respawn_progress_s = 0.0
@@ -5532,14 +5698,11 @@ class RMUC2027SentryEnv:
             )
             in_supply_heal = False
             if r.role == "sentry":
-                if supply_dist < 2.2:
+                if supply_dist < 2.2 and (not r.weakened):
                     in_supply_heal = True
                     if self.config.enable_official_sentry_supply_heal:
-                        # RMUC 2027 §5.3.1 & Table 5-19: continuous 10% Max HP/s * λ (25%/s * λ after 4:00 & OOC >= 6s)
-                        post_4m_ooc = (
-                            self.match_time_s >= 240.0
-                            and (self.match_time_s - r.last_damaged_time_s) >= 6.0
-                        )
+                        # RMUC 2027 §5.3.1 & Table 5-19: continuous 10% Max HP/s * λ (25%/s * λ after 4:00 & strict OOC >= 6s)
+                        post_4m_ooc = self.match_time_s >= 240.0 and self._is_out_of_combat(r)
                         heal_rate = (0.25 if post_4m_ooc else 0.10) * r.max_hp * lam_heal
                         r.hp = min(r.max_hp, r.hp + heal_rate * dt)
                         if (not enable_gold) and r.ammo < r.max_ammo:
@@ -5577,13 +5740,13 @@ class RMUC2027SentryEnv:
                                 self._step_supply_camp_penalty += (
                                     self.config.supply_camp_penalty_per_s * dt
                                 )
-            elif supply_dist < 2.0:
+            elif supply_dist < 2.0 and (not r.weakened):
                 in_supply_heal = True
-                # §5.3.1 & Table 5-19: 10% Max HP/s * λ (25%/s * λ after 4:00 when out of combat >= 6s)
+                # §5.3.1 & Table 5-19: 10% Max HP/s * λ (25%/s * λ after 4:00 when strictly OOC >= 6s)
                 post_4m_ooc = (
                     self.config.enable_teammate_respawn
                     and self.match_time_s >= 240.0
-                    and (self.match_time_s - r.last_damaged_time_s) >= 6.0
+                    and self._is_out_of_combat(r)
                 )
                 heal_rate = (0.25 if post_4m_ooc else 0.10) * r.max_hp * lam_heal
                 r.hp = min(r.max_hp, r.hp + heal_rate * dt)
@@ -5594,6 +5757,7 @@ class RMUC2027SentryEnv:
             # (inherits 10% / post-4:00-OOC-25% and logistics factor λ, works even in combat)
             if (
                 not in_supply_heal
+                and (not r.weakened)
                 and r.hp < r.max_hp
                 and (self.config.enable_teammate_respawn or self.config.enable_official_sentry_supply_heal)
             ):
@@ -5607,10 +5771,7 @@ class RMUC2027SentryEnv:
                     ):
                         ox_h, oy_h = lm_op[op_side]["outpost"]
                         if (r.x - ox_h) ** 2 + (r.y - oy_h) ** 2 <= 4.84:
-                            post_4m_ooc = (
-                                self.match_time_s >= 240.0
-                                and (self.match_time_s - r.last_damaged_time_s) >= 6.0
-                            )
+                            post_4m_ooc = self.match_time_s >= 240.0 and self._is_out_of_combat(r)
                             outpost_heal_rate = 0.5 * (0.25 if post_4m_ooc else 0.10) * r.max_hp * lam_heal
                             r.hp = min(r.max_hp, r.hp + outpost_heal_rate * dt)
                             break
@@ -5639,7 +5800,7 @@ class RMUC2027SentryEnv:
                 locked = self.robots.get(shooter.locked_target_id)
                 if locked is None or not self._valid_combat_target(shooter, locked):
                     shooter.locked_target_id = None
-            if not shooter.alive or shooter.fire_block_reason is not None:
+            if not shooter.alive or shooter.weakened or shooter.fire_block_reason is not None:
                 continue
             if shooter.role == "hero_engineer" and shooter.phase != HeroEngineerPhase.COMBAT:
                 continue
@@ -5678,6 +5839,7 @@ class RMUC2027SentryEnv:
                     enemy_team = "red" if shooter.team == "blue" else "blue"
                     hit_prob = self._heavy_base_lob_hit_probability(shooter)
                     if self._consume_ammo(shooter):
+                        shooter.last_fired_time_s = self.match_time_s
                         shooter.heat += shot_heat
                         shooter.fire_cooldown_s = shooter.fire_interval_s
                         shooter.last_42mm_fire_time_s = self.match_time_s
@@ -5701,6 +5863,7 @@ class RMUC2027SentryEnv:
                     enemy_team = self.outpost_owner.get(f"{target_outpost_side}_outpost_pos", target_outpost_side)
                     hit_prob = self._outpost_hit_probability(shooter, pos_side=target_outpost_side)
                     if self._consume_ammo(shooter):
+                        shooter.last_fired_time_s = self.match_time_s
                         shooter.heat += shot_heat
                         shooter.fire_cooldown_s = shooter.fire_interval_s / max(0.1, self.config.outpost_fire_rate_mult)
                         if shooter.role == "hero_engineer":
@@ -5743,6 +5906,7 @@ class RMUC2027SentryEnv:
                     base_open = self.base_armor_open.get(enemy_team, False)
                     hit_prob = 0.85 * (1.0 if base_open else self.config.base_closed_flat_hit_mult) * self._episode_hit_prob_mult
                     if self._consume_ammo(shooter):
+                        shooter.last_fired_time_s = self.match_time_s
                         shooter.heat += shot_heat
                         shooter.fire_cooldown_s = shooter.fire_interval_s
                         if shooter.role == "hero_engineer":
@@ -5790,6 +5954,7 @@ class RMUC2027SentryEnv:
 
             if not self._consume_ammo(shooter):
                 continue
+            shooter.last_fired_time_s = self.match_time_s
             target_lobbing_base = (
                 target.role == "hero_engineer" and self.can_heavy_lob_enemy_base(target)
             )
@@ -6864,8 +7029,67 @@ class RMUC2027SentryEnv:
             return np.concatenate([base144, sit12, sem32])
         return np.concatenate([base144, sit12])
 
+    def _build_observation_v12_for_team(
+        self, team: str, apply_noise: bool = True
+    ) -> np.ndarray:
+        """Build 100% real-robot compliant 160-dim base (+32 semantic = 192-dim) V12 Pre-Heal observation.
+
+        Appends 4 strictly onboard-free combat/pre-heal readiness features after V11's 156 base dims
+        and before the 32-dim SemanticQueue pair:
+          [156] ooc_progress = clamp((t - max(last_damaged_t, last_fired_t)) / 6.0, 0, 1)  (1.0 = OOC ready!)
+          [157] pending_remote_heal_eta_norm = clamp((pending_eta - t) / 6.0, 0, 1)        (>0 = +60% heal in flight!)
+          [158] can_afford_remote_heal = 1.0 if team_gold >= remote_heal_cost() + 180 else 0.0
+          [159] in_free_heal_zone = 1.0 if in own Supply or active own Outpost heal pad else 0.0
+        """
+        v11_full = self._build_observation_v11_for_team(team, apply_noise=apply_noise)
+        if self.config.enable_semantic_queue:
+            base156 = v11_full[:156]
+            sem32 = v11_full[156:]
+        else:
+            base156 = v11_full
+            sem32 = None
+
+        ego = self.robots[f"{team}_sentry"]
+        last_c = max(float(ego.last_damaged_time_s), float(ego.last_fired_time_s))
+        ooc_prog = max(0.0, min(1.0, (self.match_time_s - last_c) / 6.0))
+        rh_eta_norm = (
+            max(0.0, min(1.0, (float(ego.pending_remote_heal_eta_s) - self.match_time_s) / 6.0))
+            if float(ego.pending_remote_heal_eta_s) >= 0.0
+            else 0.0
+        )
+        can_afford = (
+            1.0
+            if (
+                self.config.enable_gold_economy
+                and self.team_gold.get(team, 0.0) >= self.remote_heal_cost() + 180.0
+            )
+            else 0.0
+        )
+        sx, sy = _semantic_anchor(self.arena, "supply", team)
+        ox, oy = _semantic_anchor(self.arena, "outpost", team)
+        outpost_hp = self.blue_outpost_hp if team == "blue" else self.red_outpost_hp
+        outpost_ok = (
+            outpost_hp > 0.0
+            and self._is_base_shielded(team)
+            and self.team_outpost_buff_disabled_s.get(team, 0.0) <= 0.0
+        )
+        in_free = (
+            1.0
+            if (
+                math.hypot(ego.x - sx, ego.y - sy) <= 2.4
+                or (outpost_ok and math.hypot(ego.x - ox, ego.y - oy) <= 2.2)
+            )
+            else 0.0
+        )
+        preheal4 = np.asarray([ooc_prog, rh_eta_norm, can_afford, in_free], dtype=np.float32)
+        if sem32 is not None:
+            return np.concatenate([base156, preheal4, sem32])
+        return np.concatenate([base156, preheal4])
+
     def _build_observation(self) -> np.ndarray:
-        """Build observation vector from blue_sentry's perspective (188-dim V11, 176-dim V10, or legacy 99/131-dim)."""
+        """Build observation vector from blue_sentry's perspective (192-dim V12, 188-dim V11, 176-dim V10, or legacy)."""
+        if self.config.use_v12_preheal_obs:
+            return self._build_observation_v12_for_team("blue")
         if self.config.use_v11_situational_obs:
             return self._build_observation_v11_for_team("blue")
         if self.config.use_v10_compliant_obs:
@@ -6883,3 +7107,7 @@ class RMUC2027SentryEnv:
     def get_enemy_observation_v11(self) -> np.ndarray:
         """Build mirrored V11 156/188-dim compliant situational observation vector from red_sentry's perspective."""
         return self._build_observation_v11_for_team("red")
+
+    def get_enemy_observation_v12(self) -> np.ndarray:
+        """Build mirrored V12 160/192-dim compliant OOC/Pre-Heal observation vector from red_sentry's perspective."""
+        return self._build_observation_v12_for_team("red")

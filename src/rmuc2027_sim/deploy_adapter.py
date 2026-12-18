@@ -48,8 +48,11 @@ V10_BASE_OBS_DIM = 144
 V10_POLICY_OBS_DIM = V10_BASE_OBS_DIM + SEMANTIC_PAIR_OBS_DIM  # 144 + 32 = 176
 V11_BASE_OBS_DIM = 156
 V11_POLICY_OBS_DIM = V11_BASE_OBS_DIM + SEMANTIC_PAIR_OBS_DIM  # 156 + 32 = 188
+V12_BASE_OBS_DIM = 160
+V12_POLICY_OBS_DIM = V12_BASE_OBS_DIM + SEMANTIC_PAIR_OBS_DIM  # 160 + 32 = 192
 V10_GOAL_DIM = 8
 V10_POSTURE_DIM = 3
+V12_OUT_DIM = V10_GOAL_DIM + V10_POSTURE_DIM + 2 + 1  # 8 + 3 + 2 + 1 = 14
 V10_POSTURE_NAMES: Tuple[str, str, str] = ("move", "attack", "defense")
 
 _ENEMY_UNIT_INDICES: Tuple[int, ...] = (2, 3, 4)
@@ -255,6 +258,148 @@ class _DecoupledDeterministicWrapper(nn.Module):
     def forward(self, obs: torch.Tensor) -> torch.Tensor:
         goal_logits, posture_logits, offset_mean, _ = self.model(obs)
         return torch.cat([goal_logits, posture_logits, offset_mean], dim=-1)
+
+
+class V12PreHealActorCritic(nn.Module):
+    """V12 single-model Actor-Critic: 192-dim compliant obs -> goal (8) + posture (3) + offset (2) + pre_heal (1).
+
+    Designed for real-robot deployment as ONE TorchScript file (`[B, 14]` output):
+    the model outputs pure tactical intent (goal, posture, offset, pre-heal request), while onboard
+    电控 / Nav2 nodes enforce all hardware, cooldown, OOC, and gold safety gates.
+    """
+
+    def __init__(
+        self,
+        obs_dim: int = V12_POLICY_OBS_DIM,
+        goal_dim: int = V10_GOAL_DIM,
+        posture_dim: int = V10_POSTURE_DIM,
+        hidden: int = 256,
+    ) -> None:
+        super().__init__()
+        self.obs_dim = int(obs_dim)
+        self.goal_dim = int(goal_dim)
+        self.posture_dim = int(posture_dim)
+        self.net = nn.Sequential(
+            nn.Linear(obs_dim, hidden),
+            nn.LayerNorm(hidden),
+            nn.Tanh(),
+            nn.Linear(hidden, hidden),
+            nn.LayerNorm(hidden),
+            nn.Tanh(),
+        )
+        self.goal_head = nn.Linear(hidden, goal_dim)
+        self.posture_head = nn.Linear(hidden, posture_dim)
+        self.offset_head = nn.Linear(hidden, 2)
+        self.offset_logstd = nn.Parameter(torch.full((2,), -0.8))
+        self.heal_head = nn.Linear(hidden, 1)
+        self.critic = nn.Linear(hidden, 1)
+
+        for m in self.modules():
+            if isinstance(m, nn.Linear):
+                nn.init.orthogonal_(m.weight, gain=math.sqrt(2.0))
+                nn.init.zeros_(m.bias)
+        nn.init.orthogonal_(self.goal_head.weight, gain=0.01)
+        nn.init.orthogonal_(self.posture_head.weight, gain=0.01)
+        nn.init.zeros_(self.offset_head.weight)
+        nn.init.zeros_(self.offset_head.bias)
+        nn.init.orthogonal_(self.heal_head.weight, gain=0.01)
+        # Start slightly conservative (~15% initial exploration prob) so it discovers profitable pre-heals
+        nn.init.constant_(self.heal_head.bias, -1.7)
+        nn.init.orthogonal_(self.critic.weight, gain=1.0)
+
+    def forward(
+        self, x: torch.Tensor
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        h = self.net(x)
+        goal_logits = self.goal_head(h)
+        posture_logits = self.posture_head(h)
+        offset_mean = torch.tanh(self.offset_head(h))
+        heal_logit = self.heal_head(h).squeeze(-1)
+        value = self.critic(h).squeeze(-1)
+        return goal_logits, posture_logits, offset_mean, heal_logit, value
+
+    def warm_start_from_v11(self, checkpoint_path: Union[str, Path]) -> None:
+        """Transfer V11 (188-dim) weights cleanly into V12 (192-dim), aligning [0:156] base & [160:192] semantic."""
+        ckpt = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
+        src = ckpt["model"] if isinstance(ckpt, dict) and "model" in ckpt else ckpt
+        with torch.no_grad():
+            if "net.0.weight" in src and src["net.0.weight"].shape[0] == self.net[0].weight.shape[0]:
+                src_w = src["net.0.weight"]
+                if src_w.shape[1] == self.net[0].weight.shape[1]:
+                    self.net[0].weight.copy_(src_w)
+                elif src_w.shape[1] == V11_POLICY_OBS_DIM and self.net[0].weight.shape[1] == V12_POLICY_OBS_DIM:
+                    self.net[0].weight.zero_()
+                    self.net[0].weight[:, :V11_BASE_OBS_DIM].copy_(src_w[:, :V11_BASE_OBS_DIM])
+                    nn.init.normal_(
+                        self.net[0].weight[:, V11_BASE_OBS_DIM:V12_BASE_OBS_DIM], mean=0.0, std=0.02
+                    )
+                    self.net[0].weight[:, V12_BASE_OBS_DIM:].copy_(src_w[:, V11_BASE_OBS_DIM:])
+                self.net[0].bias.copy_(src["net.0.bias"])
+            own_params = dict(self.named_parameters())
+            for key, sval in src.items():
+                if key in ("net.0.weight", "net.0.bias"):
+                    continue
+                if key in own_params and own_params[key].shape == sval.shape:
+                    own_params[key].copy_(sval)
+
+
+class _V12PreHealDeterministicWrapper(nn.Module):
+    """TorchScript export wrapper returning flat [goal_logits(8), posture_logits(3), dx_norm, dy_norm, heal_logit(1)]."""
+
+    def __init__(self, model: V12PreHealActorCritic) -> None:
+        super().__init__()
+        self.model = model
+
+    def forward(self, obs: torch.Tensor) -> torch.Tensor:
+        goal_logits, posture_logits, offset_mean, heal_logit, _ = self.model(obs)
+        return torch.cat([goal_logits, posture_logits, offset_mean, heal_logit.unsqueeze(-1)], dim=-1)
+
+
+def export_v12_policy_torchscript(
+    checkpoint_path: Union[str, Path],
+    output_path: Union[str, Path],
+    obs_dim: int = V12_POLICY_OBS_DIM,
+    goal_dim: int = V10_GOAL_DIM,
+    posture_dim: int = V10_POSTURE_DIM,
+    hidden: int = 256,
+) -> Path:
+    """Export a V12 single-model Pre-Heal checkpoint (.pt) to one TorchScript file ([B, 14] output)."""
+    ckpt = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
+    if isinstance(ckpt, dict) and "semantic_schema" in ckpt and ckpt["semantic_schema"] is not None:
+        validate_semantic_schema(ckpt["semantic_schema"])
+        schema_doc = dict(ckpt["semantic_schema"])
+    else:
+        schema_doc = semantic_schema_metadata()
+    state_dict = ckpt["model"] if isinstance(ckpt, dict) and "model" in ckpt else ckpt
+    if not isinstance(state_dict, dict):
+        raise ValueError(f"Unsupported checkpoint format at {checkpoint_path}")
+    if "net.0.weight" in state_dict:
+        hidden = int(state_dict["net.0.weight"].shape[0])
+        obs_dim = int(state_dict["net.0.weight"].shape[1])
+    if "goal_head.weight" in state_dict:
+        goal_dim = int(state_dict["goal_head.weight"].shape[0])
+    if "posture_head.weight" in state_dict:
+        posture_dim = int(state_dict["posture_head.weight"].shape[0])
+    schema_doc["architecture"] = "decoupled_v12_preheal"
+    schema_doc["obs_dim"] = int(obs_dim)
+    schema_doc["goal_dim"] = int(goal_dim)
+    schema_doc["posture_dim"] = int(posture_dim)
+    schema_doc["has_preheal_head"] = True
+    model = V12PreHealActorCritic(
+        obs_dim=obs_dim, goal_dim=goal_dim, posture_dim=posture_dim, hidden=hidden
+    )
+    model.load_state_dict(state_dict)
+    model.eval()
+    wrapper = _V12PreHealDeterministicWrapper(model).eval()
+    example = torch.zeros((1, obs_dim), dtype=torch.float32)
+    scripted = torch.jit.trace(wrapper, example)
+    out = Path(output_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    extra_files = {
+        "semantic_schema.json": json.dumps(schema_doc, sort_keys=True).encode("utf-8"),
+    }
+    scripted.save(str(out), _extra_files=extra_files)
+    return out
 
 
 def export_v10_policy_torchscript(
@@ -506,6 +651,7 @@ class SentryPolicyAdapter:
                     (inferred_obs,)
                     if inferred_obs is not None
                     else (
+                        V12_POLICY_OBS_DIM,
                         V11_POLICY_OBS_DIM,
                         V10_POLICY_OBS_DIM,
                         SEMANTIC_POLICY_OBS_DIM,
@@ -539,10 +685,17 @@ class SentryPolicyAdapter:
             elif isinstance(probe, torch.Tensor):
                 out_dim = int(probe.shape[-1])
                 arch_tag = str((self.semantic_schema or {}).get("architecture", ""))
-                if arch_tag in ("decoupled_v10", "decoupled_v11") or (
+                if arch_tag == "decoupled_v12_preheal" or (
+                    out_dim == V12_OUT_DIM and resolved_obs_dim == V12_POLICY_OBS_DIM
+                ):
+                    self.is_v12_preheal = True
+                    self.is_decoupled_v10 = True
+                    self.is_hybrid = True
+                elif arch_tag in ("decoupled_v10", "decoupled_v11") or (
                     out_dim == V10_GOAL_DIM + V10_POSTURE_DIM + 2
                     and resolved_obs_dim in (V10_POLICY_OBS_DIM, V11_POLICY_OBS_DIM)
                 ):
+                    self.is_v12_preheal = False
                     self.is_decoupled_v10 = True
                     self.is_hybrid = True
                 elif out_dim == NUM_ACTIONS + 2:
@@ -598,12 +751,22 @@ class SentryPolicyAdapter:
         if "goal_head.weight" in state_dict and "posture_head.weight" in state_dict:
             goal_dim_pt = int(state_dict["goal_head.weight"].shape[0])
             posture_dim_pt = int(state_dict["posture_head.weight"].shape[0])
-            model: nn.Module = DecoupledSemanticActorCritic(
-                obs_dim=resolved_obs_dim,
-                goal_dim=goal_dim_pt,
-                posture_dim=posture_dim_pt,
-                hidden=hidden_dim,
-            )
+            if "heal_head.weight" in state_dict:
+                model: nn.Module = V12PreHealActorCritic(
+                    obs_dim=resolved_obs_dim,
+                    goal_dim=goal_dim_pt,
+                    posture_dim=posture_dim_pt,
+                    hidden=hidden_dim,
+                )
+                self.is_v12_preheal = True
+            else:
+                model = DecoupledSemanticActorCritic(
+                    obs_dim=resolved_obs_dim,
+                    goal_dim=goal_dim_pt,
+                    posture_dim=posture_dim_pt,
+                    hidden=hidden_dim,
+                )
+                self.is_v12_preheal = False
             self.is_decoupled_v10 = True
             self.is_hybrid = True
         elif "offset_head.weight" in state_dict:
@@ -690,13 +853,42 @@ class SentryPolicyAdapter:
         return float(cx), float(cy), True
 
     @torch.inference_mode()
-    def predict_v10_action(self, obs: Any) -> Tuple[int, int, Tuple[float, float]]:
-        """Run deterministic CPU inference for a V10 decoupled model -> (goal_id, posture_id, (dx_norm, dy_norm))."""
+    def predict_v12_action(self, obs: Any) -> Tuple[int, int, Tuple[float, float], bool]:
+        """Run deterministic CPU inference for a V12 Pre-Heal model -> (goal_id, posture_id, (dx, dy), pre_heal)."""
         arr = self.validate_obs(obs)
         t = torch.from_numpy(arr).unsqueeze(0)
         out = self.model(t)
-        if isinstance(out, tuple) and len(out) == 4:
-            goal_logits, posture_logits, offset_mean, _ = out
+        if isinstance(out, tuple) and len(out) == 5:
+            goal_logits, posture_logits, offset_mean, heal_logit, _ = out
+            return (
+                int(torch.argmax(goal_logits, dim=-1).item()),
+                int(torch.argmax(posture_logits, dim=-1).item()),
+                (float(offset_mean[0, 0].item()), float(offset_mean[0, 1].item())),
+                bool(float(heal_logit[0].item()) > 0.0),
+            )
+        if isinstance(out, torch.Tensor) and out.shape[-1] == V12_OUT_DIM:
+            goal_logits = out[:, :V10_GOAL_DIM]
+            posture_logits = out[:, V10_GOAL_DIM : V10_GOAL_DIM + V10_POSTURE_DIM]
+            dx_n = float(out[0, V10_GOAL_DIM + V10_POSTURE_DIM].item())
+            dy_n = float(out[0, V10_GOAL_DIM + V10_POSTURE_DIM + 1].item())
+            heal_logit = float(out[0, V10_GOAL_DIM + V10_POSTURE_DIM + 2].item())
+            return (
+                int(torch.argmax(goal_logits, dim=-1).item()),
+                int(torch.argmax(posture_logits, dim=-1).item()),
+                (dx_n, dy_n),
+                bool(heal_logit > 0.0),
+            )
+        g_id, p_id, off = self.predict_v10_action(obs)
+        return g_id, p_id, off, False
+
+    @torch.inference_mode()
+    def predict_v10_action(self, obs: Any) -> Tuple[int, int, Tuple[float, float]]:
+        """Run deterministic CPU inference for a V10/V11/V12 decoupled model -> (goal_id, posture_id, (dx_norm, dy_norm))."""
+        arr = self.validate_obs(obs)
+        t = torch.from_numpy(arr).unsqueeze(0)
+        out = self.model(t)
+        if isinstance(out, tuple) and len(out) in (4, 5):
+            goal_logits, posture_logits, offset_mean = out[0], out[1], out[2]
             dx_n = float(offset_mean[0, 0].item())
             dy_n = float(offset_mean[0, 1].item())
             return (
@@ -704,7 +896,7 @@ class SentryPolicyAdapter:
                 int(torch.argmax(posture_logits, dim=-1).item()),
                 (dx_n, dy_n),
             )
-        if isinstance(out, torch.Tensor) and out.shape[-1] == V10_GOAL_DIM + V10_POSTURE_DIM + 2:
+        if isinstance(out, torch.Tensor) and out.shape[-1] in (V10_GOAL_DIM + V10_POSTURE_DIM + 2, V12_OUT_DIM):
             goal_logits = out[:, :V10_GOAL_DIM]
             posture_logits = out[:, V10_GOAL_DIM : V10_GOAL_DIM + V10_POSTURE_DIM]
             dx_n = float(out[0, V10_GOAL_DIM + V10_POSTURE_DIM].item())
