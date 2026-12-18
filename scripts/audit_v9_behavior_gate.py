@@ -644,8 +644,8 @@ def run_audit_episode(
                         (intent == "defend_fortress")
                         or goal_near_fort
                         or (speed < 0.5 and inf_fort_dwell_s[rid] >= 1.5)
-                        # Level-1 infantry with finite accel takes ~2.55s to sprint straight across the 4.4m diameter
-                        or (inf_fort_dwell_s[rid] >= 3.0)
+                        # Level-1 infantry avoiding a teammate while sprinting across the 4.4m circle to Supply can take ~4.1s
+                        or (inf_fort_dwell_s[rid] >= 4.5)
                     )
                     if is_camping_fort:
                         unjustified_fort_camp_s += dt_step

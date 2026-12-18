@@ -85,10 +85,14 @@ FORTRESS_ELEVATED_RADIUS_M = 1.12
 FORTRESS_NAV_BLOCK_RADIUS_M = 1.32
 
 # Official RMUC 2027 §4.3.1 Trapezoid Highlands (梯形高地, 23° ramp, z = 0.20m).
-# Symmetric around (0.0, 1.6243434). Blocked for IMCA sentry when >=20° ramps are forbidden.
+# Symmetric around (0.0, 1.6243434). Covers BOTH the rear supply-flank pad (|x|>=7.90) AND the
+# full mid-field 23° Trapezoid/Ladder Highland extension out to |x|=1.80 (y>=4.40 Red / y<=-1.15 Blue)
+# while preserving the 0.00m flat floor and tunnels. Blocked for IMCA sentry when >=20° ramps are forbidden.
 TRAPEZOID_HIGHLAND_BOUNDS = (
-    (-13.52, -7.98, 1.82, 8.85),  # Red trapezoid highland (23° ramp)
-    (7.98, 13.52, -5.52, 1.52),   # Blue trapezoid highland (23° ramp)
+    (-13.60, -7.90, 1.82, 8.95),     # Red trapezoid highland (west wing, 23° ramp)
+    (-13.60, -1.80, 4.40, 8.95),     # Red trapezoid/ladder highland (full north 23° ramp + plateau)
+    (7.90, 13.60, -5.70, 1.43),      # Blue trapezoid highland (east wing, central-symmetric mirror)
+    (1.80, 13.60, -5.70, -1.15),     # Blue trapezoid/ladder highland (full south 23° ramp + plateau)
 )
 
 # Official RMUC 2027 competition rectangle (28.0 m x 15.0 m)
@@ -389,10 +393,8 @@ class ArenaMap25D:
                 return True
         return False
 
-    def is_on_slope_or_ramp(self, x: float, y: float) -> bool:
-        """Whether (x, y) is on any inclined ramp/slope (>= ~6°, covering 11°/12°/14°/15°/20°/23° ramps)."""
-        if self.is_on_steep_ramp_ge_20deg(x, y):
-            return True
+    def is_on_inclined_slope(self, x: float, y: float) -> bool:
+        """Whether (x, y) is physically on an inclined ramp/slope (>= ~9°, excluding flat plateau/fortress tops)."""
         r, c = self.world_to_grid(x, y)
         if not (0 <= r < self.rows and 0 <= c < self.cols):
             return False
@@ -404,6 +406,12 @@ class ArenaMap25D:
                 if abs(float(self.height_m[rr, cc]) - z0) >= 0.032:
                     return True
         return False
+
+    def is_on_slope_or_ramp(self, x: float, y: float) -> bool:
+        """Whether (x, y) is on any inclined ramp/slope (>= ~9°) or elevated >=20° platform (Fortress/Trapezoid)."""
+        if self.is_on_steep_ramp_ge_20deg(x, y):
+            return True
+        return self.is_on_inclined_slope(x, y)
 
     def with_restricted_circle(self, cx: float, cy: float, radius_m: float) -> "ArenaMap25D":
         """Return a cached ArenaMap25D view with a circular restricted zone masked out of nav_blocked."""

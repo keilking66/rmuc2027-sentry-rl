@@ -531,5 +531,104 @@ def test_v12_4_blue_heavy_no_deep_push_and_sentry_joins_late_base_push() -> None
     assert not env.arena.is_on_steep_ramp_ge_20deg(*tgt_s)
 
 
+def test_v12_5_heavy_stairs_no_loop_and_firmware_heat_limit() -> None:
+    """V12.5: 50W Heavy smoothly climbs 2-step stairs to Assembly without looping at x=±4.86;
+    firmware heat limit prevents self-overheating into 15s gun lockout on Fortress."""
+    arena = load_default_arena()
+    cfg = MatchConfig.v12_imca_preheal(domain_randomization=False)
+    env = RMUC2027SentryEnv(arena=arena, config=cfg, seed=1250)
+    env.reset(seed=1250)
+
+    # 1) 50W Blue Heavy starting in front of Blue 2-step stairs reaches Assembly Station cleanly
+    bh = env.robots["blue_hero_engineer"]
+    bh.alive = True
+    bh.x, bh.y, bh.z = 5.60, 1.62, 0.0
+    bh.vx, bh.vy = 0.0, 0.0
+    bh.target_xy = (2.60, 1.62)
+    bh.planned_goal_xy = None
+    bh.waypoints = []
+    # Keep enemies far away so Heavy isn't killed mid-climb
+    for rid, r in env.robots.items():
+        if r.team == "red":
+            r.alive = False
+    for _ in range(180):  # 7.2s of physics at 25Hz
+        env._physics_substep(0.04)
+        if bh.x <= 3.4:
+            break
+    assert bh.x <= 3.4, f"50W Blue Heavy stalled at 2-step stairs foot! Ended at x={bh.x:.2f}, y={bh.y:.2f}"
+
+    # 2) Firmware heat limiter prevents Infantry from crossing 1.0*max_heat into 15s overheat_locked
+    env.reset(seed=1251)
+    bs2 = env.robots["blue_standard_2"]
+    rs = env.robots["red_sentry"]
+    bs2.alive = rs.alive = True
+    bs2.weakened = rs.weakened = False
+    bs2.x, bs2.y, bs2.z = 7.43, 1.624, 0.15  # flat Blue Fortress top
+    rs.x, rs.y, rs.z = 2.95, -0.87, 0.30     # 5.13m away, clear LOS
+    rs.hp = rs.max_hp = 2000.0
+    bs2.ammo = 200
+    bs2.heat = bs2.max_heat - 15.0
+    for _ in range(150):  # 6.0s continuous combat
+        bs2.x, bs2.y, bs2.z = 7.43, 1.624, 0.15
+        rs.x, rs.y, rs.z = 2.95, -0.87, 0.30
+        env._physics_substep(0.04)
+        assert not bs2.heat_locked, f"Firmware heat limit should prevent self-overheat lock, heat={bs2.heat:.1f}/{bs2.max_heat:.1f}"
+    assert bs2.ammo <= 196 and bs2.heat <= bs2.max_heat, f"Infantry on flat Fortress top must throttle cleanly and fire, ammo={bs2.ammo}, heat={bs2.heat:.1f}/{bs2.max_heat:.1f}"
+
+
+def test_v12_5_forbid_firing_on_terrain_crossing_and_full_trapezoid_blocking() -> None:
+    """V12.5: No firing while crossing inclined ramps/stairs/tunnels/bumpy road;
+    full 23° Trapezoid/Ladder Highland (incl. (-6.30, 5.70)) is strictly blocked; Blue Sentry speed calibrated to ~1.25 m/s."""
+    arena = load_default_arena()
+    cfg = MatchConfig.v12_imca_preheal(domain_randomization=False)
+    env = RMUC2027SentryEnv(arena=arena, config=cfg, seed=1252)
+    env.reset(seed=1252)
+
+    # 1) Blue Sentry calibrated to real field test (~1.25 m/s)
+    assert env.robots["blue_sentry"].speed_mps == pytest.approx(1.25, abs=0.02)
+
+    # 2) Full 23° Trapezoid/Ladder Highland blocked (including previously missed (-6.30, 5.70) & mirror)
+    for pt in ((-6.30, 5.70), (-6.30, 4.80), (6.30, -2.45), (6.30, -1.55)):
+        assert arena.is_on_steep_ramp_ge_20deg(*pt), f"23° Trapezoid/Ladder Highland {pt} must be flagged >=20°!"
+    nav = env._sentry_no_stairs_no_bumpy_no_steep_arena
+    assert nav.astar_path((10.15, 2.27), (-6.30, 5.70)) is None, "Blue Sentry must have NO path onto 23° Ladder Highland!"
+
+    # 3) Late-game base push offset stays tight (<=0.70m) so saturated (+1,+1) cannot drift onto Ladder Highland
+    env.match_time_s = 280.0
+    env.red_outpost_hp = 0.0
+    env.position_owner["red_outpost_pos"] = "blue"
+    env.base_armor_open["red"] = True
+    env._apply_sentry_action("blue", int(TacticalAction.HARASS_ENEMY_MINER), offset_norm=(1.0, 1.0))
+    gx, gy = env.robots["blue_sentry"].target_xy
+    assert gx <= -6.8 and gy <= 4.3 and not arena.is_on_steep_ramp_ge_20deg(gx, gy) and not env.is_in_restricted_zone("blue", gx, gy), (
+        f"Base-push goal drifted off legal flat flank: {(gx, gy)}"
+    )
+    bs_check = env.robots["blue_sentry"]
+    bs_check.x, bs_check.y, bs_check.z = gx, gy, 0.0
+    assert env.can_flat_attack_enemy_base(bs_check), f"Base-push goal {(gx, gy)} must have clean flat-fire LOS to Red Base!"
+
+    # 4) Firing strictly blocked on inclined ramp / bumpy road / tunnel, allowed on flat floor & flat Fortress center
+    bs = env.robots["blue_standard"]
+    rs = env.robots["red_sentry"]
+    bs.alive = rs.alive = True
+    bs.weakened = rs.weakened = False
+    bs.ammo = 100
+    for label, pos, enemy_pos in [
+        ("23deg_ramp", (-6.30, 4.80, 0.12), (-6.30, 2.50, 0.0)),
+        ("bumpy_road", (7.50, 8.00, 0.20), (5.50, 8.00, 0.20)),
+        ("tunnel", (-1.00, 7.60, 0.00), (-3.00, 7.60, 0.00)),
+    ]:
+        bs.x, bs.y, bs.z = pos
+        rs.x, rs.y, rs.z = enemy_pos
+        bs.target_xy = (bs.x, bs.y)
+        bs.waypoints = []
+        ammo_before = bs.ammo
+        for _ in range(15):
+            bs.x, bs.y, bs.z = pos
+            env._physics_substep(0.04)
+        assert bs.ammo == ammo_before, f"Robot fired during terrain crossing ({label})! ammo {ammo_before}->{bs.ammo}"
+
+
+
 
 

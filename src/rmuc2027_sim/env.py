@@ -648,8 +648,18 @@ class MatchConfig:
     enable_proactive_local_avoidance: bool = False
     enable_strict_stair_physics: bool = False
     stair_climb_min_speed_mps: float = 1.20
+    # V12.5: 50W dual-arm Heavy has lower cruise speed (1.45 m/s), so its stair run-up threshold is reduced.
+    heavy_stair_climb_min_speed_mps: float = 0.60
     # V12.4 Team realism: 50W dual-arm Blue Heavy never charges deep into enemy base/fortress
     blue_heavy_no_deep_push: bool = False
+    # V12.5 Realism & real-robot speed calibration:
+    # - Forbid firing while physically crossing terrain (inclined slopes, stairs, tunnels, bumpy road)
+    # - Enforce firmware referee heat limit (stop at 1.0x max_heat instead of self-overheating into 15s lockout)
+    # - Calibrate Blue Sentry speed to real field test (~17.5s Blue Base -> Red Rune/Highway Tunnel ≈ 1.25 m/s)
+    forbid_firing_on_terrain_crossing: bool = False
+    enforce_firmware_heat_limit: bool = False
+    blue_sentry_speed_mps: Optional[float] = None
+    red_sentry_speed_mps: Optional[float] = None
 
     @classmethod
     def v8_realistic(cls, **overrides: Any) -> "MatchConfig":
@@ -781,7 +791,13 @@ class MatchConfig:
             enable_gimbal_tracking_gate=True,
             enable_proactive_local_avoidance=True,
             enable_strict_stair_physics=True,
+            heavy_stair_climb_min_speed_mps=0.60,
             blue_heavy_no_deep_push=True,
+            forbid_firing_on_terrain_crossing=True,
+            enforce_firmware_heat_limit=True,
+            # Real field test: Blue Base -> Red Rune near North Highway Tunnel (~19.5m) takes ~17.5s (~1.12-1.25 m/s)
+            blue_sentry_speed_mps=1.25,
+            red_sentry_speed_mps=1.45,
         )
         v12_defaults.update(overrides)
         return cls.v11_imca_tactical(**v12_defaults)
@@ -1818,7 +1834,22 @@ class RMUC2027SentryEnv:
                         rob.max_hp = s_hp
                         rob.hp = s_hp
                         rob.chassis_power_w = s_pow
-                        rob.speed_mps = estimate_speed_from_power_w("sentry", s_pow)
+                        if rob.team == "blue" and self.config.blue_sentry_speed_mps is not None:
+                            base_s_spd = float(self.config.blue_sentry_speed_mps)
+                            if self.config.domain_randomization:
+                                # Tight real-robot speed DR around 17.5s cross-field test (~1.10..1.45 m/s)
+                                spd_rng = np.random.default_rng(np.random.SeedSequence([self._base_seed, 9227]))
+                                base_s_spd *= float(spd_rng.uniform(0.88, 1.16))
+                            rob.speed_mps = round(base_s_spd, 3)
+                        elif rob.team == "red" and self.config.red_sentry_speed_mps is not None:
+                            base_r_spd = float(self.config.red_sentry_speed_mps)
+                            if self.config.domain_randomization:
+                                # Competitor autonomous Nav2 speed DR (~1.15..2.00 m/s)
+                                spd_rng = np.random.default_rng(np.random.SeedSequence([self._base_seed, 9229]))
+                                base_r_spd *= float(spd_rng.uniform(0.80, 1.38))
+                            rob.speed_mps = round(base_r_spd, 3)
+                        else:
+                            rob.speed_mps = estimate_speed_from_power_w("sentry", s_pow)
                         rob.max_heat = s_heat
                         rob.cooling_per_s = s_cool
                     elif rob.role == "hero_engineer":
@@ -2830,6 +2861,21 @@ class RMUC2027SentryEnv:
                 ehe = self.robots.get(f"{other_team}_hero_engineer")
                 if ehe is not None and ehe.alive and self.can_heavy_lob_enemy_base(ehe):
                     max_m = min(max_m, 0.80)
+                else:
+                    # V12.5: Tighten late-game coordinated base-push offset so Sentry stays on the legal
+                    # enemy-base flat flank with clean LOS (cannot drift 2.5m back behind allies or onto Ladder Highland).
+                    ally_infs_o = [
+                        self.robots[rk]
+                        for rk in (f"{team}_standard", f"{team}_standard_2")
+                        if rk in self.robots and self.robots[rk].alive
+                    ]
+                    enemy_outpost_dead_o = (self.red_outpost_hp <= 0.0) if team == "blue" else (self.blue_outpost_hp <= 0.0)
+                    ally_deep_o = any((sign * a_r.x) < -3.5 for a_r in ally_infs_o)
+                    if (
+                        (bool(self.base_armor_open.get(other_team, False)) and not self._is_base_shielded(other_team))
+                        or (enemy_outpost_dead_o and ally_deep_o and self.match_time_s >= 150.0)
+                    ):
+                        max_m = min(max_m, 0.70)
             s_mode = self._robot_active_terrain_mode(sentry)
             if s_mode == "bumpy_only":
                 snap_arena = self._flat_only_arena
@@ -2856,6 +2902,17 @@ class RMUC2027SentryEnv:
                 cand_y = target[1] + sign * eff_dy_n * max_m * sc
                 snapped = _snap_to_navigable(snap_arena, cand_x, cand_y)
                 cand_safe = self._apply_safety_shield(team, snapped[0], snapped[1])
+                if (
+                    team == "blue"
+                    and self.config.sentry_block_steep_ramps_ge_20deg
+                    and isinstance(self.arena, ArenaMap25D)
+                    and self.arena.is_on_steep_ramp_ge_20deg(cand_safe[0], cand_safe[1])
+                ):
+                    cand_safe = _snap_to_navigable(snap_arena, cand_safe[0], cand_safe[1])
+                    if self.is_in_restricted_zone(team, cand_safe[0], cand_safe[1]) or self.arena.is_on_steep_ramp_ge_20deg(
+                        cand_safe[0], cand_safe[1]
+                    ):
+                        cand_safe = target
                 if (not self.config.enable_v11_tactical_actions) or base_z < 0.22:
                     chosen_target = cand_safe
                     break
@@ -3321,6 +3378,7 @@ class RMUC2027SentryEnv:
                     cur_hdist = math.hypot(ego.x - hx, ego.y - hy)
 
                     # Strong dense survival & retreat gradient when HP < 36%
+                    has_pending_heal = ego.pending_remote_heal_eta_s >= 0.0
                     if hp_frac_end < 0.36:
                         if ego.posture == SentryPosture.ATTACK and (under_fire or local_enemies_7m >= 1):
                             reward -= 0.18
@@ -3328,12 +3386,15 @@ class RMUC2027SentryEnv:
                             reward += 0.06
                         if ego_act_id == int(TacticalAction.RETREAT_TO_SUPPLY):
                             if ego.posture in (SentryPosture.MOVE, SentryPosture.DEFENSE):
-                                reward += 0.10
-                            reward += 0.08 * max(-1.0, min(2.5, prev_hdist - cur_hdist))
-                        elif cur_hdist > 3.0 and (under_fire or local_enemies_7m >= 1):
-                            # Penalize ignoring retreat when critically low (<28%) and still fighting far from heal
+                                reward += 0.12
+                            reward += 0.14 * max(-1.0, min(2.5, prev_hdist - cur_hdist))
+                        elif cur_hdist > 3.0 and (not has_pending_heal):
+                            # V12.5: Penalize lingering at critically low HP (<28%) without retreating or pending heal,
+                            # even if enemies momentarily step >7m away (prevents camping frontline at 20 HP until killed).
                             if hp_frac_end < 0.28:
-                                reward -= 0.12
+                                reward -= 0.22 if (under_fire or local_enemies_7m >= 1) else 0.16
+                            elif under_fire or local_enemies_7m >= 1:
+                                reward -= 0.08
 
                     # Closed-loop survival recovery: dipped <35% HP -> survived & healed back >=75% HP
                     if hp_frac_end < 0.35:
@@ -3343,23 +3404,23 @@ class RMUC2027SentryEnv:
                         and hp_frac_end >= 0.75
                         and self.match_time_s >= self._v11_recovery_cd_until_s
                     ):
-                        reward += 2.0
+                        reward += 2.2
                         self._v11_low_hp_flagged = False
                         self._v11_recovery_cd_until_s = self.match_time_s + 45.0
 
-                    # Opening high-tempo aggression (combat-backed, NO blind coordinate farming while own outpost dies!):
+                    # Opening high-tempo aggression (combat-backed, calibrated for real 1.25 m/s Sentry speed):
                     if self.match_time_s <= 35.0 and hp_frac_end >= 0.55 and (not blue_outpost_under_attack):
                         if ego.x <= 1.5:
                             reward += 0.015 * self._step_ego_direct_dmg
                         if (
                             (not self._v11_opening_invasion_awarded)
-                            and self.match_time_s <= 22.5
+                            and self.match_time_s <= 25.0
                             and ego.x <= -1.5
                             and ego.terrain_leap_cool_remaining_s > 0.0
                         ):
                             reward += 1.2
                             self._v11_opening_invasion_awarded = True
-                        if self.match_time_s >= 12.0 and ego.x > 3.0 and ego.ammo >= 100:
+                        if self.match_time_s >= 16.0 and ego.x > 3.0 and ego.ammo >= 100:
                             reward -= 0.06
 
                     # V12.2 Pure Outcome-Based Pre-Heal Economic Shaping (ZERO ordering bribe!):
@@ -5754,7 +5815,7 @@ class RMUC2027SentryEnv:
                 speed_mult, cool_mult, _, _ = self._sentry_posture_modifiers(r)
                 if has_buyback_boost:
                     # §5.3.2 & Table 5-28: Buyback 2x power boost capped strictly at 200 W (never stacks above 200 W)
-                    max_200w_mult = estimate_speed_from_power_w("sentry", 200.0) / max(0.5, r.speed_mps)
+                    max_200w_mult = (200.0 / 100.0) ** 0.45
                     if r.posture == SentryPosture.MOVE:
                         speed_mult = min(max_200w_mult, max(speed_mult, max_200w_mult))
                     else:
@@ -5989,10 +6050,15 @@ class RMUC2027SentryEnv:
                             v_approach = (
                                 (r.prev_vx * (nx - r.x) + r.prev_vy * (ny - r.y)) / max(1e-6, s_len)
                             )
+                            base_stair_v = (
+                                float(self.config.heavy_stair_climb_min_speed_mps)
+                                if r.role == "hero_engineer"
+                                else float(self.config.stair_climb_min_speed_mps)
+                            )
                             req_stair_v = (
-                                float(self.config.stair_climb_min_speed_mps)
+                                base_stair_v
                                 if r.z <= 0.08
-                                else 0.70 * float(self.config.stair_climb_min_speed_mps)
+                                else 0.70 * base_stair_v
                             )
                             if v_approach < req_stair_v:
                                 stair_ascent_blocked = True
@@ -6074,6 +6140,17 @@ class RMUC2027SentryEnv:
                     (x_before, y_before), (r.x, r.y), max_step_m=ordinary_step_limit
                 ):
                     r.fire_block_reason = "terrain_step"
+                # V12.5: Strictly forbid firing while physically crossing terrain (inclined ramps/slopes,
+                # 1/2/3-step stairs, tunnels, or bumpy road; flat Fortress/Highland tops remain combat-eligible).
+                elif self.config.forbid_firing_on_terrain_crossing and (
+                    cad_arena.is_on_inclined_slope(r.x, r.y)
+                    or cad_arena.is_on_one_step_stairs(r.x, r.y)
+                    or cad_arena.is_on_central_stairs(r.x, r.y)
+                    or cad_arena.is_on_heavy_stairs(r.x, r.y)
+                    or cad_arena.is_on_bumpy_road(r.x, r.y)
+                    or cad_arena.is_in_tunnel(r.x, r.y)
+                ):
+                    r.fire_block_reason = "terrain_crossing"
 
             if enable_terrain_leap:
                 self._update_terrain_leap_buffs(r, cad_arena, dt)
@@ -6216,7 +6293,12 @@ class RMUC2027SentryEnv:
             if shooter.role == "sentry":
                 _, _, _, shot_heat_mult = self._sentry_posture_modifiers(shooter)
             shot_heat = shooter.heat_per_shot * shot_heat_mult
-            if shooter.heat + shot_heat > shooter.max_heat * 1.1:
+            heat_cap = (
+                shooter.max_heat - 1e-6
+                if self.config.enforce_firmware_heat_limit
+                else shooter.max_heat * 1.1
+            )
+            if shooter.heat + shot_heat > heat_cap:
                 continue
 
             shooter_atk_mult = self._robot_combat_modifiers(shooter)[0] if enable_large_rune else 1.0
