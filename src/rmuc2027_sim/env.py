@@ -857,6 +857,10 @@ class RobotState:
     navigation_stall_s: float = 0.0
     navigation_replans: int = 0
     stall_anchor_xy: Optional[Tuple[float, float]] = None
+    # P1a (V12.8): Short-horizon (3.5s) blocked-disk detour memory to stop A* dual-exit ping-pong around stalled robots
+    detour_blocked_disks: List[Tuple[float, float, float, float]] = field(default_factory=list)
+    _avoid_side: int = 0
+    _avoid_side_until_s: float = -1e9
     locked_target_id: Optional[str] = None
 
     # Heavy Robot (重装机器人) state
@@ -2190,6 +2194,18 @@ class RMUC2027SentryEnv:
             return self.config.red_sentry_step_limit_m
         return self.config.sentry_step_limit_m
 
+    def _active_detour_disks(self, robot: RobotState) -> Tuple[Tuple[float, float, float], ...]:
+        """Prune expired or cleared blocked-disk detour memories and return active (cx, cy, radius_m) tuples."""
+        if not robot.detour_blocked_disks:
+            return ()
+        now = float(self.match_time_s)
+        kept = [
+            d for d in robot.detour_blocked_disks
+            if d[3] > now and math.hypot(d[0] - robot.x, d[1] - robot.y) <= 3.5
+        ]
+        robot.detour_blocked_disks = kept
+        return tuple((d[0], d[1], d[2]) for d in kept)
+
     def _plan_height_aware_path(
         self, robot: RobotState, goal: Tuple[float, float], limit: float
     ) -> List[Tuple[float, float]]:
@@ -2200,10 +2216,21 @@ class RMUC2027SentryEnv:
             start = _snap_to_navigable(arena, *start)
         if not arena.is_navigable(*goal):
             goal = _snap_to_navigable(arena, *goal)
-        if arena.can_move(start, goal, max_step_m=limit) and self._segment_avoids_restricted(
+        active_disks = self._active_detour_disks(robot)
+        if (not active_disks) and arena.can_move(start, goal, max_step_m=limit) and self._segment_avoids_restricted(
             robot.team, start, goal
         ):
             return [goal]
+        if active_disks:
+            raw_det = arena.astar_path(
+                start, goal, max_step_m=limit, heuristic_weight=1.5, blocked_disks=active_disks
+            )
+            if raw_det:
+                pts_det: List[Tuple[float, float]] = []
+                for idx in range(4, len(raw_det) - 1, 4):
+                    pts_det.append(raw_det[idx])
+                pts_det.append(goal)
+                return pts_det
 
         # Reuse routes between nearby positions with clear access to the same grid anchors.
         def anchor(point: Tuple[float, float]) -> Tuple[int, int]:
@@ -2400,7 +2427,7 @@ class RMUC2027SentryEnv:
         escape_pt: Optional[Tuple[float, float]] = None
         if self.config.enable_robot_collision:
             nearest_blk = None
-            nearest_d = 1.05
+            nearest_d = 1.15
             for oid in self._robot_order:
                 if oid == robot.robot_id:
                     continue
@@ -2412,6 +2439,20 @@ class RMUC2027SentryEnv:
                     nearest_d = od
                     nearest_blk = o
             if nearest_blk is not None:
+                # P1a (V12.8): Record a 3.5s blocked-disk memory around the blocking robot's chokepoint
+                # so A* routes cleanly around the open alternate exit instead of ping-ponging back!
+                r_blk = min(
+                    0.95,
+                    self._robot_collision_radius(robot.role)
+                    + self._robot_collision_radius(nearest_blk.role)
+                    + 0.35,
+                )
+                now_t = float(self.match_time_s)
+                robot.detour_blocked_disks = [
+                    d for d in robot.detour_blocked_disks
+                    if d[3] > now_t and math.hypot(d[0] - nearest_blk.x, d[1] - nearest_blk.y) >= 0.45
+                ][-2:]
+                robot.detour_blocked_disks.append((float(nearest_blk.x), float(nearest_blk.y), r_blk, now_t + 3.5))
                 # Candidate escape directions: perpendicular left/right and away from blocker
                 ax = (robot.x - nearest_blk.x) / nearest_d
                 ay = (robot.y - nearest_blk.y) / nearest_d
@@ -2438,15 +2479,30 @@ class RMUC2027SentryEnv:
                                 escape_pt = (ex, ey)
                             break
 
+        active_disks = self._active_detour_disks(robot)
         start_pt = escape_pt if escape_pt is not None else (robot.x, robot.y)
         if limit is not None:
             p0 = start_pt if nav_arena.is_navigable(*start_pt) else _snap_to_navigable(nav_arena, *start_pt)
             p1 = goal if nav_arena.is_navigable(*goal) else _snap_to_navigable(nav_arena, *goal)
-            route = nav_arena.astar_path(p0, p1, max_step_m=limit, heuristic_weight=1.5)
+            route = (
+                nav_arena.astar_path(p0, p1, max_step_m=limit, heuristic_weight=1.5, blocked_disks=active_disks)
+                if active_disks
+                else None
+            )
+            if not route:
+                robot.detour_blocked_disks.clear()
+                route = nav_arena.astar_path(p0, p1, max_step_m=limit, heuristic_weight=1.5)
         else:
             p0 = _snap_to_navigable(nav_arena, *start_pt)
             p1 = _snap_to_navigable(nav_arena, goal[0], goal[1])
-            raw = nav_arena.astar_path(p0, p1, heuristic_weight=1.5)
+            raw = (
+                nav_arena.astar_path(p0, p1, heuristic_weight=1.5, blocked_disks=active_disks)
+                if active_disks
+                else None
+            )
+            if not raw:
+                robot.detour_blocked_disks.clear()
+                raw = nav_arena.astar_path(p0, p1, heuristic_weight=1.5)
             if raw:
                 comp = self._compress_unrestricted_route(raw, nav_arena=nav_arena)
                 # Keep the immediate orthogonal escape step (raw[1]) so a robot tucked in a 1-cell
@@ -3165,25 +3221,25 @@ class RMUC2027SentryEnv:
                     self._plan_waypoints(he, _semantic_anchor(self.arena, "workbench", team))
                 else:
                     self._plan_waypoints(he, self._heavy_combat_target(team))
-            std = self.robots[f"{team}_standard"]
-            if std.alive:
-                if std.weakened or std.needs_supply_heal:
-                    self._plan_waypoints(std, _semantic_anchor(self.arena, "supply", team))
-                else:
-                    self._plan_waypoints(std, self._infantry_tactical_target(team, slot=1))
-            std2 = self.robots.get(f"{team}_standard_2")
-            if std2 is not None and std2.alive:
-                if std2.weakened or std2.needs_supply_heal:
-                    self._plan_waypoints(std2, _semantic_anchor(self.arena, "supply", team))
+            # P1a (V12.8): Alternate Infantry 1/2 planning order per tick to eliminate systematic slot-1/slot-2 bias
+            # while preserving mutual anti-crowding reads.
+            slot_order = (1, 2) if (int(round(self.match_time_s * 2.0)) % 2 == 0) else (2, 1)
+            for slot in slot_order:
+                rob_s = self.robots.get(f"{team}_standard" if slot == 1 else f"{team}_standard_2")
+                if rob_s is None or not rob_s.alive:
+                    continue
+                if rob_s.weakened or rob_s.needs_supply_heal:
+                    self._plan_waypoints(rob_s, _semantic_anchor(self.arena, "supply", team))
                 elif (
-                    (not self.config.enable_utility_npc_ai)
+                    slot == 2
+                    and (not self.config.enable_utility_npc_ai)
                     and self.team_opening_rune_enabled[team]
                     and not self.rune_activated[team]
                     and self.match_time_s < self.config.opening_rune_window_s
                 ):
-                    self._plan_waypoints(std2, self._opening_rune_point(team))
+                    self._plan_waypoints(rob_s, self._opening_rune_point(team))
                 else:
-                    self._plan_waypoints(std2, self._infantry_tactical_target(team, slot=2))
+                    self._plan_waypoints(rob_s, self._infantry_tactical_target(team, slot=slot))
 
         # Exact average 2 Hz stepping with 25 Hz physics (12 / 13 substeps alternating)
         exact_substeps = self.config.decision_dt / self.config.physics_dt + self._substep_residual
@@ -6047,12 +6103,17 @@ class RMUC2027SentryEnv:
                                 if approach > -0.15 or od < r_sum + 0.22:
                                     w_av = ((d_avoid - od) / d_avoid) ** 1.15
                                     # Choose passing side: for stationary/slow teammates, steer smoothly toward goal side
-                                    # instead of oscillating; for head-on cars, use right-hand rule to avoid mirror deadlock.
+                                    # with 0.6s side-lock to prevent 25 Hz left/right tangent jitter beside walls.
                                     other_spd = math.hypot(other_r.vx, other_r.vy)
                                     if other_r.team == r.team and other_spd < 0.65:
-                                        cross_g = ux * to_y - uy * to_x
-                                        tang_x, tang_y = (-to_y, to_x) if cross_g >= 0.0 else (to_y, -to_x)
+                                        if self.match_time_s < r._avoid_side_until_s and r._avoid_side != 0:
+                                            side_s = r._avoid_side
+                                        else:
+                                            cross_g = ux * to_y - uy * to_x
+                                            side_s = 1 if cross_g >= 0.0 else -1
+                                        tang_x, tang_y = (-to_y, to_x) if side_s > 0 else (to_y, -to_x)
                                     else:
+                                        side_s = -1
                                         tang_x, tang_y = to_y, -to_x
                                     cand_tx, cand_ty = r.x + tang_x * 0.45, r.y + tang_y * 0.45
                                     tang_blocked = not (
@@ -6068,7 +6129,10 @@ class RMUC2027SentryEnv:
                                         ):
                                             tang_blocked = True
                                     if tang_blocked:
+                                        side_s = -side_s
                                         tang_x, tang_y = -tang_x, -tang_y
+                                    r._avoid_side = side_s
+                                    r._avoid_side_until_s = self.match_time_s + 0.60
                                     tang_gain = 1.45 + 1.15 * max(0.0, approach)
                                     avoid_x += tang_x * w_av * tang_gain - to_x * w_av * 0.70
                                     avoid_y += tang_y * w_av * tang_gain - to_y * w_av * 0.70

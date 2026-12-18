@@ -982,12 +982,16 @@ class ArenaMap25D:
         *,
         max_step_m: Optional[float] = None,
         heuristic_weight: float = 1.0,
+        blocked_disks: Sequence[Tuple[float, float, float]] = (),
     ) -> Optional[list[Tuple[float, float]]]:
         """8-connected A* path on ``nav_blocked``.
 
         Returns a list of ``(x, y)`` world coordinates from ``p0`` to ``p1``,
         or ``None`` if either endpoint is blocked or no path exists.
         A heuristic weight above 1 trades shortest-path optimality for speed.
+        Optional ``blocked_disks`` = ``((cx, cy, radius_m), ...)`` temporarily masks
+        robot-occupied chokepoints during stall detour replanning with zero overhead
+        when empty.
         """
         sr, sc = self.world_to_grid(float(p0[0]), float(p0[1]))
         gr, gc = self.world_to_grid(float(p1[0]), float(p1[1]))
@@ -1021,6 +1025,28 @@ class ArenaMap25D:
         g_score[start_cell] = 0.0
         came_from: dict[Tuple[int, int], Tuple[int, int]] = {}
         closed = bytearray(rows * cols)
+        if blocked_disks:
+            res = float(self.resolution_m)
+            inv_res = 1.0 / res
+            goal_cell = gr * cols + gc
+            for dcx, dcy, dr_m in blocked_disks:
+                cr, cc = self.world_to_grid(float(dcx), float(dcy))
+                r_cells = int(math.ceil(float(dr_m) * inv_res))
+                r2 = float(dr_m) * float(dr_m)
+                r_lo = max(0, cr - r_cells)
+                r_hi = min(rows - 1, cr + r_cells)
+                c_lo = max(0, cc - r_cells)
+                c_hi = min(cols - 1, cc + r_cells)
+                for rr in range(r_lo, r_hi + 1):
+                    wy = self.y_min + (rr + 0.5) * res
+                    dy2 = (wy - float(dcy)) ** 2
+                    row_off = rr * cols
+                    for cc_i in range(c_lo, c_hi + 1):
+                        wx = self.x_min + (cc_i + 0.5) * res
+                        if (wx - float(dcx)) ** 2 + dy2 <= r2:
+                            cid = row_off + cc_i
+                            if cid != start_cell and cid != goal_cell:
+                                closed[cid] = 1
         diag_extra = _DIAGONAL_COST - 2.0
         heappop = heapq.heappop
         heappush = heapq.heappush
@@ -1034,12 +1060,18 @@ class ArenaMap25D:
                 h0 = lh0
         open_heap: list[Tuple[float, float, int, int]] = [(heuristic_weight * h0, 0.0, sr, sc)]
 
+        expansions = 0
+        max_expansions = 16000 if blocked_disks else 0
         while open_heap:
             _, g_cur, r, c = heappop(open_heap)
             cell = r * cols + c
             if closed[cell]:
                 continue
             closed[cell] = 1
+            if max_expansions:
+                expansions += 1
+                if expansions > max_expansions:
+                    return None
 
             if r == gr and c == gc:
                 path_cells: list[Tuple[int, int]] = [(r, c)]

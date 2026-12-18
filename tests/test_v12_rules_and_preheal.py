@@ -747,6 +747,48 @@ def test_v12_7_hysteresis_tier_a_economy_bumpy_guard_and_dynamic_lob() -> None:
     assert env.team_heavy_lob_spot_idx["blue"] == 2, "Repeated harassment (>=2) must fall back to farthest safest B3"
 
 
+def test_v12_8_p1a_blocked_choke_detour_memory_and_sidelock() -> None:
+    """V12.8 P1a: Blocked-disk detour memory + 0.6s avoidance side-lock eliminates dual-exit A* ping-pong."""
+    arena = load_default_arena()
+    cfg = MatchConfig.v12_imca_preheal(domain_randomization=False)
+    env = RMUC2027SentryEnv(arena=arena, config=cfg, seed=2071)
+    env.reset(seed=2071)
+    for rid, r in env.robots.items():
+        if rid not in ("blue_sentry", "blue_standard_2"):
+            r.alive = False
+            r.respawn_required_s = 1e9
+
+    bs = env.robots["blue_sentry"]
+    bs.alive = True
+    bs.x, bs.y, bs.z = 2.83, 3.27, 0.30
+    b2 = env.robots["blue_standard_2"]
+    b2.alive = True
+    b2.x, b2.y, b2.z = 2.80, 2.20, 0.30
+    b2.terrain_mode = "tunnel_only"
+    b2.needs_supply_heal = True
+    env._plan_waypoints(b2, (11.80, 6.75))
+
+    rev = 0
+    prev_dir = None
+    arrived_t = None
+    for _ in range(45):
+        for _ in range(12):
+            bs.x, bs.y, bs.z, bs.vx, bs.vy = 2.83, 3.27, 0.30, 0.0, 0.0
+            env._physics_substep(0.04)
+            sp = math.hypot(b2.vx, b2.vy)
+            if sp > 0.3:
+                d = (b2.vx / sp, b2.vy / sp)
+                if prev_dir is not None and (d[0] * prev_dir[0] + d[1] * prev_dir[1]) < -0.35:
+                    rev += 1
+                prev_dir = d
+        if arrived_t is None and math.hypot(b2.x - 11.80, b2.y - 6.75) <= 2.2:
+            arrived_t = env.match_time_s
+            break
+    assert arrived_t is not None and arrived_t < 15.0, f"Detour should reach Supply promptly, got {arrived_t}"
+    assert rev <= 2, f"Detour must not ping-pong beside blocked ramp, got {rev} reversals"
+
+
+
 
 
 
