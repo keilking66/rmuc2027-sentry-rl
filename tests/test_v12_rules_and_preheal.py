@@ -223,3 +223,198 @@ def test_v12_2_full_hp_retreat_and_home_camp_penalized() -> None:
     _, r_retreat, _, _, _ = env.step((int(TacticalAction.RETREAT_TO_SUPPLY), 2, 0.0, 0.0, 0.0))
     assert r_retreat < -0.40, f"Full-HP RETREAT_TO_SUPPLY in Supply should be heavily penalized, got {r_retreat:.3f}"
 
+
+def test_v12_3_ballistic_occlusion_and_friendly_fire() -> None:
+    """V12.3: Intervening enemy intercepts shots; sudden teammate intrusion causes friendly fire; steady teammate holds fire."""
+    arena = load_default_arena()
+    cfg = MatchConfig.v12_imca_preheal(domain_randomization=False)
+    env = RMUC2027SentryEnv(arena=arena, config=cfg, seed=1230)
+    env.reset(seed=1230)
+    for r in env.robots.values():
+        r.alive = False
+        r.respawn_required_s = 1e9
+
+    bs = env.robots["blue_sentry"]
+    rs = env.robots["red_sentry"]
+    r_blk = env.robots["red_standard"]
+    b_ally = env.robots["blue_standard"]
+
+    # 1) Enemy body-blocking: red_standard stands between blue_sentry and locked red_sentry on open corridor
+    for r in (bs, rs, r_blk):
+        r.alive = True
+        r.weakened = False
+        r.needs_supply_heal = False
+        r.waypoints = []
+    bs.x, bs.y, bs.z = 10.0, 4.6, 0.0
+    r_blk.x, r_blk.y, r_blk.z = 8.4, 4.6, 0.0
+    rs.x, rs.y, rs.z = 6.8, 4.6, 0.0
+    bs.target_xy, r_blk.target_xy, rs.target_xy = (bs.x, bs.y), (r_blk.x, r_blk.y), (rs.x, rs.y)
+    bs.gimbal_yaw_rad, bs.gimbal_pitch_rad = math.pi, 0.0
+    bs.locked_target_id = "red_sentry"
+    bs.ammo = 300
+    r_blk.hp = r_blk.max_hp = 250.0
+    rs.hp = rs.max_hp = 400.0
+    # Prevent red robots from firing so we isolate blue_sentry's bullet interception
+    r_blk.ammo = 0
+    rs.ammo = 0
+    for _ in range(15):
+        bs.fire_cooldown_s = 0.0
+        bs.heat = 0.0
+        env._physics_substep(0.04)
+    assert r_blk.hp < 250.0, "Intervening enemy should intercept shots meant for rear target"
+    assert rs.hp == pytest.approx(400.0), "Rear enemy shielded by front enemy should take 0 damage"
+
+    # 2) Teammate steadily blocking line of fire -> holds fire (0 ammo consumed)
+    r_blk.alive = False
+    b_ally.alive = True
+    b_ally.weakened = False
+    b_ally.ammo = 0
+    b_ally.x, b_ally.y, b_ally.z = 8.4, 4.6, 0.0
+    b_ally.target_xy = (8.4, 4.6)
+    b_ally.waypoints = []
+    b_ally.hp = b_ally.max_hp = 250.0
+    bs.last_fired_time_s = env.match_time_s - 2.0  # Not mid-burst
+    bs.locked_target_id = "red_sentry"
+    bs.fire_cooldown_s = 0.0
+    ammo0 = bs.ammo
+    env._physics_substep(0.04)
+    assert bs.ammo == ammo0 and bs.fire_block_reason == "friendly_line_of_fire"
+
+    # 3) Teammate suddenly steps into an active burst (within 0.12s reaction window) -> real friendly fire!
+    bs._friendly_block_id = None
+    bs.last_fired_time_s = env.match_time_s - 0.04
+    for _ in range(4):
+        bs.fire_cooldown_s = 0.0
+        bs.heat = 0.0
+        bs.last_fired_time_s = env.match_time_s - 0.04
+        env._physics_substep(0.04)
+    assert env.friendly_fire_hits >= 1 and b_ally.hp < 250.0, (
+        f"Sudden teammate intrusion mid-burst must cause friendly fire (hits={env.friendly_fire_hits}, hp={b_ally.hp})"
+    )
+
+
+def test_v12_3_gimbal_tracking_fire_control_gate() -> None:
+    """V12.3: Fire-control withholds shots until gimbal slews within alignment tolerance of vision target."""
+    arena = load_default_arena()
+    cfg = MatchConfig.v12_imca_preheal(domain_randomization=False)
+    env = RMUC2027SentryEnv(arena=arena, config=cfg, seed=1231)
+    env.reset(seed=1231)
+    for r in env.robots.values():
+        r.alive = False
+        r.respawn_required_s = 1e9
+
+    bs = env.robots["blue_sentry"]
+    rs = env.robots["red_sentry"]
+    bs.alive = rs.alive = True
+    bs.weakened = rs.weakened = False
+    bs.needs_supply_heal = rs.needs_supply_heal = False
+    bs.x, bs.y, bs.z = 10.0, 4.6, 0.0
+    rs.x, rs.y, rs.z = 7.0, 4.6, 0.0
+    bs.target_xy, rs.target_xy = (bs.x, bs.y), (rs.x, rs.y)
+    bs.waypoints, rs.waypoints = [], []
+    bs.ammo, rs.ammo = 300, 0
+    # Point blue gimbal 180° away (+x instead of -x toward red_sentry)
+    bs.gimbal_yaw_rad = 0.0
+    bs.gimbal_pitch_rad = 0.0
+    bs.locked_target_id = "red_sentry"
+    bs.fire_cooldown_s = 0.0
+
+    # Immediate substep: gimbal is ~180° off -> must hold fire and not waste ammo
+    env._physics_substep(0.04)
+    assert bs.ammo == 300 and bs.fire_block_reason == "gimbal_tracking"
+
+    # After ~0.6s (16 substeps at 360°/s), gimbal catches up and begins firing
+    for _ in range(16):
+        env._physics_substep(0.04)
+    assert bs.ammo < 300, "Once gimbal tracks onto target, fire-control must release shots"
+
+
+def test_v12_3_proactive_local_avoidance_passes_head_on() -> None:
+    """V12.3: Two head-on robots proactively steer past each other without deadlocking."""
+    arena = load_default_arena()
+    cfg = MatchConfig.v12_imca_preheal(domain_randomization=False)
+    env = RMUC2027SentryEnv(arena=arena, config=cfg, seed=1232)
+    env.reset(seed=1232)
+    for r in env.robots.values():
+        r.alive = False
+        r.respawn_required_s = 1e9
+
+    r1 = env.robots["blue_standard"]
+    r2 = env.robots["blue_standard_2"]
+    r1.alive = r2.alive = True
+    r1.weakened = r2.weakened = False
+    r1.x, r1.y, r1.z = -2.0, 5.2, 0.0
+    r2.x, r2.y, r2.z = 2.0, 5.2, 0.0
+    # Place on open flat corridor (y=4.5, x in [6.5, 10.5]) so no obstacles interfere
+    r1.x, r1.y, r1.z = 6.8, 4.5, 0.0
+    r2.x, r2.y, r2.z = 10.2, 4.5, 0.0
+    r1.target_xy = (10.2, 4.5)
+    r2.target_xy = (6.8, 4.5)
+    r1.waypoints = [(10.2, 4.5)]
+    r2.waypoints = [(6.8, 4.5)]
+    for _ in range(60):  # 2.4s
+        env._physics_substep(0.04)
+    assert r1.x > 9.0 and r2.x < 8.0, f"Head-on robots should pass cleanly, got r1.x={r1.x:.2f}, r2.x={r2.x:.2f}"
+
+
+def test_v12_3_two_step_stairs_full_crossing_and_runup_speed() -> None:
+    """V12.3: 2-step stairs require full end-to-end crossing (both up & down) and ascent run-up speed."""
+    arena = load_default_arena()
+    cfg = MatchConfig.v12_imca_preheal(domain_randomization=False)
+    env = RMUC2027SentryEnv(arena=arena, config=cfg, seed=1233)
+    env.reset(seed=1233)
+    std = env.robots["blue_standard"]
+    std.alive = True
+    std.weakened = False
+    env._clear_terrain_leap_buffs(std)
+
+    # 1) Partial step from highland onto middle 0.20m terrace does NOT grant buff
+    std.x, std.y, std.z = 3.60, 1.50, 0.30
+    env._update_terrain_leap_buffs(std, env.arena, 0.04)
+    env.match_time_s += 0.5
+    std.x, std.y, std.z = 4.40, 1.50, 0.20
+    env._update_terrain_leap_buffs(std, env.arena, 0.04)
+    assert std.terrain_leap_def_remaining_s == pytest.approx(0.0), "Stopping on middle terrace must NOT grant buff"
+
+    # 2) Completing full descent onto flat floor (x >= 5.0, z = 0.0) within 5s GRANTS highland buff!
+    env.match_time_s += 0.6
+    std.x, std.y, std.z = 5.15, 1.50, 0.00
+    env._update_terrain_leap_buffs(std, env.arena, 0.04)
+    assert std.terrain_leap_def_remaining_s > 0.0 and "highland" in std.terrain_leap_active_kinds
+
+    # 3) Ascending a vertical stair riser from 0 speed is blocked; descending from 0 speed succeeds
+    for r in env.robots.values():
+        if r.robot_id != "blue_standard":
+            r.alive = False
+            r.respawn_required_s = 1e9
+    std.x, std.y, std.z = 4.89, 1.50, 0.00
+    std.vx = std.vy = std.prev_vx = std.prev_vy = 0.0
+    std.target_xy = (3.50, 1.50)
+    std.waypoints = [(3.50, 1.50)]
+    runup_inserted = False
+    for _ in range(8):
+        env._physics_substep(0.04)
+        if len(std.waypoints) >= 2 and std.waypoints[0][0] > 5.0:
+            runup_inserted = True
+            break
+    assert std.z < 0.05, f"Standstill robot must NOT instantly climb vertical stair riser without run-up (z={std.z:.2f})"
+    assert runup_inserted, f"Expected automatic run-up backup waypoint to be inserted, got waypoints={std.waypoints}"
+    # Now give robot momentum (>= 1.2 m/s) after run-up and verify it climbs smoothly onto the 0.20m terrace!
+    for _ in range(35):
+        env._physics_substep(0.04)
+    assert std.z >= 0.18, f"After backing up and building speed, robot should climb 2-step stairs cleanly (z={std.z:.2f})"
+
+
+def test_v12_3_authentic_cad_central_los_no_phantom_wall() -> None:
+    """V12.3: Uses authentic official RMUC 2027 3D CAD heightfield — no phantom 2.2m wall at (-2.0, +2.7)."""
+    arena = load_default_arena()
+    cfg = MatchConfig.v12_imca_preheal(domain_randomization=False)
+    env = RMUC2027SentryEnv(arena=arena, config=cfg, seed=1234)
+    cy = 0.5 * (env.arena.y_min + env.arena.y_max)
+    # Authentic CAD is completely open at (-2.0, +2.7) (height ~0.33m), so 05:41 shot has clear LOS
+    assert env.arena.line_of_sight_3d((-2.95, 4.12, 0.75), (-1.38, 1.80, 0.68)) is True
+    # Real central assembly structure in official 3D CAD still blocks shots passing through center
+    assert env.arena.line_of_sight_3d((-2.5, cy, 0.97), (2.5, cy, 0.97)) is False
+
+
+

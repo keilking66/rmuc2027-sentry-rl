@@ -639,6 +639,15 @@ class MatchConfig:
     enable_official_starting_zone_spawn: bool = False
     use_v12_preheal_obs: bool = False
     enable_v12_preheal_action: bool = False
+    # V12.3 Realism upgrades: robot ballistic occlusion + friendly fire, gimbal tracking fire-control gate,
+    # proactive local obstacle avoidance, bidirectional full stair crossing + ascent run-up velocity requirement.
+    enable_robot_ballistic_occlusion: bool = False
+    friendly_fire_reaction_window_s: float = 0.08
+    enable_gimbal_tracking_gate: bool = False
+    gimbal_align_tolerance_deg: float = 5.5
+    enable_proactive_local_avoidance: bool = False
+    enable_strict_stair_physics: bool = False
+    stair_climb_min_speed_mps: float = 1.20
 
     @classmethod
     def v8_realistic(cls, **overrides: Any) -> "MatchConfig":
@@ -763,6 +772,13 @@ class MatchConfig:
             use_v12_preheal_obs=True,
             enable_v12_preheal_action=True,
             supply_camp_penalty_per_s=0.60,
+            # V12.3: Use authentic official RMUC 2027 3D CAD heightfield directly (disable legacy V8 hack
+            # that falsely extruded 3840 inflated nav_blocked cells into 2.2m phantom walls on Central Highland).
+            enforce_central_obstacle_los_height=False,
+            enable_robot_ballistic_occlusion=True,
+            enable_gimbal_tracking_gate=True,
+            enable_proactive_local_avoidance=True,
+            enable_strict_stair_physics=True,
         )
         v12_defaults.update(overrides)
         return cls.v11_imca_tactical(**v12_defaults)
@@ -858,6 +874,18 @@ class RobotState:
     terrain_leap_highway_cd_until_s: float = -1e9
     _leap_highland_low_t: float = -1e9
     _leap_highway_low_t: float = -1e9
+    _leap_highland_side: int = 0
+    _leap_highland_start_t: float = -1e9
+    _leap_highland_mid_seen: bool = False
+    _leap_highway_side: int = 0
+    _leap_highway_start_t: float = -1e9
+    _stair_runup_cd_until_s: float = -1e9
+    # V12.3 Gimbal tracking & friendly line-of-fire state
+    gimbal_yaw_rad: float = 0.0
+    gimbal_pitch_rad: float = 0.0
+    _friendly_block_id: Optional[str] = None
+    _friendly_block_since_s: float = -1e9
+    _friendly_block_last_t: float = -1e9
     _leap_tunnel_start_t: float = -1e9
     _leap_tunnel_start_xy: Tuple[float, float] = (0.0, 0.0)
     _leap_tunnel_was_inside: bool = False
@@ -1369,6 +1397,8 @@ class RMUC2027SentryEnv:
         self._step_ego_lob_heavy_kills: int = 0
         self._step_ego_long_range_miss_pen: float = 0.0
         self._step_ego_tunnel_pingpong_pen: float = 0.0
+        self.friendly_fire_hits: int = 0
+        self.friendly_fire_damage: float = 0.0
         if self.config.enable_radar_electromagnetic_wave:
             for t in ("blue", "red"):
                 tp = self.match_capability_profile.teams.get(t) if self.match_capability_profile is not None else None
@@ -1679,6 +1709,12 @@ class RMUC2027SentryEnv:
 
             # Under RMUC 2027 §5.4 Gold Economy: sentry starts with 300 17mm (+free 100/min at supply),
             # infantry start with 0 and buy opening 100 rounds each from initial 800 Gold, heavy starts with 0 42mm.
+            init_yaw = math.pi if team == "blue" else 0.0
+            for rk in (f"{team}_sentry", f"{team}_hero_engineer", f"{team}_standard", f"{team}_standard_2"):
+                rr = self.robots.get(rk)
+                if rr is not None:
+                    rr.gimbal_yaw_rad = init_yaw
+                    rr.gimbal_pitch_rad = 0.0
             if self.config.enable_gold_economy:
                 self.robots[f"{team}_sentry"].max_ammo = 750
                 self.robots[f"{team}_hero_engineer"].ammo = 0
@@ -2198,6 +2234,18 @@ class RMUC2027SentryEnv:
             return
         robot.navigation_stall_s += dt
         stall_thresh = 1.0 if limit is not None else 0.8
+        if self.config.enable_proactive_local_avoidance:
+            if not robot.waypoints and dist_to_target > 0.50:
+                stall_thresh = 0.0
+            elif self.config.enable_robot_collision:
+                has_close_neighbor = any(
+                    oid != robot.robot_id
+                    and self.robots[oid].alive
+                    and math.hypot(self.robots[oid].x - robot.x, self.robots[oid].y - robot.y) < 1.15
+                    for oid in self._robot_order
+                )
+                if has_close_neighbor:
+                    stall_thresh = min(stall_thresh, 0.45)
         if robot.navigation_stall_s < stall_thresh:
             return
         robot.navigation_stall_s = 0.0
@@ -2669,6 +2717,11 @@ class RMUC2027SentryEnv:
                 eff_dx_n = min(eff_dx_n, 0.25)
                 eff_dy_n = min(eff_dy_n, 0.35)
             max_m = max(0.0, float(self.config.semantic_offset_max_m))
+            if self.config.enable_v11_tactical_actions and act == TacticalAction.HARASS_ENEMY_MINER:
+                other_team = "red" if team == "blue" else "blue"
+                ehe = self.robots.get(f"{other_team}_hero_engineer")
+                if ehe is not None and ehe.alive and self.can_heavy_lob_enemy_base(ehe):
+                    max_m = min(max_m, 0.80)
             s_mode = self._robot_active_terrain_mode(sentry)
             if s_mode == "bumpy_only":
                 snap_arena = self._flat_only_arena
@@ -4152,27 +4205,90 @@ class RMUC2027SentryEnv:
         if strict_mode and in_tun:
             robot._leap_highland_low_t = -1e9
             robot._leap_highway_low_t = -1e9
+            robot._leap_highland_side = 0
+            robot._leap_highland_start_t = -1e9
+            robot._leap_highland_mid_seen = False
+            robot._leap_highway_side = 0
+            robot._leap_highway_start_t = -1e9
 
-        # 1) Highland Leap (高地跨越: low floor -> Central Highland via fortress-front 2-step stairs within 5s)
+        # 1) Highland Leap (高地跨越: complete bidirectional crossing of fortress-front 2-step stairs within 5s)
         if can_climb_stairs:
-            if z <= 0.12 and 4.65 <= abs(x) <= 6.20 and 0.25 <= y <= 3.00:
-                robot._leap_highland_low_t = t
-            elif z >= 0.26 and abs(x) <= 4.10 and 0.20 <= y <= 3.10 and (t - robot._leap_highland_low_t) <= 5.0:
-                robot._leap_highland_low_t = -1e9
-                self._grant_terrain_leap_buff(robot, "highland")
+            if self.config.enable_strict_stair_physics:
+                if 0.20 <= y <= 3.10:
+                    on_low_floor = z <= 0.06 and 4.95 <= abs(x) <= 6.30
+                    on_high_deck = z >= 0.27 and abs(x) <= 3.85
+                    on_mid_stair = 3.95 <= abs(x) <= 4.90
+                    if on_low_floor:
+                        if (
+                            robot._leap_highland_side == 1
+                            and robot._leap_highland_mid_seen
+                            and (t - robot._leap_highland_start_t) <= 5.0
+                        ):
+                            robot._leap_highland_side = 0
+                            robot._leap_highland_start_t = -1e9
+                            robot._leap_highland_mid_seen = False
+                            self._grant_terrain_leap_buff(robot, "highland")
+                        else:
+                            robot._leap_highland_side = -1
+                            robot._leap_highland_start_t = t
+                            robot._leap_highland_mid_seen = False
+                    elif on_high_deck:
+                        if (
+                            robot._leap_highland_side == -1
+                            and robot._leap_highland_mid_seen
+                            and (t - robot._leap_highland_start_t) <= 5.0
+                        ):
+                            robot._leap_highland_side = 0
+                            robot._leap_highland_start_t = -1e9
+                            robot._leap_highland_mid_seen = False
+                            self._grant_terrain_leap_buff(robot, "highland")
+                        else:
+                            robot._leap_highland_side = 1
+                            robot._leap_highland_start_t = t
+                            robot._leap_highland_mid_seen = False
+                    elif on_mid_stair:
+                        if robot._leap_highland_side != 0 and (t - robot._leap_highland_start_t) <= 5.0:
+                            robot._leap_highland_mid_seen = True
+                elif (t - robot._leap_highland_start_t) > 5.0:
+                    robot._leap_highland_side = 0
+                    robot._leap_highland_mid_seen = False
+            else:
+                if z <= 0.12 and 4.65 <= abs(x) <= 6.20 and 0.25 <= y <= 3.00:
+                    robot._leap_highland_low_t = t
+                elif z >= 0.26 and abs(x) <= 4.10 and 0.20 <= y <= 3.10 and (t - robot._leap_highland_low_t) <= 5.0:
+                    robot._leap_highland_low_t = -1e9
+                    self._grant_terrain_leap_buff(robot, "highland")
 
-        # 2) Highway Leap (公路跨越: low floor -> 0.20m highway deck via 1-step stairs before bumpy road within 3s)
+        # 2) Highway Leap (公路跨越: complete bidirectional crossing of 1-step highway stairs within 3s)
         if can_climb_stairs and (not (strict_mode and in_tun)):
             x_lo, x_hi = (5.40, 6.18) if strict_mode else (5.00, 6.50)
             blue_low_hw = (z <= 0.08) and (x_lo <= x <= x_hi) and (5.60 <= y <= 7.05)
             red_low_hw = (z <= 0.08) and (-x_hi <= x <= -x_lo) and (-3.80 <= y <= -2.30)
             blue_hi_hw = (z >= 0.18) and (x_lo <= x <= x_hi + 0.05) and (7.05 <= y <= 8.20)
             red_hi_hw = (z >= 0.18) and (-(x_hi + 0.05) <= x <= -x_lo) and (-4.90 <= y <= -3.80)
-            if blue_low_hw or red_low_hw:
-                robot._leap_highway_low_t = t
-            elif (blue_hi_hw or red_hi_hw) and (t - robot._leap_highway_low_t) <= 3.0:
-                robot._leap_highway_low_t = -1e9
-                self._grant_terrain_leap_buff(robot, "highway")
+            if self.config.enable_strict_stair_physics:
+                if blue_low_hw or red_low_hw:
+                    if robot._leap_highway_side == 1 and (t - robot._leap_highway_start_t) <= 3.0:
+                        robot._leap_highway_side = 0
+                        robot._leap_highway_start_t = -1e9
+                        self._grant_terrain_leap_buff(robot, "highway")
+                    else:
+                        robot._leap_highway_side = -1
+                        robot._leap_highway_start_t = t
+                elif blue_hi_hw or red_hi_hw:
+                    if robot._leap_highway_side == -1 and (t - robot._leap_highway_start_t) <= 3.0:
+                        robot._leap_highway_side = 0
+                        robot._leap_highway_start_t = -1e9
+                        self._grant_terrain_leap_buff(robot, "highway")
+                    else:
+                        robot._leap_highway_side = 1
+                        robot._leap_highway_start_t = t
+            else:
+                if blue_low_hw or red_low_hw:
+                    robot._leap_highway_low_t = t
+                elif (blue_hi_hw or red_hi_hw) and (t - robot._leap_highway_low_t) <= 3.0:
+                    robot._leap_highway_low_t = -1e9
+                    self._grant_terrain_leap_buff(robot, "highway")
 
         # 3) Tunnel Pass-Through (穿越隧道: enter one end -> interior -> exit OPPOSITE end within 3s -> 1.5x cool 120s)
         if in_tun:
@@ -5634,7 +5750,54 @@ class RMUC2027SentryEnv:
                     ux, uy = ux_raw, uy_raw
                     # Soft anti-overlap separation for non-sentry allies so infantry never pile onto one pixel
                     # (pause soft separation while recovering from a narrow-passage stall so teammates can slip past).
-                    if self.config.fix_non_sentry_navigation and r.role != "sentry" and r.navigation_stall_s < 0.35:
+                    if (
+                        self.config.enable_proactive_local_avoidance
+                        and self.config.enable_robot_collision
+                        and r.navigation_stall_s < 0.35
+                    ):
+                        # V12.3 Proactive ORCA/right-hand-rule local obstacle avoidance (smoothly steers around
+                        # teammates & enemies BEFORE colliding, preventing head-on deadlocks).
+                        r_self = self._robot_collision_radius(r.role)
+                        avoid_x, avoid_y = 0.0, 0.0
+                        for other_id, other_r in self.robots.items():
+                            if other_id == rid or not other_r.alive:
+                                continue
+                            dx_to = other_r.x - r.x
+                            dy_to = other_r.y - r.y
+                            od = math.hypot(dx_to, dy_to)
+                            r_sum = r_self + self._robot_collision_radius(other_r.role)
+                            d_avoid = r_sum + 0.75
+                            if 1e-4 < od < d_avoid:
+                                to_x, to_y = dx_to / od, dy_to / od
+                                approach = ux * to_x + uy * to_y
+                                if approach > -0.15 or od < r_sum + 0.22:
+                                    w_av = ((d_avoid - od) / d_avoid) ** 1.15
+                                    # Right-hand rule tangential passing (both head-on cars steer to their own right)
+                                    tang_x, tang_y = to_y, -to_x
+                                    cand_tx, cand_ty = r.x + tang_x * 0.45, r.y + tang_y * 0.45
+                                    tang_blocked = not (
+                                        self._movement_clear(r, cand_tx, cand_ty, step_limit)
+                                        and not self.is_in_restricted_zone(r.team, cand_tx, cand_ty)
+                                    )
+                                    if (not tang_blocked) and r.role == "standard":
+                                        # Avoid steering passing infantry onto own Fortress pad unless targeting it
+                                        fx_o, fy_o = _objective_physical_center(self.arena, "fortress", r.team)
+                                        if (
+                                            math.hypot(r.target_xy[0] - fx_o, r.target_xy[1] - fy_o) > 2.4
+                                            and math.hypot(cand_tx - fx_o, cand_ty - fy_o) < 1.85
+                                        ):
+                                            tang_blocked = True
+                                    if tang_blocked:
+                                        tang_x, tang_y = -to_y, to_x
+                                    tang_gain = 1.25 + 1.05 * max(0.0, approach)
+                                    avoid_x += tang_x * w_av * tang_gain - to_x * w_av * 0.75
+                                    avoid_y += tang_y * w_av * tang_gain - to_y * w_av * 0.75
+                        if avoid_x or avoid_y:
+                            bx, by = ux + avoid_x, uy + avoid_y
+                            bn = math.hypot(bx, by)
+                            if bn > 1e-6:
+                                ux, uy = bx / bn, by / bn
+                    elif self.config.fix_non_sentry_navigation and r.role != "sentry" and r.navigation_stall_s < 0.35:
                         sep_x, sep_y = 0.0, 0.0
                         for other_id, other_r in self.robots.items():
                             if other_id == rid or not other_r.alive:
@@ -5655,6 +5818,10 @@ class RMUC2027SentryEnv:
                         # Realistic 20 kg sentry chassis acceleration limit (~4.5 m/s^2, ~0.82s 0->3.7m/s)
                         cur_speed = math.hypot(r.vx, r.vy)
                         eff_speed = min(target_speed, cur_speed + 4.5 * dt)
+                    elif self.config.enable_strict_stair_physics:
+                        # Realistic RMUC chassis acceleration (~8.5 m/s^2) so standstill robots still need run-up to climb stairs
+                        cur_speed = math.hypot(r.vx, r.vy)
+                        eff_speed = min(target_speed, cur_speed + 8.5 * dt)
                     else:
                         eff_speed = target_speed
                     step_dist = min(dist, eff_speed * dt)
@@ -5675,22 +5842,61 @@ class RMUC2027SentryEnv:
                             r.team, rx_pure, ry_pure
                         ):
                             nx, ny = rx_pure, ry_pure
-                    if self._movement_clear(r, nx, ny, step_limit) and not self.is_in_restricted_zone(
-                        r.team, nx, ny
+                    # V12.3 Stair ascent run-up speed check: climbing a vertical stair riser (dz >= 0.09m, not a smooth ramp)
+                    # requires approach velocity >= stair_climb_min_speed_mps (descending needs no run-up).
+                    stair_ascent_blocked = False
+                    if (
+                        self.config.enable_strict_stair_physics
+                        and cad_arena is not None
+                        and self._movement_clear(r, nx, ny, step_limit)
+                    ):
+                        z_cand = _arena_elevation(self.arena, nx, ny)
+                        if (z_cand - r.z) >= 0.09 and not cad_arena.can_move((r.x, r.y), (nx, ny), max_step_m=0.07):
+                            s_len = math.hypot(nx - r.x, ny - r.y)
+                            v_approach = (
+                                (r.prev_vx * (nx - r.x) + r.prev_vy * (ny - r.y)) / max(1e-6, s_len)
+                            )
+                            req_stair_v = (
+                                float(self.config.stair_climb_min_speed_mps)
+                                if r.z <= 0.08
+                                else 0.70 * float(self.config.stair_climb_min_speed_mps)
+                            )
+                            if v_approach < req_stair_v:
+                                stair_ascent_blocked = True
+                                if self.match_time_s >= r._stair_runup_cd_until_s and s_len > 1e-6:
+                                    bx_u = -(nx - r.x) / s_len
+                                    by_u = -(ny - r.y) / s_len
+                                    for back_d in (0.55, 0.40):
+                                        rx_b = r.x + bx_u * back_d
+                                        ry_b = r.y + by_u * back_d
+                                        if self._movement_clear(r, rx_b, ry_b, step_limit) and not self.is_in_restricted_zone(
+                                            r.team, rx_b, ry_b
+                                        ):
+                                            r.waypoints.insert(0, (rx_b, ry_b))
+                                            r._stair_runup_cd_until_s = self.match_time_s + 1.2
+                                            break
+                    if (
+                        (not stair_ascent_blocked)
+                        and self._movement_clear(r, nx, ny, step_limit)
+                        and not self.is_in_restricted_zone(r.team, nx, ny)
                     ):
                         r.vx = (nx - r.x) / dt
                         r.vy = (ny - r.y) / dt
                         r.x, r.y = nx, ny
                         r.z = _arena_elevation(self.arena, nx, ny)
-                    elif self._movement_clear(r, nx, r.y, step_limit) and not self.is_in_restricted_zone(
-                        r.team, nx, r.y
+                    elif (
+                        (not stair_ascent_blocked)
+                        and self._movement_clear(r, nx, r.y, step_limit)
+                        and not self.is_in_restricted_zone(r.team, nx, r.y)
                     ):
                         r.vx = (nx - r.x) / dt
                         r.vy = 0.0
                         r.x = nx
                         r.z = _arena_elevation(self.arena, r.x, r.y)
-                    elif self._movement_clear(r, r.x, ny, step_limit) and not self.is_in_restricted_zone(
-                        r.team, r.x, ny
+                    elif (
+                        (not stair_ascent_blocked)
+                        and self._movement_clear(r, r.x, ny, step_limit)
+                        and not self.is_in_restricted_zone(r.team, r.x, ny)
                     ):
                         r.vx = 0.0
                         r.vy = (ny - r.y) / dt
@@ -5858,6 +6064,16 @@ class RMUC2027SentryEnv:
                 continue
             if shooter.role == "hero_engineer" and shooter.phase != HeroEngineerPhase.COMBAT:
                 continue
+
+            # V12.3 Continuous 25Hz gimbal tracking toward active target (runs even during fire cooldown)
+            heavy_lobbing_now = self.can_heavy_lob_enemy_base(shooter)
+            if self.config.enable_gimbal_tracking_gate and not heavy_lobbing_now:
+                aim_xyz = self._peek_gimbal_aim_xyz(shooter)
+                if aim_xyz is not None:
+                    self._step_gimbal_toward(shooter, aim_xyz, dt)
+                elif math.hypot(shooter.vx, shooter.vy) > 0.25:
+                    self._step_gimbal_angles(shooter, math.atan2(shooter.vy, shooter.vx), 0.0, dt)
+
             if shooter.fire_cooldown_s > 0.0:
                 continue
             if shooter.ammo <= 0 and not (enable_fortress and self._can_fire_ammo(shooter)):
@@ -5874,7 +6090,6 @@ class RMUC2027SentryEnv:
 
             # Heavy lobbing constraint (a): when stationed at lob spot with enemy base lob-eligible,
             # Heavy robot focuses exclusively on lobbing the enemy base and does NOT shoot other robots.
-            heavy_lobbing_now = self.can_heavy_lob_enemy_base(shooter)
             target = None if heavy_lobbing_now else self._select_combat_target(shooter)
             target_outpost_side = (
                 None
@@ -5887,6 +6102,7 @@ class RMUC2027SentryEnv:
                 and shooter.role == "sentry"
                 and (self.current_semantic_context.get(shooter.team) or {}).get("priority") == "outpost"
             )
+            intercepted_enemy_target: Optional[RobotState] = None
             if target is None or prefer_outpost:
                 if heavy_lobbing_now:
                     rng = self._robot_rngs[rid]
@@ -5913,82 +6129,142 @@ class RMUC2027SentryEnv:
                                     }
                                 )
                 elif target_outpost_side is not None:
-                    rng = self._robot_rngs[rid]
-                    enemy_team = self.outpost_owner.get(f"{target_outpost_side}_outpost_pos", target_outpost_side)
-                    hit_prob = self._outpost_hit_probability(shooter, pos_side=target_outpost_side)
-                    if self._consume_ammo(shooter):
-                        shooter.last_fired_time_s = self.match_time_s
-                        shooter.heat += shot_heat
-                        shooter.fire_cooldown_s = shooter.fire_interval_s / max(0.1, self.config.outpost_fire_rate_mult)
-                        if shooter.role == "hero_engineer":
-                            shooter.last_42mm_fire_time_s = self.match_time_s
-                        if shooter.role == "standard":
-                            self._grant_infantry_xp(shooter, 1.0)
-                        if rng.random() < hit_prob:
-                            dmg = shooter.damage_per_shot * shooter_atk_mult
-                            def_b = 0.0
-                            if self.rune_buff_remaining_s.get(enemy_team, 0.0) > 0.0:
-                                def_b = max(def_b, self.config.small_rune_defense_buff)
-                            if self.large_rune_buff_remaining_s.get(enemy_team, 0.0) > 0.0:
-                                def_b = max(def_b, self.large_rune_def_buff.get(enemy_team, 0.0))
-                            if enable_gold:
-                                def_b = max(def_b, self.team_assembly_def_buff.get(enemy_team, 0.0))
-                            dmg *= max(0.0, 1.0 - def_b)
-                            applied_out = self.apply_outpost_damage(target_outpost_side, dmg)
-                            if applied_out > 0.0:
-                                if shooter.role == "standard":
-                                    self._grant_infantry_xp(shooter, 2.0 * applied_out)
-                                ox_t, oy_t = _objective_physical_center(self.arena, "outpost", target_outpost_side)
-                                self.last_substep_hit_events.append(
-                                    {
-                                        "kind": "outpost",
-                                        "shooter_id": rid,
-                                        "target_id": f"{target_outpost_side}_outpost",
-                                        "team": shooter.team,
-                                        "from": (float(shooter.x), float(shooter.y)),
-                                        "to": (float(ox_t), float(oy_t)),
-                                        "dmg": round(float(applied_out), 1),
-                                    }
-                                )
-                                if rid == "blue_sentry":
-                                    self._step_ego_direct_dmg += applied_out
-                                    if shooter.posture == SentryPosture.ATTACK:
-                                        self._step_ego_attack_posture_dmg += applied_out
+                    ox_t, oy_t = _objective_physical_center(self.arena, "outpost", target_outpost_side)
+                    out_xyz = (float(ox_t), float(oy_t), 1.62)
+                    if self.config.enable_gimbal_tracking_gate:
+                        if not self._is_gimbal_aligned(shooter, out_xyz):
+                            shooter.fire_block_reason = "gimbal_tracking"
+                            continue
+                    if self.config.enable_robot_ballistic_occlusion:
+                        blk = self._find_ballistic_blocker(shooter, out_xyz, exclude_id=None)
+                        if blk is not None:
+                            if blk.team == shooter.team:
+                                if self._handle_friendly_line_of_fire(
+                                    shooter, blk, shot_heat, shooter_atk_mult, use_v8_buffs
+                                ):
+                                    continue
+                                continue
+                            intercepted_enemy_target = blk
+                        else:
+                            shooter._friendly_block_id = None
+                    if intercepted_enemy_target is None:
+                        rng = self._robot_rngs[rid]
+                        enemy_team = self.outpost_owner.get(f"{target_outpost_side}_outpost_pos", target_outpost_side)
+                        hit_prob = self._outpost_hit_probability(shooter, pos_side=target_outpost_side)
+                        if self._consume_ammo(shooter):
+                            shooter.last_fired_time_s = self.match_time_s
+                            shooter.heat += shot_heat
+                            shooter.fire_cooldown_s = shooter.fire_interval_s / max(0.1, self.config.outpost_fire_rate_mult)
+                            if shooter.role == "hero_engineer":
+                                shooter.last_42mm_fire_time_s = self.match_time_s
+                            if shooter.role == "standard":
+                                self._grant_infantry_xp(shooter, 1.0)
+                            if rng.random() < hit_prob:
+                                dmg = shooter.damage_per_shot * shooter_atk_mult
+                                def_b = 0.0
+                                if self.rune_buff_remaining_s.get(enemy_team, 0.0) > 0.0:
+                                    def_b = max(def_b, self.config.small_rune_defense_buff)
+                                if self.large_rune_buff_remaining_s.get(enemy_team, 0.0) > 0.0:
+                                    def_b = max(def_b, self.large_rune_def_buff.get(enemy_team, 0.0))
+                                if enable_gold:
+                                    def_b = max(def_b, self.team_assembly_def_buff.get(enemy_team, 0.0))
+                                dmg *= max(0.0, 1.0 - def_b)
+                                applied_out = self.apply_outpost_damage(target_outpost_side, dmg)
+                                if applied_out > 0.0:
+                                    if shooter.role == "standard":
+                                        self._grant_infantry_xp(shooter, 2.0 * applied_out)
+                                    self.last_substep_hit_events.append(
+                                        {
+                                            "kind": "outpost",
+                                            "shooter_id": rid,
+                                            "target_id": f"{target_outpost_side}_outpost",
+                                            "team": shooter.team,
+                                            "from": (float(shooter.x), float(shooter.y)),
+                                            "to": (float(ox_t), float(oy_t)),
+                                            "dmg": round(float(applied_out), 1),
+                                        }
+                                    )
+                                    if rid == "blue_sentry":
+                                        self._step_ego_direct_dmg += applied_out
+                                        if shooter.posture == SentryPosture.ATTACK:
+                                            self._step_ego_attack_posture_dmg += applied_out
                 elif target is None and self.can_flat_attack_enemy_base(shooter):
-                    rng = self._robot_rngs[rid]
                     enemy_team = "red" if shooter.team == "blue" else "blue"
-                    base_open = self.base_armor_open.get(enemy_team, False)
-                    hit_prob = 0.85 * (1.0 if base_open else self.config.base_closed_flat_hit_mult) * self._episode_hit_prob_mult
-                    if self._consume_ammo(shooter):
-                        shooter.last_fired_time_s = self.match_time_s
-                        shooter.heat += shot_heat
-                        shooter.fire_cooldown_s = shooter.fire_interval_s
-                        if shooter.role == "hero_engineer":
-                            shooter.last_42mm_fire_time_s = self.match_time_s
-                        if shooter.role == "standard":
-                            self._grant_infantry_xp(shooter, 1.0)
-                        if rng.random() < hit_prob:
-                            applied_base = self.apply_base_damage(enemy_team, shooter.damage_per_shot * shooter_atk_mult)
-                            if applied_base > 0.0:
-                                if shooter.role == "standard":
-                                    self._grant_infantry_xp(shooter, float(math.ceil(applied_base * 0.5)))
-                                bx_t, by_t = _objective_physical_center(self.arena, "base", enemy_team)
-                                self.last_substep_hit_events.append(
-                                    {
-                                        "kind": "base",
-                                        "shooter_id": rid,
-                                        "target_id": f"{enemy_team}_base",
-                                        "team": shooter.team,
-                                        "from": (float(shooter.x), float(shooter.y)),
-                                        "to": (float(bx_t), float(by_t)),
-                                        "dmg": round(float(applied_base), 1),
-                                    }
+                    bx_t, by_t = _objective_physical_center(self.arena, "base", enemy_team)
+                    base_xyz = (float(bx_t), float(by_t), 0.70)
+                    if self.config.enable_gimbal_tracking_gate:
+                        if not self._is_gimbal_aligned(shooter, base_xyz):
+                            shooter.fire_block_reason = "gimbal_tracking"
+                            continue
+                    if self.config.enable_robot_ballistic_occlusion:
+                        blk = self._find_ballistic_blocker(shooter, base_xyz, exclude_id=None)
+                        if blk is not None:
+                            if blk.team == shooter.team:
+                                self._handle_friendly_line_of_fire(
+                                    shooter, blk, shot_heat, shooter_atk_mult, use_v8_buffs
                                 )
-                                if rid == "blue_sentry":
-                                    self._step_ego_direct_dmg += applied_base
-                                    if shooter.posture == SentryPosture.ATTACK:
-                                        self._step_ego_attack_posture_dmg += applied_base
-                continue
+                                continue
+                            intercepted_enemy_target = blk
+                        else:
+                            shooter._friendly_block_id = None
+                    if intercepted_enemy_target is None:
+                        rng = self._robot_rngs[rid]
+                        base_open = self.base_armor_open.get(enemy_team, False)
+                        hit_prob = 0.85 * (1.0 if base_open else self.config.base_closed_flat_hit_mult) * self._episode_hit_prob_mult
+                        if self._consume_ammo(shooter):
+                            shooter.last_fired_time_s = self.match_time_s
+                            shooter.heat += shot_heat
+                            shooter.fire_cooldown_s = shooter.fire_interval_s
+                            if shooter.role == "hero_engineer":
+                                shooter.last_42mm_fire_time_s = self.match_time_s
+                            if shooter.role == "standard":
+                                self._grant_infantry_xp(shooter, 1.0)
+                            if rng.random() < hit_prob:
+                                applied_base = self.apply_base_damage(enemy_team, shooter.damage_per_shot * shooter_atk_mult)
+                                if applied_base > 0.0:
+                                    if shooter.role == "standard":
+                                        self._grant_infantry_xp(shooter, float(math.ceil(applied_base * 0.5)))
+                                    self.last_substep_hit_events.append(
+                                        {
+                                            "kind": "base",
+                                            "shooter_id": rid,
+                                            "target_id": f"{enemy_team}_base",
+                                            "team": shooter.team,
+                                            "from": (float(shooter.x), float(shooter.y)),
+                                            "to": (float(bx_t), float(by_t)),
+                                            "dmg": round(float(applied_base), 1),
+                                        }
+                                    )
+                                    if rid == "blue_sentry":
+                                        self._step_ego_direct_dmg += applied_base
+                                        if shooter.posture == SentryPosture.ATTACK:
+                                            self._step_ego_attack_posture_dmg += applied_base
+                if intercepted_enemy_target is None:
+                    continue
+                target = intercepted_enemy_target
+
+            # V12.3 Gimbal alignment fire-control gate & 3D robot ballistic occlusion for robot targets
+            tgt_xyz = (
+                float(target.x),
+                float(target.y),
+                float(target.z + self._role_armor_height_m(target.role)),
+            )
+            if self.config.enable_gimbal_tracking_gate:
+                if not self._is_gimbal_aligned(shooter, tgt_xyz):
+                    shooter.fire_block_reason = "gimbal_tracking"
+                    continue
+            if self.config.enable_robot_ballistic_occlusion:
+                blk = self._find_ballistic_blocker(shooter, tgt_xyz, exclude_id=target.robot_id)
+                if blk is not None:
+                    if blk.team == shooter.team:
+                        self._handle_friendly_line_of_fire(
+                            shooter, blk, shot_heat, shooter_atk_mult, use_v8_buffs
+                        )
+                        continue
+                    # Enemy body-block: trajectory hits the intervening enemy robot instead!
+                    target = blk
+                else:
+                    shooter._friendly_block_id = None
 
             rng = self._robot_rngs[rid]
             dist = math.hypot(target.x - shooter.x, target.y - shooter.y)
@@ -6463,6 +6739,221 @@ class RMUC2027SentryEnv:
         z_dst = b.z + self._role_armor_height_m(b.role)
         return _arena_has_los(self.arena, a.x, a.y, z_src, b.x, b.y, z_dst)
 
+    def _gimbal_slew_rate_rad_s(self, role: str) -> float:
+        if role == "sentry":
+            return math.radians(360.0)
+        if role == "standard":
+            return math.radians(320.0)
+        return math.radians(220.0)
+
+    def _desired_gimbal_angles(
+        self, shooter: RobotState, target_xyz: Tuple[float, float, float]
+    ) -> Tuple[float, float]:
+        dx = target_xyz[0] - shooter.x
+        dy = target_xyz[1] - shooter.y
+        dz = target_xyz[2] - (shooter.z + self._role_gun_height_m(shooter.role))
+        horiz = math.hypot(dx, dy)
+        yaw = math.atan2(dy, dx) if horiz > 1e-6 else shooter.gimbal_yaw_rad
+        pitch = math.atan2(dz, max(1e-4, horiz))
+        return yaw, pitch
+
+    def _step_gimbal_angles(
+        self, shooter: RobotState, des_yaw: float, des_pitch: float, dt: float
+    ) -> None:
+        max_step = self._gimbal_slew_rate_rad_s(shooter.role) * dt
+        dyaw = math.atan2(
+            math.sin(des_yaw - shooter.gimbal_yaw_rad),
+            math.cos(des_yaw - shooter.gimbal_yaw_rad),
+        )
+        dpitch = des_pitch - shooter.gimbal_pitch_rad
+        if abs(dyaw) <= max_step:
+            shooter.gimbal_yaw_rad = des_yaw
+        else:
+            shooter.gimbal_yaw_rad = math.atan2(
+                math.sin(shooter.gimbal_yaw_rad + math.copysign(max_step, dyaw)),
+                math.cos(shooter.gimbal_yaw_rad + math.copysign(max_step, dyaw)),
+            )
+        if abs(dpitch) <= max_step:
+            shooter.gimbal_pitch_rad = des_pitch
+        else:
+            shooter.gimbal_pitch_rad += math.copysign(max_step, dpitch)
+
+    def _step_gimbal_toward(
+        self, shooter: RobotState, target_xyz: Tuple[float, float, float], dt: float
+    ) -> None:
+        des_yaw, des_pitch = self._desired_gimbal_angles(shooter, target_xyz)
+        self._step_gimbal_angles(shooter, des_yaw, des_pitch, dt)
+
+    def _is_gimbal_aligned(
+        self, shooter: RobotState, target_xyz: Tuple[float, float, float]
+    ) -> bool:
+        des_yaw, des_pitch = self._desired_gimbal_angles(shooter, target_xyz)
+        dyaw = abs(
+            math.atan2(
+                math.sin(des_yaw - shooter.gimbal_yaw_rad),
+                math.cos(des_yaw - shooter.gimbal_yaw_rad),
+            )
+        )
+        dpitch = abs(des_pitch - shooter.gimbal_pitch_rad)
+        tol = math.radians(float(self.config.gimbal_align_tolerance_deg))
+        return dyaw <= tol and dpitch <= tol
+
+    def _peek_gimbal_aim_xyz(self, shooter: RobotState) -> Optional[Tuple[float, float, float]]:
+        """Peek the robot's current vision aim point for 25 Hz continuous gimbal tracking (no RNG side effects)."""
+        if shooter.role == "sentry" and shooter.locked_target_id is not None:
+            locked = self.robots.get(shooter.locked_target_id)
+            if locked is not None and self._valid_combat_target(shooter, locked):
+                return (float(locked.x), float(locked.y), float(locked.z + self._role_armor_height_m(locked.role)))
+        max_rng = self._combat_range(shooter)
+        # Priority 1: enemy heavy lobbing own base
+        if self.config.enable_heavy_base_lob:
+            ehe = self.robots.get(f"{'red' if shooter.team == 'blue' else 'blue'}_hero_engineer")
+            if (
+                ehe is not None
+                and ehe.alive
+                and self.can_heavy_lob_enemy_base(ehe)
+                and math.hypot(ehe.x - shooter.x, ehe.y - shooter.y) <= max_rng
+                and self._has_robot_los(shooter, ehe)
+            ):
+                return (float(ehe.x), float(ehe.y), float(ehe.z + self._role_armor_height_m(ehe.role)))
+        # Priority 2: nearest valid enemy robot
+        best = None
+        best_d = max_rng
+        for rid in self._robot_order:
+            o = self.robots[rid]
+            if not o.alive or o.team == shooter.team:
+                continue
+            d = math.hypot(o.x - shooter.x, o.y - shooter.y)
+            if d <= best_d and self._has_robot_los(shooter, o):
+                best_d = d
+                best = o
+        if best is not None:
+            return (float(best.x), float(best.y), float(best.z + self._role_armor_height_m(best.role)))
+        # Priority 3: outpost or flat base
+        if self.config.enable_outpost_attack:
+            op_side = self._target_outpost_side(shooter)
+            if op_side is not None:
+                ox_t, oy_t = _objective_physical_center(self.arena, "outpost", op_side)
+                return (float(ox_t), float(oy_t), 1.62)
+        if self.can_flat_attack_enemy_base(shooter):
+            enemy_team = "red" if shooter.team == "blue" else "blue"
+            bx_t, by_t = _objective_physical_center(self.arena, "base", enemy_team)
+            return (float(bx_t), float(by_t), 0.70)
+        return None
+
+    def _find_ballistic_blocker(
+        self,
+        shooter: RobotState,
+        target_xyz: Tuple[float, float, float],
+        exclude_id: Optional[str] = None,
+    ) -> Optional[RobotState]:
+        """Return the closest alive robot cylinder intersecting the 3D bullet ray (shooter -> target)."""
+        sx = shooter.x
+        sy = shooter.y
+        sz = shooter.z + self._role_gun_height_m(shooter.role)
+        tx, ty, tz = target_xyz
+        dx = tx - sx
+        dy = ty - sy
+        dz = tz - sz
+        len2_xy = dx * dx + dy * dy
+        if len2_xy < 1e-6:
+            return None
+        best_u = 1.0
+        best_r: Optional[RobotState] = None
+        for oid in self._robot_order:
+            if oid == shooter.robot_id or oid == exclude_id:
+                continue
+            o = self.robots[oid]
+            if not o.alive:
+                continue
+            u = ((o.x - sx) * dx + (o.y - sy) * dy) / len2_xy
+            if u <= 0.03 or u >= 0.97 or u >= best_u:
+                continue
+            px = sx + u * dx
+            py = sy + u * dy
+            lat = math.hypot(o.x - px, o.y - py)
+            r_occ = 0.38 if o.role == "hero_engineer" else 0.30
+            h_occ = 0.65 if o.role == "hero_engineer" else 0.56
+            if lat > r_occ:
+                continue
+            pz = sz + u * dz
+            if (o.z - 0.05) <= pz <= (o.z + h_occ):
+                best_u = u
+                best_r = o
+        return best_r
+
+    def _handle_friendly_line_of_fire(
+        self,
+        shooter: RobotState,
+        ally: RobotState,
+        shot_heat: float,
+        shooter_atk_mult: float,
+        use_v8_buffs: bool,
+    ) -> bool:
+        """Handle a teammate intersecting the line of fire: hold fire if steadily blocking,
+        or deal real RMUC physical friendly-fire damage if they step suddenly into an active burst."""
+        t = self.match_time_s
+        if shooter._friendly_block_id != ally.robot_id or (t - shooter._friendly_block_last_t) > 0.20:
+            shooter._friendly_block_id = ally.robot_id
+            shooter._friendly_block_since_s = t
+        shooter._friendly_block_last_t = t
+        blocked_dur = t - shooter._friendly_block_since_s
+
+        # Active burst sudden intrusion within reaction window -> physical BB hits teammate armor!
+        if (
+            (t - shooter.last_fired_time_s) <= 0.25
+            and blocked_dur <= float(self.config.friendly_fire_reaction_window_s)
+        ):
+            if not self._consume_ammo(shooter):
+                return False
+            rng = self._robot_rngs[shooter.robot_id]
+            shooter.last_fired_time_s = t
+            shooter.heat += shot_heat
+            shooter.fire_cooldown_s = shooter.fire_interval_s
+            if shooter.role == "hero_engineer":
+                shooter.last_42mm_fire_time_s = t
+            dist = math.hypot(ally.x - shooter.x, ally.y - shooter.y)
+            hit_prob = min(0.85, max(0.35, self._hit_probability(dist, elevated=shooter.z > ally.z + 0.2, shooter=shooter, target=ally)))
+            if rng.random() < hit_prob:
+                if self._is_robot_invulnerable(ally):
+                    dmg = 0.0
+                else:
+                    dmg = shooter.damage_per_shot * shooter_atk_mult
+                    if use_v8_buffs:
+                        _, dmg_mult, _ = self._robot_combat_modifiers(ally)
+                        dmg *= dmg_mult
+                if dmg > 0.0:
+                    applied = min(ally.hp, dmg)
+                    ally.hp = max(0.0, ally.hp - dmg)
+                    ally.last_damaged_time_s = t
+                    self.friendly_fire_hits += 1
+                    self.friendly_fire_damage += applied
+                    self.last_substep_hit_events.append(
+                        {
+                            "kind": "friendly_fire",
+                            "shooter_id": shooter.robot_id,
+                            "target_id": ally.robot_id,
+                            "team": shooter.team,
+                            "from": (float(shooter.x), float(shooter.y)),
+                            "to": (float(ally.x), float(ally.y)),
+                            "dmg": round(float(applied), 1),
+                        }
+                    )
+                    if ally.hp <= 0.0:
+                        ally.alive = False
+                        ally.is_spinning = False
+                        ally.locked_target_id = None
+                        self._clear_terrain_leap_buffs(ally)
+                        for robot in self.robots.values():
+                            if robot.locked_target_id == ally.robot_id:
+                                robot.locked_target_id = None
+                        self._begin_non_sentry_respawn(ally)
+            return True
+
+        # Teammate steadily in front of gun -> vision/fire-control holds fire safely
+        shooter.fire_block_reason = "friendly_line_of_fire"
+        return False
+
     def _has_robot_los(self, a: RobotState, b: RobotState) -> bool:
         if not self.config.use_asymmetric_3d_los:
             sh = self.config.sensor_height_m
@@ -6534,14 +7025,32 @@ class RMUC2027SentryEnv:
 
         best: Optional[RobotState] = None
         best_dist = max_rng
+        best_blocked_fallback: Optional[RobotState] = None
+        best_blocked_dist = max_rng
         for rid in self._robot_order:
             other = self.robots[rid]
             if not other.alive or other.team == shooter.team or not shooter.alive:
                 continue
             dist = math.hypot(other.x - shooter.x, other.y - shooter.y)
-            if dist <= best_dist and self._has_robot_los(shooter, other):
-                best_dist = dist
-                best = other
+            if dist <= max_rng and self._has_robot_los(shooter, other):
+                friendly_blocked = False
+                if self.config.enable_robot_ballistic_occlusion:
+                    blk = self._find_ballistic_blocker(
+                        shooter,
+                        (float(other.x), float(other.y), float(other.z + self._role_armor_height_m(other.role))),
+                        exclude_id=other.robot_id,
+                    )
+                    if blk is not None and blk.team == shooter.team:
+                        friendly_blocked = True
+                if friendly_blocked:
+                    if dist <= best_blocked_dist:
+                        best_blocked_dist = dist
+                        best_blocked_fallback = other
+                elif dist <= best_dist:
+                    best_dist = dist
+                    best = other
+        if best is None:
+            best = best_blocked_fallback
         if best is not None and shooter.role == "sentry":
             if self._target_lock_rngs[shooter.robot_id].random() >= self.config.sentry_lock_probability:
                 return None
@@ -6937,7 +7446,7 @@ class RMUC2027SentryEnv:
                 if r.role == "hero_engineer":
                     lv_f = min(1.0, float(r.assembly_level) / 3.0) if radar_info_valid else 0.0
                     buff_f = 1.0 if (can_see_detail and r.launcher_unlocked) else 0.0
-                    if r.alive and can_see_detail and r.launcher_unlocked and (r.ammo > 0 or not radar_info_valid):
+                    if r.alive and can_see_pos and r.launcher_unlocked and (r.ammo > 0 or not radar_info_valid):
                         if self.can_heavy_lob_enemy_base(r):
                             enemy_heavy_lob_threat = 1.0
                 else:

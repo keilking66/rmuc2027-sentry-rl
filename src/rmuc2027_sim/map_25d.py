@@ -473,6 +473,8 @@ class ArenaMap25D:
             if math.hypot(x - fx, y - fy) <= FORTRESS_ELEVATED_RADIUS_M:
                 return True
         r, c = self.world_to_grid(x, y)
+        if not (0 <= r < self.rows and 0 <= c < self.cols):
+            return False
         z_val = float(self.height_m[r, c])
         for xmin, xmax, ymin, ymax in TRAPEZOID_HIGHLAND_BOUNDS:
             if xmin <= x <= xmax and ymin <= y <= ymax and z_val >= 0.03:
@@ -552,8 +554,12 @@ class ArenaMap25D:
         h = self.height_m
         central_mask = np.zeros_like(new_nav, dtype=bool)
         for xmin, xmax, ymin, ymax in CENTRAL_STAIRS_BOUNDS:
-            r0, c0 = self.world_to_grid(xmin, ymin)
-            r1, c1 = self.world_to_grid(xmax, ymax)
+            # Include 0.20m flat floor apron outside stair foot (x=±5.15..±5.35) so robot body-inflation
+            # on the 20cm riser does not leave a 1-cell nav seam blocking straight stair approaches/run-ups.
+            apron_xmin = xmin - 0.20 if xmin < 0 else xmin
+            apron_xmax = xmax + 0.20 if xmax > 0 else xmax
+            r0, c0 = self.world_to_grid(apron_xmin, ymin)
+            r1, c1 = self.world_to_grid(apron_xmax, ymax)
             r0, r1 = max(0, min(r0, r1)), min(self.rows - 1, max(r0, r1))
             c0, c1 = max(0, min(c0, c1)), min(self.cols - 1, max(c0, c1))
             for r in range(r0, r1 + 1):
@@ -563,6 +569,9 @@ class ArenaMap25D:
                 for c in range(c0, c1 + 1):
                     wx = self.x_min + (c + 0.5) * self.resolution_m
                     if xmin <= wx <= xmax and h[r, c] <= 0.45:
+                        new_nav[r, c] = False
+                        central_mask[r, c] = True
+                    elif apron_xmin <= wx <= apron_xmax and h[r, c] <= 0.12:
                         new_nav[r, c] = False
                         central_mask[r, c] = True
         # Seal ONLY sheer floor-to-highland cliff edges around the Central Highland perimeter
