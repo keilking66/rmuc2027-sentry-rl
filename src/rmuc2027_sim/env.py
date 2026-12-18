@@ -648,6 +648,8 @@ class MatchConfig:
     enable_proactive_local_avoidance: bool = False
     enable_strict_stair_physics: bool = False
     stair_climb_min_speed_mps: float = 1.20
+    # V12.4 Team realism: 50W dual-arm Blue Heavy never charges deep into enemy base/fortress
+    blue_heavy_no_deep_push: bool = False
 
     @classmethod
     def v8_realistic(cls, **overrides: Any) -> "MatchConfig":
@@ -779,6 +781,7 @@ class MatchConfig:
             enable_gimbal_tracking_gate=True,
             enable_proactive_local_avoidance=True,
             enable_strict_stair_physics=True,
+            blue_heavy_no_deep_push=True,
         )
         v12_defaults.update(overrides)
         return cls.v11_imca_tactical(**v12_defaults)
@@ -886,6 +889,9 @@ class RobotState:
     _friendly_block_id: Optional[str] = None
     _friendly_block_since_s: float = -1e9
     _friendly_block_last_t: float = -1e9
+    # V12.4 Goal-distance net-progress monitor (prevents orbiting a stationary teammate for >1.2s)
+    _goal_prog_anchor_d: float = 1e9
+    _goal_prog_stall_s: float = 0.0
     _leap_tunnel_start_t: float = -1e9
     _leap_tunnel_start_xy: Tuple[float, float] = (0.0, 0.0)
     _leap_tunnel_was_inside: bool = False
@@ -1277,6 +1283,8 @@ class RMUC2027SentryEnv:
                 "blue": bool(self.config.enable_heavy_base_lob and lob_rng.random() < self.config.heavy_lob_probability),
                 "red": bool(self.config.enable_heavy_base_lob and lob_rng.random() < self.config.heavy_lob_probability),
             }
+        if self.config.blue_heavy_no_deep_push and self.config.enable_heavy_base_lob:
+            self.team_heavy_lob_enabled["blue"] = True
         self.team_heavy_lob_spot_idx = {}
         for t in ("blue", "red"):
             can_climb_b3 = True
@@ -1576,30 +1584,78 @@ class RMUC2027SentryEnv:
             self._episode_obs_noise_std = 0.0
         self._obs_noise_rng = np.random.default_rng(np.random.SeedSequence([self._base_seed, 1001]))
 
-        def _maybe_jitter(team: str, x: float, y: float) -> Tuple[float, float]:
+        def _official_starting_zone_hex(team: str) -> List[Tuple[float, float]]:
+            # Official RMUC 2027 §4.2.1 Fig 4-9 (p.36) hexagonal Starting Zone around Base pedestal:
+            # Red wall = -14.0m: back=0.770m (width 2.385m), mid=2.208m (width 4.045m), front=4.245m (width 1.692m).
+            cy_h = 0.5 * (self.arena.y_min + self.arena.y_max)
+            red_hex = [
+                (-14.0 + 0.770, cy_h + 1.1925),
+                (-14.0 + 2.208, cy_h + 2.0225),
+                (-14.0 + 4.245, cy_h + 0.8460),
+                (-14.0 + 4.245, cy_h - 0.8460),
+                (-14.0 + 2.208, cy_h - 2.0225),
+                (-14.0 + 0.770, cy_h - 1.1925),
+            ]
+            if team == "red":
+                return red_hex
+            return [(-hx, 2.0 * cy_h - hy) for (hx, hy) in red_hex]
+
+        def _hex_inward_margin(px: float, py: float, poly: List[Tuple[float, float]]) -> float:
+            n_v = len(poly)
+            cx_p = sum(p[0] for p in poly) / n_v
+            cy_p = sum(p[1] for p in poly) / n_v
+            min_d = 1e9
+            for i_v in range(n_v):
+                x1, y1 = poly[i_v]
+                x2, y2 = poly[(i_v + 1) % n_v]
+                ex, ey = x2 - x1, y2 - y1
+                L = math.hypot(ex, ey)
+                nx, ny = ey / L, -ex / L
+                if (cx_p - x1) * nx + (cy_p - y1) * ny < 0.0:
+                    nx, ny = -nx, -ny
+                min_d = min(min_d, (px - x1) * nx + (py - y1) * ny)
+            return min_d
+
+        def _maybe_jitter(team: str, x: float, y: float, inside_hex: bool = False) -> Tuple[float, float]:
             if dr_rng is None:
                 return (x, y)
-            for _ in range(8):
-                jx = x + float(dr_rng.uniform(-0.6, 0.6))
-                jy = y + float(dr_rng.uniform(-0.6, 0.6))
+            poly = _official_starting_zone_hex(team) if inside_hex else None
+            j_span = 0.25 if inside_hex else 0.6
+            for _ in range(10):
+                jx = x + float(dr_rng.uniform(-j_span, j_span))
+                jy = y + float(dr_rng.uniform(-j_span, j_span))
                 sx, sy = _snap_to_navigable(self.arena, jx, jy)
-                if not self.is_in_restricted_zone(team, sx, sy):
-                    return (sx, sy)
+                if self.is_in_restricted_zone(team, sx, sy):
+                    continue
+                if poly is not None and _hex_inward_margin(sx, sy, poly) < 0.32:
+                    continue
+                return (sx, sy)
             return (x, y)
 
         self.robots = {}
         for team in ("blue", "red"):
             if self.config.enable_official_starting_zone_spawn and isinstance(self.arena, ArenaMap25D):
-                # RMUC 2027 §4.2.1 (p.36) & Tables 3-3..3-10: ALL ground robots start inside the
-                # hexagonal Starting Zone surrounding their own Base pedestal (non-overlapping flat floor).
-                base_x, base_y = _build_arena_landmarks(self.arena)[team]["base"]
-                s_dir = 1.0 if team == "blue" else -1.0
-                bx, by = _maybe_jitter(team, *_snap_to_navigable(self.arena, base_x - 1.35 * s_dir, base_y + 1.05))
-                mx, my = _maybe_jitter(team, *_snap_to_navigable(self.arena, base_x - 1.35 * s_dir, base_y - 1.05))
-                ox, oy = _maybe_jitter(team, *_snap_to_navigable(self.arena, base_x + 0.35 * s_dir, base_y + 1.55))
-                ox2_init, oy2_init = _maybe_jitter(
-                    team, *_snap_to_navigable(self.arena, base_x + 0.35 * s_dir, base_y - 1.55)
-                )
+                # RMUC 2027 §4.2.1 Fig 4-9 (p.36): ALL 4 ground robots strictly inside the official
+                # white hexagonal Starting Zone (>=0.35m inward margin from all 6 edges, clear of Base pedestal):
+                #   Sentry  : front-outpost/tunnel corner (Blue (+10.15, +2.27), Red (-10.15, +0.98))
+                #   Heavy   : supply/resource-side vertex (Blue (+11.80, +3.22), Red (-11.80, +0.03))
+                #   Std 1   : front-midfield corner       (Blue (+10.15, +0.97), Red (-10.15, +2.28))
+                #   Std 2   : rune-side vertex            (Blue (+11.80, +0.02), Red (-11.80, +3.23))
+                cy_s = 0.5 * (self.arena.y_min + self.arena.y_max)
+                if team == "blue":
+                    s_raw = (10.15, cy_s + 0.65)
+                    h_raw = (11.80, cy_s + 1.60)
+                    i1_raw = (10.15, cy_s - 0.65)
+                    i2_raw = (11.80, cy_s - 1.60)
+                else:
+                    s_raw = (-10.15, cy_s - 0.65)
+                    h_raw = (-11.80, cy_s - 1.60)
+                    i1_raw = (-10.15, cy_s + 0.65)
+                    i2_raw = (-11.80, cy_s + 1.60)
+                bx, by = _maybe_jitter(team, *_snap_to_navigable(self.arena, *s_raw), inside_hex=True)
+                mx, my = _maybe_jitter(team, *_snap_to_navigable(self.arena, *h_raw), inside_hex=True)
+                ox, oy = _maybe_jitter(team, *_snap_to_navigable(self.arena, *i1_raw), inside_hex=True)
+                ox2_init, oy2_init = _maybe_jitter(team, *_snap_to_navigable(self.arena, *i2_raw), inside_hex=True)
             else:
                 bx, by = _maybe_jitter(team, *_semantic_anchor(self.arena, "base", team))
                 mx, my = _maybe_jitter(team, *_semantic_anchor(self.arena, "supply", team))
@@ -2219,16 +2275,39 @@ class RMUC2027SentryEnv:
             robot.stall_anchor_xy = (robot.x, robot.y)
             return
         if self.config.fix_non_sentry_navigation:
-            # Net-progress stall detection: catches wall-scraping axis-slide jitter where |vx|>0
-            # oscillates back and forth without making real spatial progress.
+            # Net-progress stall detection: catches wall-scraping axis-slide jitter AND orbiting around a blocking robot
             if robot.stall_anchor_xy is None:
                 robot.stall_anchor_xy = (robot.x, robot.y)
             ax, ay = robot.stall_anchor_xy
             progress_thresh = 0.18 if limit is not None else 0.25
-            if math.hypot(robot.x - ax, robot.y - ay) >= progress_thresh:
+            spat_moved = math.hypot(robot.x - ax, robot.y - ay) >= progress_thresh
+            orbit_stalled = False
+            if self.config.enable_proactive_local_avoidance and self.config.enable_robot_collision:
+                if dist_to_target < robot._goal_prog_anchor_d - 0.35 or dist_to_target > robot._goal_prog_anchor_d + 2.5:
+                    robot._goal_prog_anchor_d = dist_to_target
+                    robot._goal_prog_stall_s = 0.0
+                else:
+                    near_blk_orb = any(
+                        oid != robot.robot_id
+                        and self.robots[oid].alive
+                        and math.hypot(self.robots[oid].x - robot.x, self.robots[oid].y - robot.y) < 1.25
+                        for oid in self._robot_order
+                    )
+                    if near_blk_orb:
+                        robot._goal_prog_stall_s += dt
+                        if robot._goal_prog_stall_s >= 1.1:
+                            orbit_stalled = True
+                            robot._goal_prog_stall_s = 0.0
+                            robot._goal_prog_anchor_d = dist_to_target
+                    else:
+                        robot._goal_prog_stall_s = 0.0
+                        robot._goal_prog_anchor_d = dist_to_target
+            if spat_moved and (not orbit_stalled):
                 robot.stall_anchor_xy = (robot.x, robot.y)
                 robot.navigation_stall_s = 0.0
                 return
+            if orbit_stalled:
+                robot.navigation_stall_s = 10.0
         elif math.hypot(robot.vx, robot.vy) > 1e-6:
             robot.navigation_stall_s = 0.0
             return
@@ -2283,15 +2362,15 @@ class RMUC2027SentryEnv:
                 )
                 best_score = -1e9
                 for dx_u, dy_u in cands:
-                    for step_r in (0.75, 0.50, 0.35):
+                    for step_r in (1.15, 0.85, 0.55, 0.35):
                         ex = robot.x + dx_u * step_r
                         ey = robot.y + dy_u * step_r
                         if (
                             self._movement_clear(robot, ex, ey, limit)
                             and not self.is_in_restricted_zone(robot.team, ex, ey)
-                            and math.hypot(ex - nearest_blk.x, ey - nearest_blk.y) > nearest_d + 0.12
+                            and math.hypot(ex - nearest_blk.x, ey - nearest_blk.y) > nearest_d + 0.15
                         ):
-                            sc = math.hypot(ex - nearest_blk.x, ey - nearest_blk.y) - 0.15 * math.hypot(ex - goal[0], ey - goal[1])
+                            sc = 1.3 * math.hypot(ex - nearest_blk.x, ey - nearest_blk.y) - 0.35 * math.hypot(ex - goal[0], ey - goal[1])
                             if sc > best_score:
                                 best_score = sc
                                 escape_pt = (ex, ey)
@@ -2538,6 +2617,21 @@ class RMUC2027SentryEnv:
                 cy = 0.5 * (self.arena.y_min + self.arena.y_max)
                 invade_pt = (-5.45, cy) if team == "blue" else (5.45, cy)
                 enemy_he_lobbing = enemy_he.alive and self.can_heavy_lob_enemy_base(enemy_he)
+                # V12.4 Late-game coordinated base push: when enemy base is open & unshielded (or enemy outpost
+                # is destroyed and an ally infantry is already pushing deep into enemy half), push together to
+                # the legal flat enemy-base flank (clear of 20° fortress ramp & R56 base zone, 100% flat-fire LOS!).
+                ally_infs = [
+                    self.robots[rk]
+                    for rk in (f"{team}_standard", f"{team}_standard_2")
+                    if rk in self.robots and self.robots[rk].alive
+                ]
+                sign_t = 1.0 if team == "blue" else -1.0
+                enemy_outpost_dead = (self.red_outpost_hp <= 0.0) if team == "blue" else (self.blue_outpost_hp <= 0.0)
+                ally_deep_push = any((sign_t * a_r.x) < -3.5 for a_r in ally_infs)
+                enemy_base_pushable = (
+                    (bool(self.base_armor_open.get(other, False)) and not self._is_base_shielded(other))
+                    or (enemy_outpost_dead and ally_deep_push and self.match_time_s >= 150.0)
+                )
                 if (
                     enemy_he_lobbing
                     and (not self.is_in_restricted_zone(team, enemy_he.x, enemy_he.y))
@@ -2550,6 +2644,13 @@ class RMUC2027SentryEnv:
                     )
                 ):
                     raw = (enemy_he.x, enemy_he.y)
+                elif enemy_base_pushable:
+                    # Pick flank side matching pushing ally (or north/south flat lane with clean LOS to enemy base)
+                    avg_ally_y = (sum(a_r.y for a_r in ally_infs) / len(ally_infs)) if ally_infs else own_sentry.y
+                    if team == "blue":
+                        raw = (-8.80, 3.20) if avg_ally_y >= cy else (-9.00, 0.05)
+                    else:
+                        raw = (8.80, 2.0 * cy - 3.20) if avg_ally_y <= cy else (9.00, 2.0 * cy - 0.05)
                 elif self.match_time_s <= 35.0:
                     raw = invade_pt
                 elif (
@@ -2593,6 +2694,13 @@ class RMUC2027SentryEnv:
                         return 4.0 * recent_fight - 0.35 * d_center - 0.15 * d_self
                     best_ally = max(candidates, key=_ally_priority)
                     raw = (best_ally.x, best_ally.y)
+                    if (
+                        team == "blue"
+                        and self.config.sentry_block_steep_ramps_ge_20deg
+                        and isinstance(self.arena, ArenaMap25D)
+                        and self.arena.is_on_steep_ramp_ge_20deg(raw[0], raw[1])
+                    ):
+                        raw = _snap_to_navigable(self._sentry_no_stairs_no_bumpy_no_steep_arena, raw[0], raw[1])
                 else:
                     raw = _semantic_anchor(self.arena, "central_highland", team)
             else:
@@ -3326,6 +3434,20 @@ class RMUC2027SentryEnv:
                 reward += 1.5
             if self.base_armor_open["blue"] and not start_blue_open:
                 reward -= 1.5
+            # V12.4 Coordinated late-game base push shaping: reward Sentry pushing with teammates when enemy base is open
+            if (
+                self.config.enable_v11_tactical_reward
+                and ego.alive
+                and (not ego.weakened)
+                and self.base_armor_open.get("red", False)
+                and (not self._is_base_shielded("red"))
+            ):
+                rbx_p, rby_p = _objective_physical_center(self.arena, "base", "red")
+                d_rbase = math.hypot(ego.x - rbx_p, ego.y - rby_p)
+                if d_rbase <= 5.5 and ego.hp / max(1.0, ego.max_hp) >= 0.35:
+                    reward += 0.08
+                if self._step_ego_direct_dmg > 0.0 and d_rbase <= 6.5:
+                    reward += 0.008 * self._step_ego_direct_dmg
         if self.config.enable_gold_economy:
             gold_earned_diff = (self.team_gold_earned["blue"] - start_blue_gold_earned) - (
                 self.team_gold_earned["red"] - start_red_gold_earned
@@ -5088,15 +5210,20 @@ class RMUC2027SentryEnv:
         if (not self.config.enable_capability_profiles) or (not r.alive) or r.weakened:
             r.is_spinning = False
             return
-        if r.role == "hero_engineer" and r.phase != HeroEngineerPhase.COMBAT:
+        if r.role == "hero_engineer" and (r.phase != HeroEngineerPhase.COMBAT or self.config.blue_heavy_no_deep_push):
+            # 50W dual-arm + 42mm Heavy robot is too heavy to spin aggressively
             r.is_spinning = False
             return
-        # Never spin inside tunnels or while climbing stairs
+        # Never spin while crossing ANY terrain: tunnels, 1/2/3-step stairs, bumpy road, ramps/slopes, or active leap crossing
         if cad_arena is not None and (
             cad_arena.is_in_tunnel(r.x, r.y)
             or cad_arena.is_on_central_stairs(r.x, r.y)
             or cad_arena.is_on_one_step_stairs(r.x, r.y)
             or cad_arena.is_on_heavy_stairs(r.x, r.y)
+            or cad_arena.is_on_bumpy_road(r.x, r.y)
+            or cad_arena.is_on_slope_or_ramp(r.x, r.y)
+            or (r._leap_highland_side != 0 and (self.match_time_s - r._leap_highland_start_t) <= 5.0)
+            or (r._leap_highway_side != 0 and (self.match_time_s - r._leap_highway_start_t) <= 3.0)
         ):
             r.is_spinning = False
             return
@@ -5772,8 +5899,14 @@ class RMUC2027SentryEnv:
                                 approach = ux * to_x + uy * to_y
                                 if approach > -0.15 or od < r_sum + 0.22:
                                     w_av = ((d_avoid - od) / d_avoid) ** 1.15
-                                    # Right-hand rule tangential passing (both head-on cars steer to their own right)
-                                    tang_x, tang_y = to_y, -to_x
+                                    # Choose passing side: for stationary/slow teammates, steer smoothly toward goal side
+                                    # instead of oscillating; for head-on cars, use right-hand rule to avoid mirror deadlock.
+                                    other_spd = math.hypot(other_r.vx, other_r.vy)
+                                    if other_r.team == r.team and other_spd < 0.65:
+                                        cross_g = ux * to_y - uy * to_x
+                                        tang_x, tang_y = (-to_y, to_x) if cross_g >= 0.0 else (to_y, -to_x)
+                                    else:
+                                        tang_x, tang_y = to_y, -to_x
                                     cand_tx, cand_ty = r.x + tang_x * 0.45, r.y + tang_y * 0.45
                                     tang_blocked = not (
                                         self._movement_clear(r, cand_tx, cand_ty, step_limit)
@@ -5788,10 +5921,10 @@ class RMUC2027SentryEnv:
                                         ):
                                             tang_blocked = True
                                     if tang_blocked:
-                                        tang_x, tang_y = -to_y, to_x
-                                    tang_gain = 1.25 + 1.05 * max(0.0, approach)
-                                    avoid_x += tang_x * w_av * tang_gain - to_x * w_av * 0.75
-                                    avoid_y += tang_y * w_av * tang_gain - to_y * w_av * 0.75
+                                        tang_x, tang_y = -tang_x, -tang_y
+                                    tang_gain = 1.45 + 1.15 * max(0.0, approach)
+                                    avoid_x += tang_x * w_av * tang_gain - to_x * w_av * 0.70
+                                    avoid_y += tang_y * w_av * tang_gain - to_y * w_av * 0.70
                         if avoid_x or avoid_y:
                             bx, by = ux + avoid_x, uy + avoid_y
                             bn = math.hypot(bx, by)

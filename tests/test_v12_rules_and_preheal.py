@@ -36,8 +36,10 @@ def test_v12_official_starting_zone_spawn_around_base() -> None:
     assert obs.shape == (V12_POLICY_OBS_DIM,)
     lm = _build_arena_landmarks(arena)
 
+    from rmuc2027_sim.env import _objective_physical_center
+
     for team in ("blue", "red"):
-        bx, by = lm[team]["base"]
+        bx, by = _objective_physical_center(arena, "base", team)
         ox, oy = lm[team]["outpost"]
         sx, sy = lm[team]["supply"]
         pts = []
@@ -46,7 +48,7 @@ def test_v12_official_starting_zone_spawn_around_base() -> None:
             d_base = math.hypot(r.x - bx, r.y - by)
             d_out = math.hypot(r.x - ox, r.y - oy)
             d_sup = math.hypot(r.x - sx, r.y - sy)
-            assert d_base <= 2.6, f"{r.robot_id} should spawn inside Base Starting Zone, got d_base={d_base:.2f}m"
+            assert d_base <= 1.85, f"{r.robot_id} should spawn inside Base Starting Zone, got d_base={d_base:.2f}m"
             assert d_out > 4.0, f"{r.robot_id} must NOT spawn at Outpost (d_out={d_out:.2f}m)"
             assert d_sup > 2.5, f"{r.robot_id} must NOT spawn inside Supply (d_sup={d_sup:.2f}m)"
             assert not arena.is_on_steep_ramp_ge_20deg(r.x, r.y)
@@ -415,6 +417,119 @@ def test_v12_3_authentic_cad_central_los_no_phantom_wall() -> None:
     assert env.arena.line_of_sight_3d((-2.95, 4.12, 0.75), (-1.38, 1.80, 0.68)) is True
     # Real central assembly structure in official 3D CAD still blocks shots passing through center
     assert env.arena.line_of_sight_3d((-2.5, cy, 0.97), (2.5, cy, 0.97)) is False
+
+
+def test_v12_4_official_hexagon_starting_zone_bounds() -> None:
+    """V12.4: All 4 ground robots per team spawn strictly inside RMUC 2027 §4.2.1 Fig 4-9 hexagon (even with DR)."""
+    arena = load_default_arena()
+    cy = 0.5 * (arena.y_min + arena.y_max)
+    red_hex = [
+        (-14.0 + 0.770, cy + 1.1925),
+        (-14.0 + 2.208, cy + 2.0225),
+        (-14.0 + 4.245, cy + 0.8460),
+        (-14.0 + 4.245, cy - 0.8460),
+        (-14.0 + 2.208, cy - 2.0225),
+        (-14.0 + 0.770, cy - 1.1925),
+    ]
+    blue_hex = [(-hx, 2.0 * cy - hy) for (hx, hy) in red_hex]
+
+    def _inward_margin(px: float, py: float, poly: list[tuple[float, float]]) -> float:
+        n = len(poly)
+        cx_p = sum(p[0] for p in poly) / n
+        cy_p = sum(p[1] for p in poly) / n
+        md = 1e9
+        for i in range(n):
+            x1, y1 = poly[i]
+            x2, y2 = poly[(i + 1) % n]
+            ex, ey = x2 - x1, y2 - y1
+            L = math.hypot(ex, ey)
+            nx, ny = ey / L, -ex / L
+            if (cx_p - x1) * nx + (cy_p - y1) * ny < 0.0:
+                nx, ny = -nx, -ny
+            md = min(md, (px - x1) * nx + (py - y1) * ny)
+        return md
+
+    for dr in (False, True):
+        cfg = MatchConfig.v12_imca_preheal(domain_randomization=dr)
+        env = RMUC2027SentryEnv(arena=arena, config=cfg, seed=1240 + int(dr))
+        env.reset(seed=1240 + int(dr))
+        for team, poly in (("blue", blue_hex), ("red", red_hex)):
+            for role in ("sentry", "hero_engineer", "standard", "standard_2"):
+                r = env.robots[f"{team}_{role}"]
+                m = _inward_margin(r.x, r.y, poly)
+                assert m >= 0.30, f"{r.robot_id} (dr={dr}) must stay inside official §4.2.1 hexagon, got margin={m:.3f}m at ({r.x:.2f},{r.y:.2f})"
+
+
+def test_v12_4_no_spinning_on_terrain_crossings_and_50w_heavy() -> None:
+    """V12.4: Spinning (小陀螺) is strictly forbidden on bumpy road, ramps/slopes, stairs, tunnels, and 50W Heavy."""
+    arena = load_default_arena()
+    cfg = MatchConfig.v12_imca_preheal(domain_randomization=False)
+    env = RMUC2027SentryEnv(arena=arena, config=cfg, seed=1241)
+    env.reset(seed=1241)
+    std = env.robots["blue_standard"]
+    he = env.robots["blue_hero_engineer"]
+    rs = env.robots["red_sentry"]
+    std.alive = he.alive = rs.alive = True
+    std.weakened = he.weakened = False
+    std.spin_tendency = 1.0
+    he.spin_tendency = 1.0
+    he.hp = 300.0
+    assert he.speed_mps == pytest.approx(1.45, abs=0.05)
+
+    # 1) 50W Heavy never spins even under close enemy fire in COMBAT phase
+    from rmuc2027_sim.env import HeroEngineerPhase
+    he.phase = HeroEngineerPhase.COMBAT
+    he.x, he.y, he.z = 2.0, 4.5, 0.0
+    rs.x, rs.y, rs.z = 0.0, 4.5, 0.0
+    he.last_damaged_time_s = env.match_time_s - 0.2
+    env._update_robot_spin_state(he, env.arena)
+    assert he.is_spinning is False
+
+    # 2) Infantry on Bumpy Road (Blue x=7.5, y=8.0) cannot spin
+    std.x, std.y, std.z = 7.5, 8.0, 0.20
+    rs.x, rs.y, rs.z = 5.5, 8.0, 0.20
+    std.last_damaged_time_s = env.match_time_s - 0.2
+    env._update_robot_spin_state(std, env.arena)
+    assert std.is_spinning is False
+
+    # 3) Infantry on 20° Fortress ramp (Blue fortress center (7.43, 1.62)) cannot spin
+    std.x, std.y, std.z = 7.43, 1.62, 0.16
+    rs.x, rs.y, rs.z = 5.50, 1.62, 0.00
+    env._update_robot_spin_state(std, env.arena)
+    assert std.is_spinning is False
+
+
+def test_v12_4_blue_heavy_no_deep_push_and_sentry_joins_late_base_push() -> None:
+    """V12.4: 50W Blue Heavy never charges enemy base; Blue Sentry joins open-base push on legal flat flank."""
+    arena = load_default_arena()
+    cfg = MatchConfig.v12_imca_preheal(domain_randomization=False)
+    env = RMUC2027SentryEnv(arena=arena, config=cfg, seed=1242)
+    env.reset(seed=1242)
+    from rmuc2027_sim.env import HeroEngineerPhase
+
+    # Set late-game open Red Base state
+    env.match_time_s = 250.0
+    env.red_outpost_hp = 0.0
+    env.position_owner["red_outpost_pos"] = "blue"
+    env.base_armor_open["red"] = True
+    bh = env.robots["blue_hero_engineer"]
+    bh.phase = HeroEngineerPhase.COMBAT
+    bh.launcher_unlocked = True
+    bh.ammo = 20
+    bh.hp = bh.max_hp = 600.0
+    bh.x, bh.y, bh.z = 3.0, 2.0, 0.30
+    ctrl = env.npc_controllers["blue"]
+    tgt_h = ctrl.select_heavy_combat_target(env)
+    assert tgt_h[0] >= -0.5, f"50W Blue Heavy must NOT charge deep into enemy base/fortress, got target={tgt_h}"
+
+    # Blue Sentry selecting HARASS_ENEMY_MINER during open-base push routes to legal flat enemy-base flank
+    bs = env.robots["blue_sentry"]
+    bs.x, bs.y, bs.z = -3.0, 3.0, 0.30
+    tgt_s = env._resolve_tactical_target("blue", int(TacticalAction.HARASS_ENEMY_MINER))
+    assert tgt_s[0] <= -8.0, f"Blue Sentry should push enemy base flank when base is open, got {tgt_s}"
+    assert not env.is_in_restricted_zone("blue", *tgt_s)
+    assert not env.arena.is_on_steep_ramp_ge_20deg(*tgt_s)
+
 
 
 

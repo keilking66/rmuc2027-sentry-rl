@@ -190,11 +190,11 @@ def estimate_speed_from_power_w(role: str, power_w: float) -> float:
     Uses sublinear drivetrain scaling `v = v_base * (P / P_ref)^0.45` accounting for chassis mass:
       - Infantry (`standard`, ~12-15 kg): P_ref=60W -> 2.65 m/s (45W->2.33, 60W->2.65, 80W->3.02, 100W->3.34)
       - Sentry   (`sentry`,   ~18-22 kg): P_ref=100W -> 3.00 m/s
-      - Heavy    (`hero_engineer`, ~24-28 kg): P_ref=50W -> 1.95 m/s
+      - Heavy    (`hero_engineer`, ~28-35 kg dual-arm + 42mm): P_ref=50W -> 1.45 m/s
     """
     p = max(25.0, min(200.0, float(power_w)))
     if role == "hero_engineer":
-        v_base, p_ref = 1.95, 50.0
+        v_base, p_ref = 1.45, 50.0
     elif role == "sentry":
         v_base, p_ref = 3.00, 100.0
     else:

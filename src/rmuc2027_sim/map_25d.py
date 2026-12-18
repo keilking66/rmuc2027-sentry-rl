@@ -382,6 +382,29 @@ class ArenaMap25D:
                 return True
         return False
 
+    def is_on_bumpy_road(self, x: float, y: float) -> bool:
+        """Whether a robot center is on one of the two §4.4.1 Bumpy Roads (起伏路段)."""
+        for xmin, xmax, ymin, ymax in BUMPY_ROAD_BOUNDS:
+            if ymin <= y <= ymax and xmin <= x <= xmax:
+                return True
+        return False
+
+    def is_on_slope_or_ramp(self, x: float, y: float) -> bool:
+        """Whether (x, y) is on any inclined ramp/slope (>= ~6°, covering 11°/12°/14°/15°/20°/23° ramps)."""
+        if self.is_on_steep_ramp_ge_20deg(x, y):
+            return True
+        r, c = self.world_to_grid(x, y)
+        if not (0 <= r < self.rows and 0 <= c < self.cols):
+            return False
+        z0 = float(self.height_m[r, c])
+        step = 4  # 0.20m offset
+        for dr, dc in ((step, 0), (-step, 0), (0, step), (0, -step)):
+            rr, cc = r + dr, c + dc
+            if 0 <= rr < self.rows and 0 <= cc < self.cols and not self.nav_blocked[rr, cc]:
+                if abs(float(self.height_m[rr, cc]) - z0) >= 0.032:
+                    return True
+        return False
+
     def with_restricted_circle(self, cx: float, cy: float, radius_m: float) -> "ArenaMap25D":
         """Return a cached ArenaMap25D view with a circular restricted zone masked out of nav_blocked."""
         key = (round(float(cx), 3), round(float(cy), 3), round(float(radius_m), 3))

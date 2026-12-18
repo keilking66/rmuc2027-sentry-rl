@@ -1405,7 +1405,8 @@ class SquadNPCController:
         can_buy_42 = self._can_buy_42mm(env)
         can_still_lob = (he.ammo > 0) or (pending_42 > 0) or can_buy_42
         enable_lob = bool(getattr(env.config, "enable_heavy_base_lob", False))
-        lob_enabled = bool(getattr(env, "team_heavy_lob_enabled", {}).get(self.team, False))
+        no_deep_push = bool(self.team == "blue" and getattr(env.config, "blue_heavy_no_deep_push", False))
+        lob_enabled = bool(getattr(env, "team_heavy_lob_enabled", {}).get(self.team, False)) or no_deep_push
         enemy_outpost_hp = float(env.red_outpost_hp if self.team == "blue" else env.blue_outpost_hp)
         enemy_base_hp = float(env.red_base_hp if self.team == "blue" else env.blue_base_hp)
         enemy_base_shielded = env._is_base_shielded(self.enemy_team)
@@ -1429,6 +1430,14 @@ class SquadNPCController:
                     )
                     return self._commit_interrupt(
                         st, "heavy_restock_42mm", "restock_42mm_before_outpost", restock_xy, t + 2.0
+                    )
+                if no_deep_push:
+                    # 50W dual-arm Heavy stays on own-side safe fire-support / B1-B2 lob vantage while infantry/sentry break outpost
+                    safe_sup = self._safe_point(env, *lm_team["central_highland"])
+                    if (self.team == "blue" and safe_sup[0] < 0.5) or (self.team == "red" and safe_sup[0] > -0.5):
+                        safe_sup = spots[0]
+                    return self._commit_interrupt(
+                        st, "heavy_frontline", "safe_own_side_support_while_shielded", safe_sup, t + 3.0
                     )
                 if bool(getattr(env.config, "enable_outpost_attack", False)) and enemy_outpost_hp > 0.0:
                     out_cands = cands["outpost_pressure"]
@@ -1505,7 +1514,7 @@ class SquadNPCController:
         can_cap_base_pos = enable_fortress and own_en_outpost_pos and (
             env.position_owner.get(f"{self.enemy_team}_base_pos") != self.team
         )
-        if (can_bloom or can_cap_base_pos) and (hp_ratio >= 0.28 or en_fort_prog >= 3.0):
+        if (not no_deep_push) and (can_bloom or can_cap_base_pos) and (hp_ratio >= 0.28 or en_fort_prog >= 3.0):
             u_af = 0.78 + 0.22 * self.params.fortress_bias + 0.14 * self.params.push_bias + blind_bonus
             if can_bloom:
                 u_af += 0.24
@@ -1546,8 +1555,8 @@ class SquadNPCController:
                 u_def = max(u_def, 1.35)
             options["defend_fortress"] = (u_def, "heavy_defend_own_fortress", self._safe_point(env, *own_fort_xy))
 
-        # B3) Break Enemy Outpost (ONLY if heavy has 42mm ammo)
-        if has_42_ammo and bool(getattr(env.config, "enable_outpost_attack", False)) and enemy_outpost_hp > 0.0:
+        # B3) Break Enemy Outpost (ONLY if heavy has 42mm ammo and allowed to push forward)
+        if (not no_deep_push) and has_42_ammo and bool(getattr(env.config, "enable_outpost_attack", False)) and enemy_outpost_hp > 0.0:
             u_out = 0.70 + 0.24 * self.params.push_bias + blind_bonus
             if enemy_base_shielded:
                 u_out += 0.16
@@ -1555,9 +1564,10 @@ class SquadNPCController:
             target_out = out_cands[st.candidate_idx % len(out_cands)]
             options["heavy_break_outpost"] = (u_out, "heavy_break_enemy_outpost", target_out)
 
-        # B4) Attack Open Enemy Base (if heavy has 42mm ammo)
+        # B4) Attack Open Enemy Base (ONLY if heavy has 42mm ammo and allowed to push deep)
         if (
-            has_42_ammo
+            (not no_deep_push)
+            and has_42_ammo
             and enable_fortress
             and enemy_base_open
             and (not enemy_base_shielded)
@@ -1587,6 +1597,8 @@ class SquadNPCController:
                     break
             st.force_move_until_s = -1.0
         reason_front = "no_42mm_contest_central" if not can_still_lob else "heavy_frontline_central"
+        if no_deep_push and ((self.team == "blue" and target_front[0] < 0.2) or (self.team == "red" and target_front[0] > -0.2)):
+            target_front = self._safe_point(env, *lm_team["central_highland"])
         options["heavy_frontline"] = (u_front, reason_front, target_front)
 
         # B6) Escort / Body-Block for alive ally with ammo (especially valuable when 42mm exhausted!)
@@ -1612,7 +1624,8 @@ class SquadNPCController:
             reason_esc = "no_42mm_bodyblock_ally" if not can_still_lob else "heavy_escort_ally"
             cand_esc = self._safe_point(env, tx, ty)
             own_lob_spots = _heavy_lob_spots(env.arena, self.team)
-            if can_still_lob or all(math.hypot(cand_esc[0] - lx, cand_esc[1] - ly) > 2.4 for lx, ly in own_lob_spots):
+            esc_safe_half = (not no_deep_push) or (cand_esc[0] >= -0.5 if self.team == "blue" else cand_esc[0] <= 0.5)
+            if esc_safe_half and (can_still_lob or all(math.hypot(cand_esc[0] - lx, cand_esc[1] - ly) > 2.4 for lx, ly in own_lob_spots)):
                 options["escort_ally"] = (u_esc, reason_esc, cand_esc)
 
         return self._apply_hysteresis_selection(st, t, options)
