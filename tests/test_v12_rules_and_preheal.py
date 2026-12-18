@@ -585,7 +585,7 @@ def test_v12_5_forbid_firing_on_terrain_crossing_and_full_trapezoid_blocking() -
     env.reset(seed=1252)
 
     # 1) Blue Sentry calibrated to real field test (~1.25 m/s)
-    assert env.robots["blue_sentry"].speed_mps == pytest.approx(1.25, abs=0.02)
+    assert env.robots["blue_sentry"].speed_mps == pytest.approx(1.72, abs=0.02)
 
     # 2) Full 23° Trapezoid/Ladder Highland blocked (including previously missed (-6.30, 5.70) & mirror)
     for pt in ((-6.30, 5.70), (-6.30, 4.80), (6.30, -2.45), (6.30, -1.55)):
@@ -638,7 +638,7 @@ def test_v12_6_realistic_infantry_heavy_speeds_and_stairs_only_sentry_no_stall()
     env.reset(seed=2053)
 
     # 1) Realistic speeds verified
-    assert env.robots["blue_sentry"].speed_mps == pytest.approx(1.25, abs=0.02)
+    assert env.robots["blue_sentry"].speed_mps == pytest.approx(1.72, abs=0.02)
     assert env.robots["blue_hero_engineer"].speed_mps == pytest.approx(1.15, abs=0.02)
     assert 1.50 <= env.robots["blue_standard"].speed_mps <= 1.80
     assert 1.50 <= env.robots["blue_standard_2"].speed_mps <= 1.80
@@ -837,6 +837,54 @@ def test_v12_8_p1b_vector_inertia_defend_base_and_heavy_hit_rate() -> None:
     p_inf_sp = env._hit_probability(4.5, shooter=std_s, target=e_inf)
     p_he_sp = env._hit_probability(4.5, shooter=std_s, target=e_he)
     assert p_he_sp > p_inf_sp * 1.50, f"Slow-spinning Heavy ({p_he_sp:.3f}) must be much easier to hit than nimble spinning Infantry ({p_inf_sp:.3f})"
+
+
+def test_v12_9_sentry27_nav_speed_profile_drive_passage_and_empty_ammo_gate() -> None:
+    """V12.9: Verify 27sentry_ws SpeedProfile, 68.7ms/tau_xy drive, passage commit lock & ammo==0 forced reload."""
+    arena = load_default_arena()
+    cfg = MatchConfig.v12_imca_preheal(domain_randomization=False)
+    env = RMUC2027SentryEnv(arena=arena, config=cfg, seed=2090)
+    env.reset(seed=2090)
+    for rid, r in env.robots.items():
+        if rid != "blue_sentry":
+            r.alive = False
+            r.respawn_required_s = 1e9
+
+    bs = env.robots["blue_sentry"]
+    assert bs.body_drive_27 is not None and bs.route_switch_27 is not None
+
+    # 1) Empty-ammo onboard gate: ammo == 0 forces immediate return to own Supply
+    from rmuc2027_sim.env import SentryPosture, _semantic_anchor
+    bs.ammo = 0
+    bs.x, bs.y, bs.z = 2.80, 3.20, 0.30
+    env._apply_sentry_action("blue", int(TacticalAction.CONTEST_CENTRAL_BUFF))
+    sx, sy = _semantic_anchor(env.arena, "supply", "blue")
+    assert math.hypot(bs.planned_goal_xy[0] - sx, bs.planned_goal_xy[1] - sy) < 0.8
+
+    # 2) Passage-commit lock: while committed inside a tunnel, routine goal switches do not cancel mid-tunnel route
+    bs.ammo = 300
+    bs.body_drive_27.passage_committed = True
+    bs.waypoints = [(6.5, 6.7), (4.0, 6.7)]
+    bs.planned_goal_xy = (4.0, 6.7)
+    env._apply_sentry_action("blue", int(TacticalAction.DEFEND_BASE))
+    assert bs.planned_goal_xy == (4.0, 6.7), "Passage-commit lock must block mid-tunnel goal cancellation"
+
+    # 3) Real field transit benchmark: Blue Base -> Red Rune via North Highway Tunnel lands ~15.5..19.0s
+    bs.body_drive_27.reset()
+    bs.x, bs.y, bs.z = 10.15, 2.27, 0.0
+    bs.vx = bs.vy = 0.0
+    bs.waypoints = []
+    env.set_sentry_posture("blue", SentryPosture.MOVE)
+    env._plan_waypoints(bs, (-5.45, 4.12))
+    assert bs.speed_profile_27 is not None and bs.speed_profile_27.length_m > 18.0
+    t_arr = None
+    for _ in range(700):
+        env._physics_substep(0.04)
+        if math.hypot(bs.x - (-5.45), bs.y - 4.12) <= 0.35:
+            t_arr = env.match_time_s
+            break
+    assert t_arr is not None and 15.0 <= t_arr <= 19.5, f"Expected ~17.5s real field transit, got {t_arr}"
+
 
 
 

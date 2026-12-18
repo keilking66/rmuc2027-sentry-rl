@@ -30,6 +30,15 @@ from .semantic_queue import (
     encode_semantic_context,
     encode_semantic_pair,
 )
+from .sentry27_nav import (
+    BodyDriveState27,
+    RouteSwitchMemory27,
+    Sentry27NavParams,
+    SpeedProfile27,
+    build_speed_profile_27,
+    path_length as _path_length_27,
+    reverses_route as _reverses_route_27,
+)
 
 DEFAULT_ARENA_NPZ = Path(__file__).resolve().parents[2] / "assets" / "rmuc2027" / "arena_25d_v1.npz"
 
@@ -678,6 +687,9 @@ class MatchConfig:
     enforce_firmware_heat_limit: bool = False
     blue_sentry_speed_mps: Optional[float] = None
     red_sentry_speed_mps: Optional[float] = None
+    # V12.9: Port real-vehicle `27sentry_ws` 2D planning & motion effects (SpeedProfile curvature+passage
+    # staging, RouteSwitchMemory + reversesRoute, 68.7ms delay + tau_xy 4-omni response, passage lock/fold).
+    enable_sentry27_nav_model: bool = False
 
     @classmethod
     def v8_realistic(cls, **overrides: Any) -> "MatchConfig":
@@ -814,9 +826,12 @@ class MatchConfig:
             blue_heavy_no_deep_push=True,
             forbid_firing_on_terrain_crossing=True,
             enforce_firmware_heat_limit=True,
-            # Real field test: Blue Base -> Red Rune near North Highway Tunnel (~19.5m) takes ~17.5s (~1.12-1.25 m/s)
-            blue_sentry_speed_mps=1.25,
-            red_sentry_speed_mps=1.45,
+            # V12.9: Port `27sentry_ws` real-vehicle 2D speed profile (open straightaway 1.65 m/s + curvature
+            # cornering a_lat=2.0 + passage prepare 2.75m -> entry 1.10 m/s + 0.5s align/settle -> 1.45 m/s
+            # cruise + 68.7ms delay & tau=[0.0999,0.1937]s response -> ~16.5-17.5s Blue Base->Red Rune!).
+            enable_sentry27_nav_model=True,
+            blue_sentry_speed_mps=1.72,
+            red_sentry_speed_mps=1.82,
         )
         v12_defaults.update(overrides)
         return cls.v11_imca_tactical(**v12_defaults)
@@ -861,6 +876,12 @@ class RobotState:
     detour_blocked_disks: List[Tuple[float, float, float, float]] = field(default_factory=list)
     _avoid_side: int = 0
     _avoid_side_until_s: float = -1e9
+    # V12.9: Real-vehicle `27sentry_ws` 2D navigation & drive state (SpeedProfile, RouteSwitchMemory, BodyDrive)
+    speed_profile_27: Optional[SpeedProfile27] = None
+    body_drive_27: Optional[BodyDriveState27] = None
+    route_switch_27: Optional[RouteSwitchMemory27] = None
+    universal_idle_s: float = 0.0
+    universal_idle_anchor_xy: Optional[Tuple[float, float]] = None
     locked_target_id: Optional[str] = None
 
     # Heavy Robot (重装机器人) state
@@ -1451,6 +1472,7 @@ class RMUC2027SentryEnv:
         self._v11_backline_idle_s: float = 0.0
         self._v11_rear_camp_s: float = 0.0
         self._v12_home_camp_s: float = 0.0
+        self._sentry27_params: Sentry27NavParams = Sentry27NavParams()
         self._blue_outpost_last_dmg_t: float = -1e9
         self._step_ego_lob_heavy_dmg: float = 0.0
         self._step_ego_lob_heavy_kills: int = 0
@@ -1869,6 +1891,13 @@ class RMUC2027SentryEnv:
                         rob.max_hp = s_hp
                         rob.hp = s_hp
                         rob.chassis_power_w = s_pow
+                        if self.config.enable_sentry27_nav_model:
+                            rob.body_drive_27 = BodyDriveState27()
+                            rob.route_switch_27 = RouteSwitchMemory27(
+                                penalty_m=self._sentry27_params.path_switch_abs_m,
+                                memory_sec=self._sentry27_params.route_switch_memory_sec,
+                            )
+                            rob.speed_profile_27 = None
                         if rob.team == "blue" and self.config.blue_sentry_speed_mps is not None:
                             base_s_spd = float(self.config.blue_sentry_speed_mps)
                             if self.config.domain_randomization:
@@ -2517,6 +2546,7 @@ class RMUC2027SentryEnv:
             robot.planned_goal_xy = goal
         if route and route[-1] != goal:
             robot.waypoints.append(goal)
+        self._refresh_sentry27_speed_profile(robot)
 
     def _compress_unrestricted_route(
         self,
@@ -2581,6 +2611,28 @@ class RMUC2027SentryEnv:
         assert isinstance(nav_arena, ArenaMap25D)
         return nav_arena.can_move((robot.x, robot.y), (x, y), max_step_m=limit)
 
+    def _refresh_sentry27_speed_profile(self, r: RobotState) -> None:
+        """Build `27sentry_ws` curvature + passage-staging + backward-braking SpeedProfile for Sentry."""
+        if (not self.config.enable_sentry27_nav_model) or r.role != "sentry":
+            return
+        if not r.waypoints:
+            r.speed_profile_27 = None
+            return
+        cad_arena = self.arena if isinstance(self.arena, ArenaMap25D) else None
+        is_pass_fn = (
+            (lambda x, y: (y >= 6.20 or y <= -3.00) and cad_arena.is_in_tunnel(x, y))
+            if cad_arena is not None
+            else None
+        )
+        full_pts = [(r.x, r.y)] + list(r.waypoints)
+        r.speed_profile_27 = build_speed_profile_27(
+            full_pts,
+            max_speed_mps=float(r.speed_mps),
+            params=self._sentry27_params,
+            is_passage_fn=is_pass_fn,
+            terminal_speed_mps=0.0,
+        )
+
     def _plan_waypoints(
         self,
         r: RobotState,
@@ -2588,22 +2640,50 @@ class RMUC2027SentryEnv:
     ) -> None:
         """Fast cached A* waypoint planner (straight-line first, bucketed A* fallback)."""
         gx, gy = self._apply_safety_shield(r.team, goal_xy[0], goal_xy[1])
-        r.target_xy = (gx, gy)
+        old_goal_d = math.hypot(gx - r.planned_goal_xy[0], gy - r.planned_goal_xy[1])
 
         # If goal barely changed and we still have waypoints, keep following them
-        if (
-            r.waypoints
-            and math.hypot(gx - r.planned_goal_xy[0], gy - r.planned_goal_xy[1]) < 0.8
-        ):
+        if r.waypoints and old_goal_d < 0.8:
+            r.target_xy = (gx, gy)
+            return
+
+        r.target_xy = (gx, gy)
+        limit = self._step_limit(r)
+        if limit is not None:
+            cand_wps = self._plan_height_aware_path(r, (gx, gy), limit)
+            # V12.9 `27sentry_ws` route-switch anti-reversal & improvement gate (`route_switch.cpp`):
+            # When current route is active, heading toward a similar target (<1.8m), and not stalled,
+            # reject candidate switches that reverse heading within one body diameter or fail 15%/0.5m gain.
+            if (
+                self.config.enable_sentry27_nav_model
+                and r.role == "sentry"
+                and r.waypoints
+                and cand_wps
+                and old_goal_d < 1.8
+                and r.navigation_stall_s < 0.30
+                and r.route_switch_27 is not None
+            ):
+                cur_full = [(r.x, r.y)] + list(r.waypoints)
+                new_full = [(r.x, r.y)] + list(cand_wps)
+                if _reverses_route_27(cur_full, new_full, self._sentry27_params.reverse_lookahead_m):
+                    return
+                if not r.route_switch_27.should_switch(
+                    _path_length_27(cur_full),
+                    _path_length_27(new_full),
+                    self.match_time_s,
+                    ratio=self._sentry27_params.path_switch_ratio,
+                    abs_m=self._sentry27_params.path_switch_abs_m,
+                ):
+                    return
+                r.route_switch_27.record_switch(self.match_time_s)
+            r.planned_goal_xy = (gx, gy)
+            r.waypoints = cand_wps
+            if not r.waypoints:
+                r.target_xy = (r.x, r.y)
+            self._refresh_sentry27_speed_profile(r)
             return
 
         r.planned_goal_xy = (gx, gy)
-        limit = self._step_limit(r)
-        if limit is not None:
-            r.waypoints = self._plan_height_aware_path(r, (gx, gy), limit)
-            if not r.waypoints:
-                r.target_xy = (r.x, r.y)
-            return
 
         dist = math.hypot(gx - r.x, gy - r.y)
         if dist < 0.5:
@@ -2921,6 +3001,25 @@ class RMUC2027SentryEnv:
             else:
                 self.set_sentry_posture(team, SentryPosture.MOVE)
             self._plan_waypoints(sentry, (sx, sy))
+            return
+        # V12.9 Onboard empty-ammo reload gate: when 17mm ammo is completely exhausted (ammo <= 0),
+        # force immediate return to own Supply/reload pad (prevents standing idle with 0 ammo!).
+        if self.config.enable_sentry27_nav_model and sentry.ammo <= 0:
+            sx, sy = _semantic_anchor(self.arena, "supply", team)
+            if math.hypot(sentry.x - sx, sentry.y - sy) <= 2.2:
+                self.set_sentry_posture(team, SentryPosture.DEFENSE)
+            else:
+                self.set_sentry_posture(team, SentryPosture.MOVE)
+            self._plan_waypoints(sentry, (sx, sy))
+            return
+        # V12.9 `27sentry_ws` passage-commit lock (`execution_passage_id != ""`):
+        # While traversing a registered tunnel passage, never cancel/flip the mid-tunnel route!
+        if (
+            self.config.enable_sentry27_nav_model
+            and sentry.body_drive_27 is not None
+            and sentry.body_drive_27.passage_committed
+            and sentry.waypoints
+        ):
             return
         act_id, dx_n, dy_n, parsed_posture = self._parse_action_full(action)
         if offset_norm != (0.0, 0.0):
@@ -3441,6 +3540,31 @@ class RMUC2027SentryEnv:
                             self._v12_home_camp_s = 0.0
                     else:
                         self._v12_home_camp_s = 0.0
+
+                    # V12.9 Universal Anti-Idle Penalty: anywhere outside Supply and outside active
+                    # Central Highland contesting, penalize standing motionless (<0.30m) with 0 damage
+                    # for > 6.0s regardless of HP/ammo (eliminates 24s tunnel-choke & empty-ammo stalls).
+                    if self.config.enable_sentry27_nav_model and (not ego.weakened) and (not ego.needs_supply_heal):
+                        in_central_zone = (-3.8 <= ego.x <= 3.8 and -2.5 <= ego.y <= 3.6)
+                        if ego.universal_idle_anchor_xy is None:
+                            ego.universal_idle_anchor_xy = (ego.x, ego.y)
+                        moved_idle = math.hypot(
+                            ego.x - ego.universal_idle_anchor_xy[0],
+                            ego.y - ego.universal_idle_anchor_xy[1],
+                        ) > 0.30
+                        if (
+                            moved_idle
+                            or self._step_ego_direct_dmg > 0.0
+                            or in_supply_heal_zone
+                            or in_central_zone
+                            or self.match_time_s < 8.0
+                        ):
+                            ego.universal_idle_anchor_xy = (ego.x, ego.y)
+                            ego.universal_idle_s = 0.0
+                        else:
+                            ego.universal_idle_s += step_elapsed_s
+                            if ego.universal_idle_s > 6.0:
+                                reward -= 0.22
 
                     # V12.2 Anti-Permanent-DEFENSE-Turtle:
                     # Penalize sitting in DEFENSE posture (1/3 cooling!) when healthy (>=55% HP), not under
@@ -5433,7 +5557,18 @@ class RMUC2027SentryEnv:
             r.is_spinning = False
             return
         # Never spin while crossing ANY terrain: tunnels, 1/2/3-step stairs, bumpy road, ramps/slopes, or active leap crossing
-        if cad_arena is not None and (
+        # V12.9: Also enforce `27sentry_ws` `robot_mode=1 (FOLLOW)` (no spin) within 2.5m of tunnel passage entry!
+        near_passage_27 = False
+        if (
+            self.config.enable_sentry27_nav_model
+            and r.role == "sentry"
+            and r.speed_profile_27 is not None
+        ):
+            arc_sp, _ = r.speed_profile_27.project_arc(r.x, r.y)
+            d_pass = r.speed_profile_27.dist_to_next_passage(arc_sp)
+            if d_pass is not None and d_pass <= self._sentry27_params.fold_trigger_distance_m:
+                near_passage_27 = True
+        if near_passage_27 or (cad_arena is not None and (
             cad_arena.is_in_tunnel(r.x, r.y)
             or cad_arena.is_on_central_stairs(r.x, r.y)
             or cad_arena.is_on_one_step_stairs(r.x, r.y)
@@ -5442,7 +5577,7 @@ class RMUC2027SentryEnv:
             or cad_arena.is_on_slope_or_ramp(r.x, r.y)
             or (r._leap_highland_side != 0 and (self.match_time_s - r._leap_highland_start_t) <= 5.0)
             or (r._leap_highway_side != 0 and (self.match_time_s - r._leap_highway_start_t) <= 3.0)
-        ):
+        )):
             r.is_spinning = False
             return
 
@@ -6175,6 +6310,57 @@ class RMUC2027SentryEnv:
                     target_speed = r.speed_mps * speed_mult
                     used_vec_inertia = False
                     if (
+                        self.config.enable_sentry27_nav_model
+                        and self.config.enable_capability_profiles
+                        and r.role == "sentry"
+                        and r.body_drive_27 is not None
+                    ):
+                        # V12.9: Full `27sentry_ws` Sim2Real-verified 2D speed profile + passage staging +
+                        # 68.7ms transport delay & tau=[0.0999, 0.1937]s 4-omni velocity response!
+                        used_vec_inertia = True
+                        drv27 = r.body_drive_27
+                        p27 = self._sentry27_params
+                        in_pass_now = (
+                            cad_arena is not None
+                            and (r.y >= 6.20 or r.y <= -3.00)
+                            and cad_arena.is_in_tunnel(r.x, r.y)
+                        )
+                        if in_pass_now and not drv27.was_in_passage:
+                            # Passage entry yaw alignment & settle (`floor2_handoff.yaml`: 0.5s align + 0.12s settle)
+                            drv27.passage_settle_rem_s = 0.35
+                        drv27.was_in_passage = in_pass_now
+                        drv27.passage_committed = in_pass_now
+
+                        des_spd = target_speed
+                        if r.speed_profile_27 is not None and r.speed_profile_27.length_m > 0.15:
+                            arc_now, _ = r.speed_profile_27.project_arc(r.x, r.y)
+                            prof_v = r.speed_profile_27.speed_at(arc_now) * speed_mult
+                            if dist > p27.goal_tolerance_m:
+                                prof_v = max(prof_v, min(target_speed, max(0.25, math.sqrt(2.0 * p27.braking_accel_mps2 * dist))))
+                            des_spd = min(des_spd, prof_v)
+                            d_next_p = r.speed_profile_27.dist_to_next_passage(arc_now)
+                            if d_next_p is not None and d_next_p <= 0.70:
+                                drv27.passage_committed = True
+                        elif len(r.waypoints) <= 1:
+                            des_spd = min(des_spd, math.sqrt(2.0 * p27.braking_accel_mps2 * dist))
+
+                        if drv27.passage_settle_rem_s > 0.0:
+                            drv27.passage_settle_rem_s = max(0.0, drv27.passage_settle_rem_s - dt)
+                            des_spd = min(des_spd, 0.45 * p27.passage_entry_mps)
+
+                        vx_cmd, vy_cmd = drv27.step_velocity(
+                            r.vx,
+                            r.vy,
+                            ux * des_spd,
+                            uy * des_spd,
+                            dt,
+                            p27,
+                            max_speed_mps=max(0.25, des_spd),
+                        )
+                        nx = r.x + vx_cmd * dt
+                        ny = r.y + vy_cmd * dt
+                        step_dist = math.hypot(nx - r.x, ny - r.y)
+                    elif (
                         self.config.enable_capability_profiles
                         and self.config.enable_v12_preheal_action
                         and r.role == "sentry"
