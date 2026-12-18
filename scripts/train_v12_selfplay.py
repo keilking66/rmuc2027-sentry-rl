@@ -274,6 +274,7 @@ def evaluate_v12(
     alive_steps_total = 0
     cross_mid_steps = 0
     rear_camp_steps = 0
+    home_camp_steps = 0
     preheal_orders_total = 0
     preheal_clutch_total = 0
     preheal_eff_hp_total = 0.0
@@ -285,7 +286,7 @@ def evaluate_v12(
         seed_offset: int,
     ) -> Tuple[float, float, float, int]:
         nonlocal lowhp_steps, lowhp_safe_steps, total_deaths, total_steep_viol
-        nonlocal opening_invade_eps, total_eps_run, alive_steps_total, cross_mid_steps, rear_camp_steps
+        nonlocal opening_invade_eps, total_eps_run, alive_steps_total, cross_mid_steps, rear_camp_steps, home_camp_steps
         nonlocal preheal_orders_total, preheal_clutch_total, preheal_eff_hp_total
         wins = 0.0
         acc_sum = 0.0
@@ -332,6 +333,15 @@ def evaluate_v12(
                         cross_mid_steps += 1
                     if s.x > 2.8:
                         rear_camp_steps += 1
+                    if (
+                        env.match_time_s >= 10.0
+                        and s.x > 5.0
+                        and (s.hp / max(1.0, s.max_hp)) >= 0.70
+                        and s.ammo >= 80
+                        and (not s.weakened)
+                        and (not s.needs_supply_heal)
+                    ):
+                        home_camp_steps += 1
                     if env.arena.is_on_steep_ramp_ge_20deg(s.x, s.y):
                         total_steep_viol += 1
                     if env.match_time_s <= 25.0 and s.x <= -1.5:
@@ -376,6 +386,8 @@ def evaluate_v12(
     open_invade_rate = opening_invade_eps / max(1, total_eps_run)
     cross_mid_rate = cross_mid_steps / max(1, alive_steps_total)
     rear_camp_rate = rear_camp_steps / max(1, alive_steps_total)
+    home_camp_rate = home_camp_steps / max(1, alive_steps_total)
+    def_rate = p_shares[2] if len(p_shares) >= 3 else 0.0
     preheal_per_ep = preheal_orders_total / max(1, total_eps_run)
     eff_hp_per_order = preheal_eff_hp_total / max(1, preheal_orders_total)
 
@@ -391,9 +403,11 @@ def evaluate_v12(
         + 3.0 * min(1.8, goal_ent)
         + 0.5 * float(goals_active)
         + 10.0 * lowhp_safe_rate
-        + 5.0 * min(0.80, open_invade_rate)
+        + 4.0 * min(0.75, open_invade_rate)
         + 6.0 * min(0.35, cross_mid_rate)
         + 3.0 * min(1.0, preheal_clutch_total / max(1.0, total_eps_run * 0.5))
+        - 45.0 * home_camp_rate
+        - 18.0 * max(0.0, def_rate - 0.38)
         - 4.0 * max(0.0, rear_camp_rate - 0.55)
         - 4.5 * deaths_per_ep
         - 50.0 * (total_viol + total_steep_viol)
@@ -415,6 +429,7 @@ def evaluate_v12(
         "opening_invade_rate": round(open_invade_rate, 3),
         "cross_mid_rate": round(cross_mid_rate, 3),
         "rear_camp_rate": round(rear_camp_rate, 3),
+        "home_camp_rate": round(home_camp_rate, 3),
         "preheal_per_ep": round(preheal_per_ep, 2),
         "preheal_clutch": int(preheal_clutch_total),
         "preheal_eff_hp": round(eff_hp_per_order, 1),
@@ -697,6 +712,7 @@ def main() -> None:
                     f"nc={metrics['nocomms_wr']:.3f} ctrl={metrics['ctrl_diff']:+6.1f} "
                     f"d/ep={metrics['deaths_per_ep']:.2f} lowSafe={metrics['lowhp_safe_rate']:.2f} "
                     f"inv25={metrics['opening_invade_rate']:.2f} xMid={metrics['cross_mid_rate']:.2f} "
+                    f"hCamp={metrics['home_camp_rate']:.2f} P={metrics['posture_shares']} "
                     f"preH={metrics['preheal_per_ep']:.1f}/ep(cl={metrics['preheal_clutch']},hp={metrics['preheal_eff_hp']:.0f}) "
                     f"viol={metrics['viol']}+{metrics['steep_viol']} score={metrics['score']:.2f} | ram={_read_mem_gib()}G",
                     flush=True,

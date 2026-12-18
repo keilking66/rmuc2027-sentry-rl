@@ -199,3 +199,27 @@ def test_v12_single_model_preheal_export_parity_and_clutch_delivery(tmp_path: Pa
     env._update_gold_economy(0.04)
     assert bs.hp == pytest.approx(380.0), f"Expected +240 HP mid-combat delivery (140->380), got {bs.hp:.1f}"
     assert env._episode_ego_preheal_clutch_hits == 1
+
+
+def test_v12_2_full_hp_retreat_and_home_camp_penalized() -> None:
+    """V12.2: Healthy sentry retreating to Supply or camping in backline receives strong negative shaping."""
+    arena = load_default_arena()
+    cfg = MatchConfig.v12_imca_preheal(domain_randomization=False)
+    env = RMUC2027SentryEnv(arena=arena, config=cfg, seed=1220)
+    env.reset(seed=1220)
+    bs = env.robots["blue_sentry"]
+    env.match_time_s = 65.0
+    bs.x, bs.y, bs.hp, bs.ammo = 11.5, 6.5, 400.0, 300
+    bs.weakened = False
+    bs.needs_supply_heal = False
+    # Disable all other robots so only blue_sentry reward shaping is measured
+    for rid, r in env.robots.items():
+        if rid != "blue_sentry":
+            r.alive = False
+            r.respawn_required_s = 1e9
+    # Step once to settle any t=65 queue transition, then verify full-HP RETREAT_TO_SUPPLY is heavily penalized
+    env.step((int(TacticalAction.CONTEST_CENTRAL_BUFF), 1, 0.0, 0.0, 0.0))
+    bs.x, bs.y, bs.hp, bs.ammo = 11.5, 6.5, 400.0, 300
+    _, r_retreat, _, _, _ = env.step((int(TacticalAction.RETREAT_TO_SUPPLY), 2, 0.0, 0.0, 0.0))
+    assert r_retreat < -0.40, f"Full-HP RETREAT_TO_SUPPLY in Supply should be heavily penalized, got {r_retreat:.3f}"
+

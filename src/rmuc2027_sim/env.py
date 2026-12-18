@@ -762,6 +762,7 @@ class MatchConfig:
             enable_official_starting_zone_spawn=True,
             use_v12_preheal_obs=True,
             enable_v12_preheal_action=True,
+            supply_camp_penalty_per_s=0.60,
         )
         v12_defaults.update(overrides)
         return cls.v11_imca_tactical(**v12_defaults)
@@ -1362,6 +1363,8 @@ class RMUC2027SentryEnv:
         self._v11_recent_ego_dmg_taken: float = 0.0
         self._v11_backline_idle_s: float = 0.0
         self._v11_rear_camp_s: float = 0.0
+        self._v12_home_camp_s: float = 0.0
+        self._blue_outpost_last_dmg_t: float = -1e9
         self._step_ego_lob_heavy_dmg: float = 0.0
         self._step_ego_lob_heavy_kills: int = 0
         self._step_ego_long_range_miss_pen: float = 0.0
@@ -3035,6 +3038,66 @@ class RMUC2027SentryEnv:
                 )
                 if ego.alive:
                     step_elapsed_s = substeps_executed * self.config.physics_dt
+                    if self.blue_outpost_hp < start_blue_outpost - 1e-6:
+                        self._blue_outpost_last_dmg_t = self.match_time_s
+                    blue_outpost_under_attack = (
+                        self.blue_outpost_hp > 0.0
+                        and (self.match_time_s - self._blue_outpost_last_dmg_t) <= 4.0
+                    )
+                    sx, sy = _semantic_anchor(self.arena, "supply", "blue")
+                    ox, oy = _semantic_anchor(self.arena, "outpost", "blue")
+                    bx_own, by_own = _semantic_anchor(self.arena, "base", "blue")
+                    enemy_near_own_base = any(
+                        er.alive and er.team == "red" and math.hypot(er.x - bx_own, er.y - by_own) <= 8.5
+                        for er in self.robots.values()
+                    )
+                    under_fire = (self.match_time_s - ego.last_damaged_time_s) <= 1.5
+                    in_supply_heal_zone = math.hypot(ego.x - sx, ego.y - sy) <= 2.6
+
+                    # V12.2 Unconditional Anti-Full-HP-Retreat & Anti-Home/Supply-Camping:
+                    # Strictly forbid healthy (>=65% HP, >=80 ammo, non-weakened) sentry from retreating to
+                    # Supply or sitting behind x > 5.0 when own base is not under direct attack.
+                    if (
+                        hp_frac_end >= 0.65
+                        and ego.ammo >= 80
+                        and (not ego.weakened)
+                        and (not ego.needs_supply_heal)
+                    ):
+                        if ego_act_id == int(TacticalAction.RETREAT_TO_SUPPLY):
+                            reward -= 0.25
+                        if ego.x > 5.0 and (not enemy_near_own_base) and self.match_time_s >= 8.0:
+                            self._v12_home_camp_s += step_elapsed_s
+                            if self._v12_home_camp_s > 4.0:
+                                reward -= 0.20
+                        else:
+                            self._v12_home_camp_s = 0.0
+                    else:
+                        self._v12_home_camp_s = 0.0
+
+                    # V12.2 Anti-Permanent-DEFENSE-Turtle:
+                    # Penalize sitting in DEFENSE posture (1/3 cooling!) when healthy (>=55% HP), not under
+                    # fire, and not healing in Supply; DEFENSE remains rewarded when low-HP or focused.
+                    if (
+                        ego.posture == SentryPosture.DEFENSE
+                        and hp_frac_end >= 0.55
+                        and (not under_fire)
+                        and (not in_supply_heal_zone)
+                    ):
+                        reward -= 0.08
+
+                    # V12.2 Own-Outpost Defense Incentive:
+                    # When our Outpost is actively taking fire, reward moving to intercept and damaging/killing
+                    # attackers rather than sitting far away with zero output.
+                    if blue_outpost_under_attack and hp_frac_end >= 0.45 and (not ego.weakened):
+                        prev_od = math.hypot(start_ego_xy[0] - ox, start_ego_xy[1] - oy)
+                        cur_od = math.hypot(ego.x - ox, ego.y - oy)
+                        if cur_od <= 7.5:
+                            reward += 0.025 * self._step_ego_direct_dmg + 2.5 * self._step_ego_direct_kills
+                        else:
+                            reward += 0.08 * max(-1.0, min(2.0, prev_od - cur_od))
+                            if self._step_ego_direct_dmg <= 0.0:
+                                reward -= 0.08
+
                     # V11.2 Anti-idle: prevent full-HP (>=70%) well-supplied (>=60 ammo) sentry from
                     # camping passively in own backline (x > 3.5) with no nearby threats and 0 damage.
                     if (
@@ -3069,9 +3132,9 @@ class RMUC2027SentryEnv:
                         else:
                             self._v11_rear_camp_s = 0.0
                             if ego.x <= -1.5:
-                                reward += 0.09 + 0.008 * self._step_ego_direct_dmg
+                                reward += 0.07 + 0.008 * self._step_ego_direct_dmg
                             elif ego.x <= 0.5:
-                                reward += 0.045 + 0.004 * self._step_ego_direct_dmg
+                                reward += 0.04 + 0.004 * self._step_ego_direct_dmg
                             # Extra incentive to press enemy half while enemy outpost is down & awaiting capture
                             if (
                                 ego.x <= -1.0
@@ -3081,10 +3144,7 @@ class RMUC2027SentryEnv:
                                 reward += 0.06
                     else:
                         self._v11_rear_camp_s = 0.0
-                    under_fire = (self.match_time_s - ego.last_damaged_time_s) <= 1.5
                     # Compute nearest safe free-heal point (own outpost if alive/shielded/buff-on & ammo>=60 else supply)
-                    sx, sy = _semantic_anchor(self.arena, "supply", "blue")
-                    ox, oy = _semantic_anchor(self.arena, "outpost", "blue")
                     outpost_ok = (
                         self.blue_outpost_hp > 0.0
                         and self._is_base_shielded("blue")
@@ -3126,39 +3186,33 @@ class RMUC2027SentryEnv:
                         self._v11_low_hp_flagged = False
                         self._v11_recovery_cd_until_s = self.match_time_s + 45.0
 
-                    # Opening high-tempo aggression: now that all robots spawn in Base Starting Zone (§4.2.1),
-                    # strongly reward early forward tempo (0-40s) and <22s tunnel-buffed below-central invasion,
-                    # and penalize passive early backline camping after t>=12s while full HP.
-                    if self.match_time_s <= 40.0 and hp_frac_end >= 0.55:
-                        if ego.x <= -1.5:
-                            reward += 0.10 + 0.012 * self._step_ego_direct_dmg
-                            if (
-                                (not self._v11_opening_invasion_awarded)
-                                and self.match_time_s <= 22.5
-                                and ego.x <= -2.0
-                                and ego.terrain_leap_cool_remaining_s > 0.0
-                            ):
-                                reward += 2.0
-                                self._v11_opening_invasion_awarded = True
-                        elif ego.x <= 1.2:
-                            reward += 0.045 + 0.006 * self._step_ego_direct_dmg
-                        elif self.match_time_s >= 12.0 and ego.x > 2.6 and ego.ammo >= 100:
-                            reward -= 0.055
+                    # Opening high-tempo aggression (combat-backed, NO blind coordinate farming while own outpost dies!):
+                    if self.match_time_s <= 35.0 and hp_frac_end >= 0.55 and (not blue_outpost_under_attack):
+                        if ego.x <= 1.5:
+                            reward += 0.015 * self._step_ego_direct_dmg
+                        if (
+                            (not self._v11_opening_invasion_awarded)
+                            and self.match_time_s <= 22.5
+                            and ego.x <= -1.5
+                            and ego.terrain_leap_cool_remaining_s > 0.0
+                        ):
+                            reward += 1.2
+                            self._v11_opening_invasion_awarded = True
+                        if self.match_time_s >= 12.0 and ego.x > 3.0 and ego.ammo >= 100:
+                            reward -= 0.06
 
-                    # V12.1 Outcome-based Pre-Heal economic shaping:
-                    # Discourage ordering in spawn backline with no enemies nearby (-0.35), gently encourage
-                    # timely pre-orders right before mid/enemy-half engagement (+0.18), penalize wasted overflow
-                    # landings (<40 HP -> -0.55), and strongly reward effective + mid-combat clutch saves!
+                    # V12.2 Pure Outcome-Based Pre-Heal Economic Shaping (ZERO ordering bribe!):
+                    # Mild real Gold cost (-0.20) on order; when 6s heal lands: wasted overflow (<50 HP) loses
+                    # -0.45, effective non-overflow heal pays +0.011/HP (up to +2.64), and mid-combat clutch >=100 HP
+                    # pays an extra +0.80. Prevents spamming preH=1 while rewarding true predictive pre-heals!
                     if self.config.enable_v12_preheal_action:
-                        if self._step_ego_preheal_ordered_imminent:
-                            reward += 0.18
-                        elif self._step_ego_preheal_ordered_wasted_spot:
-                            reward -= 0.35
+                        if self._step_ego_preheal_ordered_cost > 0.0:
+                            reward -= 0.20
                         if self._step_ego_preheal_landed:
-                            if self._step_ego_preheal_actual_hp < 40.0:
-                                reward -= 0.55
+                            if self._step_ego_preheal_actual_hp < 50.0:
+                                reward -= 0.45
                             else:
-                                reward += 0.012 * self._step_ego_preheal_actual_hp
+                                reward += 0.011 * self._step_ego_preheal_actual_hp
                             if self._step_ego_preheal_clutch_hp >= 100.0:
                                 reward += 0.80
                 else:
