@@ -788,6 +788,58 @@ def test_v12_8_p1a_blocked_choke_detour_memory_and_sidelock() -> None:
     assert rev <= 2, f"Detour must not ping-pong beside blocked ramp, got {rev} reversals"
 
 
+def test_v12_8_p1b_vector_inertia_defend_base_and_heavy_hit_rate() -> None:
+    """V12.8 P1b: True 2D vector inertia (2.0/1.5 m/s^2), forward DEFEND_BASE anti-corner clamp & Heavy hit boost."""
+    arena = load_default_arena()
+    cfg = MatchConfig.v12_imca_preheal(domain_randomization=False)
+    env = RMUC2027SentryEnv(arena=arena, config=cfg, seed=2080)
+    env.reset(seed=2080)
+
+    # 1) Forward DEFEND_BASE anchor + |x| <= 10.2 hard clamp even with saturated (+1, +1) offset
+    for team, sign in (("blue", 1.0), ("red", -1.0)):
+        sn = env.robots[f"{team}_sentry"]
+        sn.alive = True
+        sn.weakened = False
+        sn.needs_supply_heal = False
+        env._apply_sentry_action(team, int(TacticalAction.DEFEND_BASE), offset_norm=(1.0, 1.0))
+        gx, gy = sn.planned_goal_xy
+        assert sign * gx <= 10.25, f"{team} DEFEND_BASE drifted behind Base corner: ({gx:.2f}, {gy:.2f})"
+        assert not env.arena.is_on_steep_ramp_ge_20deg(gx, gy)
+
+    # 2) True 2D vector inertia: moving at +1.25 m/s and commanding 180-deg reversal MUST brake gradually at ~1.5 m/s^2
+    bs = env.robots["blue_sentry"]
+    for rid, r in env.robots.items():
+        if rid != "blue_sentry":
+            r.alive = False
+            r.respawn_required_s = 1e9
+    bs.x, bs.y, bs.z = 8.80, 3.30, 0.0
+    bs.vx, bs.vy = 1.25, 0.0
+    bs.prev_vx, bs.prev_vy = 1.25, 0.0
+    bs.waypoints = [(5.50, 3.30)]
+    bs.target_xy = (5.50, 3.30)
+    bs.planned_goal_xy = (5.50, 3.30)
+    env._physics_substep(0.04)
+    # After 1 substep (0.04s) braking at 1.5 m/s^2, vx should still be positive (~1.19 m/s), NOT snapped to -1.25!
+    assert 1.05 <= bs.vx <= 1.22, f"Expected inertial braking (~1.19 m/s), got vx={bs.vx:.3f}"
+
+    # 3) Elevated hit probability against bulky/slow-spinning Heavy vs nimble Infantry
+    std_s = env.robots["blue_standard"]
+    e_inf = env.robots["red_standard"]
+    e_he = env.robots["red_hero_engineer"]
+    std_s.vx = std_s.vy = e_inf.vx = e_inf.vy = e_he.vx = e_he.vy = 0.0
+    e_inf.is_spinning = False
+    e_he.is_spinning = False
+    p_inf_ns = env._hit_probability(4.5, shooter=std_s, target=e_inf)
+    p_he_ns = env._hit_probability(4.5, shooter=std_s, target=e_he)
+    assert p_he_ns > p_inf_ns * 1.25, f"Non-spinning Heavy ({p_he_ns:.3f}) must be easier to hit than Infantry ({p_inf_ns:.3f})"
+    e_inf.is_spinning = True
+    e_he.is_spinning = True
+    p_inf_sp = env._hit_probability(4.5, shooter=std_s, target=e_inf)
+    p_he_sp = env._hit_probability(4.5, shooter=std_s, target=e_he)
+    assert p_he_sp > p_inf_sp * 1.50, f"Slow-spinning Heavy ({p_he_sp:.3f}) must be much easier to hit than nimble spinning Infantry ({p_inf_sp:.3f})"
+
+
+
 
 
 

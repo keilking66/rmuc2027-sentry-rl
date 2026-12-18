@@ -2857,7 +2857,12 @@ class RMUC2027SentryEnv:
         elif act == TacticalAction.DEFEND_OUTPOST:
             raw = _semantic_anchor(self.arena, "outpost", team)
         else:
-            raw = _semantic_anchor(self.arena, "base", team)
+            if self.config.enable_v12_preheal_action and isinstance(self.arena, ArenaMap25D):
+                # V12.8 P1b: Forward Base-defense sightline anchor in front of own Base facing midfield
+                # (prevents hiding in passive dead-corners behind the Base back wall where LOS is blocked).
+                raw = (9.05, 3.10) if team == "blue" else (-9.05, 0.15)
+            else:
+                raw = _semantic_anchor(self.arena, "base", team)
 
         return self._apply_safety_shield(team, raw[0], raw[1])
 
@@ -2950,6 +2955,9 @@ class RMUC2027SentryEnv:
             ):
                 # V12.7: Prevent saturated (+1,+1) offsets on Tunnel/Outpost/Supply from drifting to Bumpy Road edge
                 max_m = min(max_m, 1.00)
+            if self.config.enable_v12_preheal_action and act == TacticalAction.DEFEND_BASE:
+                # V12.8 P1b: Keep Base defense offsets tight in front of Base (never drift behind Base wall)
+                max_m = min(max_m, 1.15)
             if self.config.enable_v11_tactical_actions and act == TacticalAction.HARASS_ENEMY_MINER:
                 other_team = "red" if team == "blue" else "blue"
                 ehe = self.robots.get(f"{other_team}_hero_engineer")
@@ -2994,6 +3002,10 @@ class RMUC2027SentryEnv:
                     break
                 cand_x = target[0] + sign * eff_dx_n * max_m * sc
                 cand_y = target[1] + sign * eff_dy_n * max_m * sc
+                if self.config.enable_v12_preheal_action and act == TacticalAction.DEFEND_BASE:
+                    # V12.8 P1b: Hard-forbid DEFEND_BASE from drifting behind the Base back corner (|x| > 10.2)
+                    if sign * cand_x > 10.20:
+                        cand_x = sign * 10.20
                 snapped = _snap_to_navigable(snap_arena, cand_x, cand_y)
                 cand_safe = self._apply_safety_shield(team, snapped[0], snapped[1])
                 if (
@@ -3418,7 +3430,10 @@ class RMUC2027SentryEnv:
                     ):
                         if ego_act_id == int(TacticalAction.RETREAT_TO_SUPPLY):
                             reward -= 0.25
-                        if ego.x > 5.0 and (not enemy_near_own_base) and self.match_time_s >= 8.0:
+                        in_dead_rear_corner = (ego.x > 9.5 and self._step_ego_direct_dmg <= 0.0)
+                        if (
+                            (ego.x > 5.0 and (not enemy_near_own_base)) or in_dead_rear_corner
+                        ) and self.match_time_s >= 8.0:
                             self._v12_home_camp_s += step_elapsed_s
                             if self._v12_home_camp_s > 4.0:
                                 reward -= 0.20
@@ -6158,29 +6173,71 @@ class RMUC2027SentryEnv:
                             if bn > 1e-6:
                                 ux, uy = bx / bn, by / bn
                     target_speed = r.speed_mps * speed_mult
-                    if self.config.enable_capability_profiles and r.role == "sentry":
-                        # V12.7: Align real Sentry chassis acceleration to 27sentry_ws measured 2.0 m/s^2 (vs legacy 4.5)
-                        s_acc = 2.0 if self.config.enable_v12_preheal_action else 4.5
+                    used_vec_inertia = False
+                    if (
+                        self.config.enable_capability_profiles
+                        and self.config.enable_v12_preheal_action
+                        and r.role == "sentry"
+                    ):
+                        # V12.8 P1b: True 2D vector chassis inertia aligned to 27sentry_ws real vehicle
+                        # (max_accel_mps2=2.0, braking_accel_mps2=1.5) — gives realistic braking glide &
+                        # momentum overshoot on direction reversals instead of instant 180-deg snapping.
+                        used_vec_inertia = True
+                        des_spd = (
+                            min(target_speed, math.sqrt(2.0 * 1.5 * dist))
+                            if len(r.waypoints) <= 1
+                            else target_speed
+                        )
+                        v_des_x = ux * des_spd
+                        v_des_y = uy * des_spd
+                        dvx = v_des_x - r.vx
+                        dvy = v_des_y - r.vy
+                        dv_norm = math.hypot(dvx, dvy)
+                        cur_spd_v = math.hypot(r.vx, r.vy)
+                        is_braking = (v_des_x * r.vx + v_des_y * r.vy < 0.0) or (des_spd < cur_spd_v - 1e-3)
+                        a_eff = 1.5 if is_braking else 2.0
+                        max_dv = a_eff * dt
+                        if dv_norm > max_dv and dv_norm > 1e-9:
+                            vx_cmd = r.vx + dvx * (max_dv / dv_norm)
+                            vy_cmd = r.vy + dvy * (max_dv / dv_norm)
+                        else:
+                            vx_cmd, vy_cmd = v_des_x, v_des_y
+                        cmd_spd = math.hypot(vx_cmd, vy_cmd)
+                        max_allow_spd = max(target_speed, cur_spd_v - 1.5 * dt)
+                        if cmd_spd > max_allow_spd and cmd_spd > 1e-9:
+                            vx_cmd *= max_allow_spd / cmd_spd
+                            vy_cmd *= max_allow_spd / cmd_spd
+                        nx = r.x + vx_cmd * dt
+                        ny = r.y + vy_cmd * dt
+                        step_dist = math.hypot(nx - r.x, ny - r.y)
+                    elif self.config.enable_capability_profiles and r.role == "sentry":
                         cur_speed = math.hypot(r.vx, r.vy)
-                        eff_speed = min(target_speed, cur_speed + s_acc * dt)
+                        eff_speed = min(target_speed, cur_speed + 4.5 * dt)
+                        step_dist = min(dist, eff_speed * dt)
+                        nx = r.x + ux * step_dist
+                        ny = r.y + uy * step_dist
                     elif self.config.enable_strict_stair_physics:
                         # Realistic RMUC chassis acceleration (~8.5 m/s^2) so standstill robots still need run-up to climb stairs
                         cur_speed = math.hypot(r.vx, r.vy)
                         eff_speed = min(target_speed, cur_speed + 8.5 * dt)
+                        step_dist = min(dist, eff_speed * dt)
+                        nx = r.x + ux * step_dist
+                        ny = r.y + uy * step_dist
                     else:
                         eff_speed = target_speed
-                    step_dist = min(dist, eff_speed * dt)
-                    nx = r.x + ux * step_dist
-                    ny = r.y + uy * step_dist
+                        step_dist = min(dist, eff_speed * dt)
+                        nx = r.x + ux * step_dist
+                        ny = r.y + uy * step_dist
                     if self.config.enable_robot_collision:
                         nx, ny = self._apply_tangential_collision_slide(r, nx, ny)
                     if not (
                         self._movement_clear(r, nx, ny, step_limit)
                         and not self.is_in_restricted_zone(r.team, nx, ny)
-                    ) and (ux != ux_raw or uy != uy_raw):
-                        # If soft separation deflected into a wall corner, retry pure waypoint step
-                        rx_pure = r.x + ux_raw * step_dist
-                        ry_pure = r.y + uy_raw * step_dist
+                    ) and (used_vec_inertia or ux != ux_raw or uy != uy_raw):
+                        # If inertial overshoot or soft separation deflected into a wall corner, retry pure waypoint step
+                        pure_step = min(dist, (0.45 * target_speed * dt) if used_vec_inertia else step_dist)
+                        rx_pure = r.x + ux_raw * pure_step
+                        ry_pure = r.y + uy_raw * pure_step
                         if self.config.enable_robot_collision:
                             rx_pure, ry_pure = self._apply_tangential_collision_slide(r, rx_pure, ry_pure)
                         if self._movement_clear(r, rx_pure, ry_pure, step_limit) and not self.is_in_restricted_zone(
@@ -6264,7 +6321,21 @@ class RMUC2027SentryEnv:
                 else:
                     if len(r.waypoints) > 1:
                         r.waypoints.pop(0)
-                    r.vx, r.vy = 0.0, 0.0
+                    if (
+                        self.config.enable_capability_profiles
+                        and self.config.enable_v12_preheal_action
+                        and r.role == "sentry"
+                    ):
+                        # Smooth inertial braking at arrival instead of instant velocity snap
+                        spd_rem = math.hypot(r.vx, r.vy)
+                        if spd_rem <= 0.12:
+                            r.vx, r.vy = 0.0, 0.0
+                        else:
+                            new_spd = max(0.0, spd_rem - 1.5 * dt)
+                            r.vx *= new_spd / spd_rem
+                            r.vy *= new_spd / spd_rem
+                    else:
+                        r.vx, r.vy = 0.0, 0.0
 
             # Track irregular motion score (abrupt direction flips / acceleration jitter)
             dv = math.hypot(r.vx - r.prev_vx, r.vy - r.prev_vy)
@@ -7096,10 +7167,16 @@ class RMUC2027SentryEnv:
         if self.config.enable_capability_profiles and shooter is not None and target is not None:
             if target.is_spinning:
                 prob *= float(shooter.anti_spin_hit_mult)
+                if self.config.enable_v12_preheal_action and target.role == "hero_engineer":
+                    # V12.8 P1b: Even when a non-IMCA Heavy spins, its bulky 50W chassis spins slowly
+                    prob *= 1.25
             else:
                 prior = self.config.capability_prior if self.config.capability_prior is not None else CapabilityPriorConfig()
                 boost = prior.non_spin_close_hit_boost if distance_m <= 3.0 else prior.non_spin_far_hit_boost
                 prob *= float(boost) * float(shooter.non_spin_hit_mult)
+            if self.config.enable_v12_preheal_action and target.role == "hero_engineer":
+                # V12.8 P1b: Bulky 50W dual-arm + 42mm Heavy has large silhouette & sluggish mobility -> easier to hit
+                prob *= 1.30
 
         return float(min(0.95, max(0.02, prob)))
 
