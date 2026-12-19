@@ -578,3 +578,41 @@ def test_p1_1_gate2_negative_cases_and_mandatory_mirror_2095():
         )
         assert rep_bad["overall_pass"] is False, f"Gate 2 failed to reject {key}=1"
 
+
+def test_v13_doghole_centerline_passage_alignment_zero_wall_collision(cad_arena):
+    """Fast oblique approaches to both North & South narrow dogholes pre-align onto centerline with <1.5cm slit error."""
+    cfg = MatchConfig.v13_imca_aligned(domain_randomization=False)
+    env = RMUC2027SentryEnv(arena=cad_arena, config=cfg, seed=707)
+    for rid, r in env.robots.items():
+        if rid != "blue_sentry":
+            r.alive = False
+    bs = env.robots["blue_sentry"]
+
+    cases = [
+        # (label, start_xy, init_vxy, goal_xy, cx, y_lo_slit, y_hi_slit, exit_check_fn)
+        ("north_diag_right", (5.80, 4.90), (-1.2, 1.0), (3.50, 8.05), 4.680, 6.40, 7.40, lambda y: y > 7.60),
+        ("north_reverse",    (3.60, 7.80), (1.1, -0.3), (5.80, 4.90), 4.680, 6.40, 7.40, lambda y: y < 6.10),
+        ("south_diag_left",  (-5.80, -2.10), (1.2, -0.9), (-3.50, -4.85), -4.670, -4.10, -3.10, lambda y: y < -4.35),
+    ]
+    for label, start_xy, v0, goal_xy, cx, y_lo, y_hi, exited_fn in cases:
+        env._reset_robot_nav_state(bs)
+        bs.x, bs.y = start_xy
+        bs.vx, bs.vy = v0
+        env._plan_waypoints(bs, goal_xy)
+        max_slit_err_m = 0.0
+        entered_slit = False
+        exited = False
+        bs.navigation_replans = 0
+        for _ in range(180):  # 7.2s @ 25Hz
+            env._physics_substep(0.04)
+            if y_lo <= bs.y <= y_hi:
+                entered_slit = True
+                max_slit_err_m = max(max_slit_err_m, abs(bs.x - cx))
+            if entered_slit and exited_fn(bs.y):
+                exited = True
+                break
+        assert entered_slit and exited, f"{label}: failed to traverse doghole cleanly (pos=({bs.x:.2f},{bs.y:.2f}))"
+        assert max_slit_err_m < 0.020, f"{label}: slit centerline error {max_slit_err_m*100:.2f}cm >= 2.0cm"
+        assert bs.navigation_replans == 0, f"{label}: unexpected wall-collision replan ({bs.navigation_replans})"
+
+

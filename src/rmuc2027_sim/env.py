@@ -38,7 +38,10 @@ from .sentry27_nav import (
     RouteSwitchMemory27,
     Sentry27NavParams,
     SpeedProfile27,
+    align_waypoints_to_doghole_corridor,
     build_speed_profile_27,
+    compute_doghole_aligned_velocity,
+    detect_active_doghole_corridor,
     path_length as _path_length_27,
     reverses_route as _reverses_route_27,
 )
@@ -2361,6 +2364,12 @@ class RMUC2027SentryEnv:
                 else (wx, wy)
                 for wx, wy in points
             ]
+        if (self.config.enable_sentry27_nav_model or self.config.enable_v13_aligned_physics) and points:
+            points = align_waypoints_to_doghole_corridor(
+                start,
+                points,
+                lambda a, b: arena.can_move(a, b, max_step_m=limit),
+            )
         return points
 
     def is_outpost_alive_for_owner(self, side: str, expected_owner: str) -> bool:
@@ -3030,6 +3039,12 @@ class RMUC2027SentryEnv:
                         self._apply_safety_shield(r.team, wx, wy) if self.is_in_restricted_zone(r.team, wx, wy) else (wx, wy)
                         for wx, wy in waypoints
                     ]
+                if (self.config.enable_sentry27_nav_model or self.config.enable_v13_aligned_physics) and waypoints:
+                    waypoints = align_waypoints_to_doghole_corridor(
+                        (r.x, r.y),
+                        waypoints,
+                        lambda a, b: nav_arena.can_move(a, b),
+                    )
             r.waypoints = waypoints
         else:
             r.waypoints = [(gx, gy)]
@@ -6624,10 +6639,30 @@ class RMUC2027SentryEnv:
             if mounting_frozen:
                 r.vx, r.vy = 0.0, 0.0
             else:
+                active_corridor = (
+                    detect_active_doghole_corridor(r.x, r.y, r.waypoints)
+                    if (
+                        (self.config.enable_sentry27_nav_model or self.config.enable_v13_aligned_physics)
+                        and cad_arena is not None
+                        and r.waypoints
+                        and r.navigation_stall_s < 0.45
+                    )
+                    else None
+                )
                 if r.waypoints:
                     tx, ty = r.waypoints[0]
                     wp_dist = math.hypot(tx - r.x, ty - r.y)
-                    close_to_waypoint = wp_dist < 0.45
+                    if active_corridor is not None:
+                        c_x, c_ylo, c_yhi, c_north = active_corridor
+                        c_sign = 1.0 if c_north else -1.0
+                        is_corridor_wp = (abs(tx - c_x) <= 0.12) and (c_ylo - 0.75 <= ty <= c_yhi + 0.75)
+                        if is_corridor_wp:
+                            past_wp = ((r.y - ty) * c_sign >= -0.08) and (abs(r.x - c_x) <= 0.025)
+                            close_to_waypoint = past_wp or (wp_dist < 0.10 and abs(r.x - c_x) <= 0.025)
+                        else:
+                            close_to_waypoint = wp_dist < 0.45
+                    else:
+                        close_to_waypoint = wp_dist < 0.45
                     if close_to_waypoint and len(r.waypoints) > 1:
                         if step_limit is not None:
                             can_shortcut = self._movement_clear(r, *r.waypoints[1], step_limit)
@@ -6643,6 +6678,8 @@ class RMUC2027SentryEnv:
                         if can_shortcut:
                             r.waypoints.pop(0)
                             tx, ty = r.waypoints[0]
+                            if active_corridor is not None:
+                                active_corridor = detect_active_doghole_corridor(r.x, r.y, r.waypoints)
                 else:
                     tx, ty = r.target_xy
 
@@ -6658,12 +6695,18 @@ class RMUC2027SentryEnv:
                 if dist > stop_distance:
                     ux_raw, uy_raw = dx / dist, dy / dist
                     ux, uy = ux_raw, uy_raw
+                    in_corridor_align_zone = False
+                    if active_corridor is not None:
+                        _cx, _ylo, _yhi, _cn = active_corridor
+                        _dm = (_ylo - r.y) if _cn else (r.y - _yhi)
+                        in_corridor_align_zone = (abs(r.x - _cx) <= 0.40) and (_dm <= 0.95)
                     # Soft anti-overlap separation for non-sentry allies so infantry never pile onto one pixel
-                    # (pause soft separation while recovering from a narrow-passage stall so teammates can slip past).
+                    # (pause soft separation while recovering from a narrow-passage stall or aligned inside a doghole).
                     if (
                         self.config.enable_proactive_local_avoidance
                         and self.config.enable_robot_collision
                         and r.navigation_stall_s < 0.35
+                        and not in_corridor_align_zone
                     ):
                         # V12.3 Proactive ORCA/right-hand-rule local obstacle avoidance (smoothly steers around
                         # teammates & enemies BEFORE colliding, preventing head-on deadlocks).
@@ -6827,11 +6870,24 @@ class RMUC2027SentryEnv:
                             drv27.passage_settle_rem_s = max(0.0, drv27.passage_settle_rem_s - dt)
                             des_spd = min(des_spd, 0.45 * p27.passage_entry_mps)
 
+                        if active_corridor is not None:
+                            cmd_vx_27, cmd_vy_27, _ = compute_doghole_aligned_velocity(
+                                r.x,
+                                r.y,
+                                r.vx,
+                                r.vy,
+                                max(0.45, des_spd),
+                                active_corridor,
+                                lead_x_s=0.17,
+                                lead_y_s=0.28,
+                            )
+                        else:
+                            cmd_vx_27, cmd_vy_27 = ux * des_spd, uy * des_spd
                         vx_cmd, vy_cmd = drv27.step_velocity(
                             r.vx,
                             r.vy,
-                            ux * des_spd,
-                            uy * des_spd,
+                            cmd_vx_27,
+                            cmd_vy_27,
                             dt,
                             p27,
                             max_speed_mps=max(0.25, des_spd),
@@ -6853,8 +6909,20 @@ class RMUC2027SentryEnv:
                             if len(r.waypoints) <= 1
                             else target_speed
                         )
-                        v_des_x = ux * des_spd
-                        v_des_y = uy * des_spd
+                        if active_corridor is not None:
+                            v_des_x, v_des_y, _ = compute_doghole_aligned_velocity(
+                                r.x,
+                                r.y,
+                                r.vx,
+                                r.vy,
+                                max(0.40, des_spd),
+                                active_corridor,
+                                lead_x_s=0.08,
+                                lead_y_s=0.14,
+                            )
+                        else:
+                            v_des_x = ux * des_spd
+                            v_des_y = uy * des_spd
                         dvx = v_des_x - r.vx
                         dvy = v_des_y - r.vy
                         dv_norm = math.hypot(dvx, dvy)
@@ -6895,8 +6963,20 @@ class RMUC2027SentryEnv:
                             if len(r.waypoints) <= 1
                             else target_speed
                         )
-                        v_des_x = ux * des_spd
-                        v_des_y = uy * des_spd
+                        if active_corridor is not None:
+                            v_des_x, v_des_y, _ = compute_doghole_aligned_velocity(
+                                r.x,
+                                r.y,
+                                r.vx,
+                                r.vy,
+                                max(0.40, des_spd),
+                                active_corridor,
+                                lead_x_s=0.08,
+                                lead_y_s=0.14,
+                            )
+                        else:
+                            v_des_x = ux * des_spd
+                            v_des_y = uy * des_spd
                         dvx = v_des_x - r.vx
                         dvy = v_des_y - r.vy
                         dv_norm = math.hypot(dvx, dvy)

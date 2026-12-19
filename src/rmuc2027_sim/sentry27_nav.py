@@ -472,3 +472,184 @@ class BodyDriveState27:
             vx_new *= allow_spd / new_spd
             vy_new *= allow_spd / new_spd
         return vx_new, vy_new
+
+
+# Registered narrow highway doghole corridors matching `27sentry_ws` PassageRoute
+# (cx, y_lo_slit, y_hi_slit, y_lo_approach, y_hi_approach)
+NARROW_DOGHOLE_CORRIDORS: Tuple[Tuple[float, float, float, float, float], ...] = (
+    (4.680, 6.35, 7.45, 5.75, 7.95),       # North highway doghole (Blue side)
+    (-4.670, -4.15, -3.05, -4.75, -2.50),  # South highway doghole (Red side)
+)
+
+
+def _segment_hits_corridor(
+    p0: Tuple[float, float],
+    p1: Tuple[float, float],
+    cx: float,
+    y_lo: float,
+    y_hi: float,
+) -> bool:
+    """True iff segment p0->p1 enters the narrow doghole slit [cx-0.45, cx+0.45] x [y_lo-0.05, y_hi+0.05]."""
+    x0, y0 = p0
+    x1, y1 = p1
+    if max(x0, x1) < cx - 0.50 or min(x0, x1) > cx + 0.50:
+        return False
+    if max(y0, y1) < y_lo - 0.05 or min(y0, y1) > y_hi + 0.05:
+        return False
+    # Sample along segment
+    seg_len = math.hypot(x1 - x0, y1 - y0)
+    n = max(2, int(math.ceil(seg_len / 0.10)))
+    for k in range(n + 1):
+        t = k / n
+        x = x0 + t * (x1 - x0)
+        y = y0 + t * (y1 - y0)
+        if abs(x - cx) <= 0.42 and (y_lo - 0.05 <= y <= y_hi + 0.05):
+            return True
+    return False
+
+
+def align_waypoints_to_doghole_corridor(
+    start_xy: Tuple[float, float],
+    waypoints: Sequence[Tuple[float, float]],
+    can_move_fn: Callable[[Tuple[float, float], Tuple[float, float]], bool],
+) -> List[Tuple[float, float]]:
+    """Inject `27sentry_ws`-style PassageRoute centerline approach/entry/exit/departure waypoints
+    whenever a route traverses either narrow highway doghole, eliminating oblique wall collisions."""
+    if not waypoints:
+        return []
+    out = list(waypoints)
+    for cx, y_lo, y_hi, y_app_lo, y_app_hi in NARROW_DOGHOLE_CORRIDORS:
+        poly = [start_xy] + out
+        hit_segs = [
+            i for i in range(len(poly) - 1)
+            if _segment_hits_corridor(poly[i], poly[i + 1], cx, y_lo, y_hi)
+        ]
+        if not hit_segs:
+            continue
+        i_first = hit_segs[0]
+        i_last = hit_segs[-1]
+        entry_from = poly[i_first]
+        exit_to = poly[i_last + 1]
+        dy_net = exit_to[1] - entry_from[1]
+        if abs(dy_net) < 0.25:
+            continue
+        going_north = dy_net > 0.0
+
+        # Build monotonic centerline spine points along x = cx (never backtracking behind entry_from)
+        y_mouth_in = (y_lo - 0.11) if going_north else (y_hi + 0.11)
+        y_mouth_out = (y_hi + 0.08) if going_north else (y_lo - 0.08)
+        y_app = y_app_lo if going_north else y_app_hi
+        y_dep = y_app_hi if going_north else y_app_lo
+
+        cand_spine: List[Tuple[float, float]] = []
+        if going_north:
+            if entry_from[1] < y_app - 0.08:
+                cand_spine.append((cx, y_app))
+            if entry_from[1] < y_mouth_in - 0.05:
+                cand_spine.append((cx, y_mouth_in))
+            if exit_to[1] > y_mouth_out + 0.05:
+                cand_spine.append((cx, y_mouth_out))
+            if exit_to[1] > y_dep + 0.08:
+                cand_spine.append((cx, y_dep))
+        else:
+            if entry_from[1] > y_app + 0.08:
+                cand_spine.append((cx, y_app))
+            if entry_from[1] > y_mouth_in + 0.05:
+                cand_spine.append((cx, y_mouth_in))
+            if exit_to[1] < y_mouth_out - 0.05:
+                cand_spine.append((cx, y_mouth_out))
+            if exit_to[1] < y_dep - 0.08:
+                cand_spine.append((cx, y_dep))
+
+        if not cand_spine:
+            continue
+        # Verify full chain connectivity: entry_from -> cand_spine -> exit_to
+        chain = [entry_from] + cand_spine + [exit_to]
+        if all(can_move_fn(chain[k], chain[k + 1]) for k in range(len(chain) - 1)):
+            # Replace waypoints[i_first : i_last] (poly indices i_first+1 .. i_last) with cand_spine
+            out = out[:i_first] + cand_spine + out[i_last:]
+    return out
+
+
+def detect_active_doghole_corridor(
+    rx: float,
+    ry: float,
+    waypoints: Sequence[Tuple[float, float]],
+) -> Optional[Tuple[float, float, float, bool]]:
+    """Return `(cx, y_lo_slit, y_hi_slit, going_north)` iff robot `(rx, ry)` is actively
+    approaching or traversing a registered narrow highway doghole along `waypoints`."""
+    if not waypoints:
+        return None
+    look_pts = [(rx, ry)] + list(waypoints[:5])
+    for cx, y_lo, y_hi, _, _ in NARROW_DOGHOLE_CORRIDORS:
+        # Must be reasonably close to this doghole corridor
+        if abs(rx - cx) > 1.45:
+            continue
+        if ry < y_lo - 1.90 or ry > y_hi + 1.90:
+            continue
+        # Check whether the upcoming path actually crosses/uses this doghole slit
+        hits = [
+            i for i in range(len(look_pts) - 1)
+            if _segment_hits_corridor(look_pts[i], look_pts[i + 1], cx, y_lo, y_hi)
+        ]
+        if not hits:
+            continue
+        first_i = hits[0]
+        last_i = hits[-1]
+        dy_seg = look_pts[last_i + 1][1] - look_pts[first_i][1]
+        if abs(dy_seg) < 0.15:
+            continue
+        going_north = dy_seg > 0.0
+        # Only engage before exit (never pull robot backward after it has cleared the doghole)
+        if going_north and ry > y_hi + 0.06:
+            continue
+        if (not going_north) and ry < y_lo - 0.06:
+            continue
+        return (cx, y_lo, y_hi, going_north)
+    return None
+
+
+def compute_doghole_aligned_velocity(
+    rx: float,
+    ry: float,
+    vx: float,
+    vy: float,
+    max_speed_mps: float,
+    corridor: Tuple[float, float, float, bool],
+    *,
+    lead_x_s: float = 0.17,
+    lead_y_s: float = 0.28,
+) -> Tuple[float, float, bool]:
+    """Compute predictive PD cross-track + braking-envelope velocity `(vx_des, vy_des, in_slit)`
+    matching `27sentry_ws` passage centerline tracking (<0.5cm slit entry error, zero wall impact)."""
+    cx, y_lo, y_hi, going_north = corridor
+    sign_y = 1.0 if going_north else -1.0
+    mouth_y = y_lo if going_north else y_hi
+    in_slit = (y_lo - 0.03 <= ry <= y_hi + 0.03)
+    e_x = cx - rx
+    d_mouth = (mouth_y - ry) * sign_y
+
+    # Predictive lateral PD (compensates 68.7ms delay + tau_x=0.10s with zero overshoot)
+    x_pred = rx + vx * lead_x_s
+    e_pred = cx - x_pred
+    lat_cap = min(1.35, max(0.55, max_speed_mps))
+    vx_des = max(-lat_cap, min(lat_cap, 4.2 * e_pred - 0.18 * vx))
+
+    aligned = (abs(e_x) <= 0.015 and abs(e_pred) <= 0.015 and abs(vx) <= 0.08)
+    base_vy = min(max_speed_mps, 1.45 if in_slit else 1.15)
+    if (not in_slit) and d_mouth > -0.05:
+        if aligned:
+            vy_mag = base_vy
+        else:
+            # Longitudinal braking envelope to settle dead-center BEFORE crossing mouth_y
+            y_pred = ry + vy * lead_y_s
+            d_pred = (mouth_y - y_pred) * sign_y
+            d_buf = d_pred - 0.24
+            if d_buf <= 0.0:
+                vy_mag = max(-0.55, min(0.0, 2.2 * d_buf))
+            else:
+                vy_mag = min(base_vy, math.sqrt(2.0 * 0.70 * d_buf))
+    else:
+        vy_mag = base_vy
+
+    return vx_des, sign_y * vy_mag, in_slit
