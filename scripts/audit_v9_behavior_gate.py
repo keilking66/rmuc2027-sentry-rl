@@ -29,6 +29,7 @@ import argparse
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import gc
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -54,7 +55,11 @@ if str(ROOT / "src") not in sys.path:
     sys.path.insert(0, str(ROOT / "src"))
 
 import rmuc2027_sim.env as sim_env
-from rmuc2027_sim.deploy_adapter import SEMANTIC_POLICY_OBS_DIM, SentryPolicyAdapter
+from rmuc2027_sim.deploy_adapter import (
+    DEFAULT_V12_GOAL_HYSTERESIS_MARGIN,
+    SEMANTIC_POLICY_OBS_DIM,
+    SentryPolicyAdapter,
+)
 from rmuc2027_sim.env import (
     HeroEngineerPhase,
     MatchConfig,
@@ -91,6 +96,18 @@ HEAVY_IDS: Tuple[str, ...] = (
     "blue_hero_engineer",
     "red_hero_engineer",
 )
+SENTRY_IDS: Tuple[str, ...] = (
+    "blue_sentry",
+    "red_sentry",
+)
+
+
+def file_sha256_short(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()[:16]
 
 OPPONENT_ROSTER: Tuple[Tuple[str, str], ...] = (
     ("kite", "scripted"),
@@ -321,6 +338,7 @@ def run_audit_episode(
     opp_kind: str,
     blue_arch: str,
     red_arch: str,
+    goal_hysteresis_margin: float = DEFAULT_V12_GOAL_HYSTERESIS_MARGIN,
 ) -> Dict[str, Any]:
     """Run one headless V9 episode and collect all Gate 2 behavior-quality metrics."""
     cand_team = side
@@ -337,6 +355,9 @@ def run_audit_episode(
     env.set_semantic_queue(cand_team, build_preset_queue(preset, team=cand_team))
     if opp_kind == "hybrid":
         env.set_semantic_queue(opp_team, build_preset_queue(preset, team=opp_team))
+
+    # Per-episode, per-side decoded previous goal for Schmitt-trigger hysteresis (distinct from published goal)
+    prev_decoded_goal: Dict[str, Optional[int]] = {"blue": None, "red": None}
 
     blue_scripted: Optional[BlueScriptedAdapter] = None
     if side == "blue":
@@ -356,11 +377,17 @@ def run_audit_episode(
 
         def _red_cand_policy(state_view: Dict[str, Any]) -> Any:
             if getattr(cand_adapter, "is_v12_preheal", False):
-                g_id, p_id, (dx_n, dy_n), h_req = cand_adapter.predict_v12_action(state_view["enemy_obs_v12"])
+                g_id, p_id, (dx_n, dy_n), h_req = cand_adapter.predict_v12_action(
+                    state_view["enemy_obs_v12"],
+                    prev_goal=prev_decoded_goal["red"],
+                    goal_hysteresis_margin=goal_hysteresis_margin,
+                )
+                prev_decoded_goal["red"] = int(g_id)
                 return (g_id, p_id, dx_n, dy_n, 1.0 if h_req else 0.0)
             if cand_adapter.is_decoupled_v10:
                 obs_key = "enemy_obs_v11" if cand_adapter.obs_dim == 188 else "enemy_obs_v10"
                 g_id, p_id, (dx_n, dy_n) = cand_adapter.predict_v10_action(state_view[obs_key])
+                prev_decoded_goal["red"] = int(g_id)
                 return (g_id, p_id, dx_n, dy_n)
             act_id, (dx_n, dy_n) = cand_adapter.predict_action_and_offset(state_view["enemy_obs"])
             return act_id, dx_n, dy_n
@@ -423,6 +450,24 @@ def run_audit_episode(
     blinded_s_by_team: Dict[str, float] = {"blue": 0.0, "red": 0.0}
     sampled_rz_violation_robots: Dict[str, int] = {}
 
+    # V13 Both-side Sentry hard audit trackers (zero-tolerance deadlock/terrain/fire checks + dwell diagnostics)
+    sentry_action_lock_s: Dict[str, float] = {sid: 0.0 for sid in SENTRY_IDS}
+    sentry_action_lock_events: List[Dict[str, Any]] = []
+    sentry_tunnel_stall_s: Dict[str, float] = {sid: 0.0 for sid in SENTRY_IDS}
+    sentry_tunnel_anchor: Dict[str, Tuple[float, float]] = {
+        sid: (env.robots[sid].x, env.robots[sid].y) for sid in SENTRY_IDS
+    }
+    sentry_tunnel_stall_events: List[Dict[str, Any]] = []
+    sentry_lingering_lock_events: List[Dict[str, Any]] = []
+    sentry_illegal_terrain_events: List[Dict[str, Any]] = []
+    sentry_dwell_s: Dict[str, float] = {sid: 0.0 for sid in SENTRY_IDS}
+    sentry_dwell_anchor: Dict[str, Tuple[float, float]] = {
+        sid: (env.robots[sid].x, env.robots[sid].y) for sid in SENTRY_IDS
+    }
+    sentry_max_dwell_s: Dict[str, float] = {sid: 0.0 for sid in SENTRY_IDS}
+    sentry_dwell_gt_12s_alerts: Dict[str, int] = {sid: 0 for sid in SENTRY_IDS}
+    sentry_dwell_alert_credited: Dict[str, bool] = {sid: False for sid in SENTRY_IDS}
+
     steps = 0
     while True:
         pre_t = float(env.match_time_s)
@@ -456,10 +501,16 @@ def run_audit_episode(
 
         if side == "blue":
             if getattr(cand_adapter, "is_v12_preheal", False):
-                g_id, p_id, (dx_n, dy_n), h_req = cand_adapter.predict_v12_action(obs)
+                g_id, p_id, (dx_n, dy_n), h_req = cand_adapter.predict_v12_action(
+                    obs,
+                    prev_goal=prev_decoded_goal["blue"],
+                    goal_hysteresis_margin=goal_hysteresis_margin,
+                )
+                prev_decoded_goal["blue"] = int(g_id)
                 blue_action: Any = (g_id, p_id, dx_n, dy_n, 1.0 if h_req else 0.0)
             elif cand_adapter.is_decoupled_v10:
                 g_id, p_id, (dx_n, dy_n) = cand_adapter.predict_v10_action(obs)
+                prev_decoded_goal["blue"] = int(g_id)
                 blue_action = (g_id, p_id, dx_n, dy_n)
             else:
                 act_id, (dx_n, dy_n) = cand_adapter.predict_action_and_offset(obs)
@@ -775,6 +826,92 @@ def run_audit_episode(
                         unproductive_freeze_s += dt_step
                         freeze_by_robot_s[rid] += dt_step
 
+        # V13 Both-side Sentry zero-tolerance passage/action-lock/terrain audit
+        for sid in SENTRY_IDS:
+            sr = env.robots[sid]
+            drv = sr.body_drive_27
+            if not sr.alive:
+                sentry_action_lock_s[sid] = 0.0
+                sentry_tunnel_stall_s[sid] = 0.0
+                sentry_dwell_s[sid] = 0.0
+                sentry_dwell_alert_credited[sid] = False
+                if drv is not None and drv.passage_committed:
+                    sentry_lingering_lock_events.append(
+                        {"t": round(t, 2), "robot": sid, "reason": "dead_with_passage_committed"}
+                    )
+                continue
+            if drv is not None and drv.passage_committed and (not sr.waypoints):
+                sentry_lingering_lock_events.append(
+                    {"t": round(t, 2), "robot": sid, "reason": "empty_waypoints_with_passage_committed"}
+                )
+            if (
+                sid == "blue_sentry"
+                and env.config.sentry_block_steep_ramps_ge_20deg
+                and env.arena.is_on_steep_ramp_ge_20deg(sr.x, sr.y)
+            ):
+                sentry_illegal_terrain_events.append(
+                    {"t": round(t, 2), "robot": sid, "xy": [round(sr.x, 2), round(sr.y, 2)], "reason": "steep_ramp_ge_20deg"}
+                )
+            # Tunnel no-progress stall (>4.5s inside tunnel with <0.30m net displacement)
+            if env._is_passage_point(sr.x, sr.y):
+                if math.hypot(sr.x - sentry_tunnel_anchor[sid][0], sr.y - sentry_tunnel_anchor[sid][1]) >= 0.30:
+                    sentry_tunnel_anchor[sid] = (sr.x, sr.y)
+                    sentry_tunnel_stall_s[sid] = 0.0
+                else:
+                    sentry_tunnel_stall_s[sid] += dt_step
+                    if sentry_tunnel_stall_s[sid] > 4.5:
+                        sentry_tunnel_stall_events.append(
+                            {
+                                "t": round(t, 2),
+                                "robot": sid,
+                                "xy": [round(sr.x, 2), round(sr.y, 2)],
+                                "stall_s": round(sentry_tunnel_stall_s[sid], 2),
+                            }
+                        )
+                        sentry_tunnel_stall_s[sid] = 0.0
+                        sentry_tunnel_anchor[sid] = (sr.x, sr.y)
+            else:
+                sentry_tunnel_stall_s[sid] = 0.0
+                sentry_tunnel_anchor[sid] = (sr.x, sr.y)
+
+            # Action-lock check: requested goal differs from accepted planned_goal by >1.5m while stationary >4.0s
+            # (excluding weakened / needs_supply_heal / empty-ammo safety takeovers and active passage traversal)
+            in_safety_takeover = bool(sr.weakened or sr.needs_supply_heal or sr.ammo <= 0)
+            req_gap_m = math.hypot(
+                sr.requested_goal_xy[0] - sr.planned_goal_xy[0],
+                sr.requested_goal_xy[1] - sr.planned_goal_xy[1],
+            )
+            at_planned_goal = math.hypot(sr.x - sr.planned_goal_xy[0], sr.y - sr.planned_goal_xy[1]) <= 0.35
+            if (not in_safety_takeover) and req_gap_m > 1.5 and at_planned_goal:
+                sentry_action_lock_s[sid] += dt_step
+                if sentry_action_lock_s[sid] > 4.0:
+                    sentry_action_lock_events.append(
+                        {
+                            "t": round(t, 2),
+                            "robot": sid,
+                            "xy": [round(sr.x, 2), round(sr.y, 2)],
+                            "req_xy": [round(sr.requested_goal_xy[0], 2), round(sr.requested_goal_xy[1], 2)],
+                            "planned_xy": [round(sr.planned_goal_xy[0], 2), round(sr.planned_goal_xy[1], 2)],
+                            "lock_s": round(sentry_action_lock_s[sid], 2),
+                        }
+                    )
+                    sentry_action_lock_s[sid] = 0.0
+            else:
+                sentry_action_lock_s[sid] = 0.0
+
+            # Diagnostic stationary dwell (>12s alert, separated from deadlock)
+            if math.hypot(sr.x - sentry_dwell_anchor[sid][0], sr.y - sentry_dwell_anchor[sid][1]) >= 0.35:
+                sentry_dwell_anchor[sid] = (sr.x, sr.y)
+                sentry_dwell_s[sid] = 0.0
+                sentry_dwell_alert_credited[sid] = False
+            else:
+                sentry_dwell_s[sid] += dt_step
+                if sentry_dwell_s[sid] > sentry_max_dwell_s[sid]:
+                    sentry_max_dwell_s[sid] = sentry_dwell_s[sid]
+                if sentry_dwell_s[sid] >= 12.0 and not sentry_dwell_alert_credited[sid]:
+                    sentry_dwell_alert_credited[sid] = True
+                    sentry_dwell_gt_12s_alerts[sid] += 1
+
         if term or trunc:
             break
 
@@ -848,6 +985,17 @@ def run_audit_episode(
         },
         "raw_unjustified_own_fortress_presence_s": round(raw_unjustified_fort_presence_s, 3),
         "empty_ammo_lob_camp_s": round(empty_lob_camp_s, 3),
+        "sentry_action_lock_count": len(sentry_action_lock_events),
+        "sentry_action_lock_events": sentry_action_lock_events[:10],
+        "sentry_tunnel_stall_count": len(sentry_tunnel_stall_events),
+        "sentry_tunnel_stall_events": sentry_tunnel_stall_events[:10],
+        "sentry_lingering_lock_count": len(sentry_lingering_lock_events),
+        "sentry_lingering_lock_events": sentry_lingering_lock_events[:10],
+        "sentry_illegal_terrain_count": len(sentry_illegal_terrain_events),
+        "sentry_illegal_terrain_events": sentry_illegal_terrain_events[:10],
+        "sentry_max_dwell_s": {k: round(v, 2) for k, v in sentry_max_dwell_s.items()},
+        "sentry_dwell_gt_12s_alerts": dict(sentry_dwell_gt_12s_alerts),
+        "outpost_owner_flip_count": len(getattr(env, "_outpost_owner_flip_events", [])),
         "empty_ammo_lob_camp_by_robot": {
             k: round(v, 3) for k, v in empty_lob_camp_by_robot.items()
         },
@@ -1019,6 +1167,14 @@ def aggregate_and_evaluate(
     # 7) Restricted zone violations (R56/R57/R64 incl. R57 Assembly)
     total_rz_violations = sum(int(ep["restricted_zone_violations"]) for ep in episodes)
 
+    # 8-9) V13 Both-side Sentry hard zero-tolerance checks
+    total_sentry_action_locks = sum(int(ep.get("sentry_action_lock_count", 0)) for ep in episodes)
+    total_sentry_tunnel_stalls = sum(int(ep.get("sentry_tunnel_stall_count", 0)) for ep in episodes)
+    total_sentry_lingering_locks = sum(int(ep.get("sentry_lingering_lock_count", 0)) for ep in episodes)
+    total_sentry_illegal_terrain = sum(int(ep.get("sentry_illegal_terrain_count", 0)) for ep in episodes)
+    max_blue_sentry_dwell_s = max((float(ep.get("sentry_max_dwell_s", {}).get("blue_sentry", 0.0)) for ep in episodes), default=0.0)
+    max_red_sentry_dwell_s = max((float(ep.get("sentry_max_dwell_s", {}).get("red_sentry", 0.0)) for ep in episodes), default=0.0)
+
     # Evaluate Gate 2 pass/fail criteria
     p50_lo = 135.0 if v10_mode else HEAVY_TRIP_P50_LO_S
     p50_hi = 200.0 if v10_mode else HEAVY_TRIP_P50_HI_S
@@ -1051,6 +1207,12 @@ def aggregate_and_evaluate(
         and total_blinded_s > 0.0
     )
     gate_rz_pass = total_rz_violations == 0
+    gate_sentry_lock_pass = (
+        total_sentry_action_locks == 0
+        and total_sentry_tunnel_stalls == 0
+        and total_sentry_lingering_locks == 0
+    )
+    gate_sentry_terrain_pass = total_sentry_illegal_terrain == 0
 
     gates: List[Dict[str, Any]] = [
         {
@@ -1119,6 +1281,23 @@ def aggregate_and_evaluate(
             "value": f"{total_rz_violations}",
             "target": "0",
             "passed": gate_rz_pass,
+        },
+        {
+            "id": "sentry_passage_and_action_lock",
+            "name": "Sentry action-lock / tunnel-stall / lingering passage lock (both sides)",
+            "value": (
+                f"action_lock={total_sentry_action_locks}, tunnel_stall={total_sentry_tunnel_stalls}, "
+                f"lingering_lock={total_sentry_lingering_locks} (max_dwell B={max_blue_sentry_dwell_s:.1f}s R={max_red_sentry_dwell_s:.1f}s)"
+            ),
+            "target": "0 / 0 / 0",
+            "passed": gate_sentry_lock_pass,
+        },
+        {
+            "id": "sentry_illegal_terrain",
+            "name": "Blue Sentry illegal terrain (>=20 deg steep ramp)",
+            "value": f"{total_sentry_illegal_terrain}",
+            "target": "0",
+            "passed": gate_sentry_terrain_pass,
         },
     ]
 
@@ -1194,6 +1373,12 @@ def aggregate_and_evaluate(
             "opp_blinded_s": round(total_opp_blinded_s, 3),
             "nominal_dart_blind_s": round(total_nominal_blind_s, 3),
             "restricted_zone_violations_total": int(total_rz_violations),
+            "sentry_action_lock_total": int(total_sentry_action_locks),
+            "sentry_tunnel_stall_total": int(total_sentry_tunnel_stalls),
+            "sentry_lingering_lock_total": int(total_sentry_lingering_locks),
+            "sentry_illegal_terrain_total": int(total_sentry_illegal_terrain),
+            "sentry_max_dwell_blue_s": round(max_blue_sentry_dwell_s, 2),
+            "sentry_max_dwell_red_s": round(max_red_sentry_dwell_s, 2),
         },
         "worst_case_episodes": worst_cases,
         "episodes": list(episodes),
@@ -1316,6 +1501,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Run Gate 2 audit under MatchConfig.v12_imca_preheal() (192->14 single-model Pre-Heal)",
     )
+    parser.add_argument(
+        "--goal-hysteresis-margin",
+        type=float,
+        default=DEFAULT_V12_GOAL_HYSTERESIS_MARGIN,
+        help=f"Schmitt-trigger logit hysteresis margin for V12 decoding (default: {DEFAULT_V12_GOAL_HYSTERESIS_MARGIN})",
+    )
+    parser.add_argument(
+        "--extra-seeds",
+        type=str,
+        default="",
+        help="Optional comma-separated extra mirror/holdout seeds (e.g. '2095') appended after standard schedule",
+    )
     return parser
 
 
@@ -1395,8 +1592,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     n_archs = len(TEAM_ARCHETYPES)
     n_opps = len(OPPONENT_ROSTER)
 
-    for ep_idx in range(n_episodes):
-        ep_seed = int(args.base_seed) + ep_idx * 17
+    extra_seed_list: List[int] = [
+        int(tok.strip()) for tok in str(args.extra_seeds).split(",") if tok.strip()
+    ]
+    scheduled_seeds: List[int] = [int(args.base_seed) + ep_idx * 17 for ep_idx in range(n_episodes)] + extra_seed_list
+
+    for ep_idx, ep_seed in enumerate(scheduled_seeds):
         side = "blue" if (ep_idx % 2 == 0) else "red"
         preset = PRESET_TACTIC_NAMES[ep_idx % n_presets]
         opp_name, opp_kind = OPPONENT_ROSTER[ep_idx % n_opps]
@@ -1415,10 +1616,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             opp_kind=opp_kind,
             blue_arch=blue_arch,
             red_arch=red_arch,
+            goal_hysteresis_margin=float(args.goal_hysteresis_margin),
         )
         episodes.append(rec)
 
-        if (ep_idx + 1) % 6 == 0 or (ep_idx + 1) == n_episodes:
+        if (ep_idx + 1) % 6 == 0 or (ep_idx + 1) == len(scheduled_seeds):
             gc.collect()
 
     wall_time_s = time.perf_counter() - t_start
@@ -1429,8 +1631,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "timestamp_utc": utc_now_iso(),
         "git_rev": safe_git_rev(),
         "model_path": str(model_path),
+        "model_sha256": file_sha256_short(model_path),
         "v7_model_path": str(v7_path),
-        "episodes": n_episodes,
+        "v7_model_sha256": file_sha256_short(v7_path),
+        "episodes": len(scheduled_seeds),
+        "actual_seeds": scheduled_seeds,
+        "goal_hysteresis_margin": float(args.goal_hysteresis_margin),
         "quick": bool(args.quick),
         "base_seed": int(args.base_seed),
         "config_factory": (

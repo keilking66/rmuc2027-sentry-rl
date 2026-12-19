@@ -98,6 +98,31 @@ def resample_path(points: Sequence[Point2D], spacing_m: float = 0.25) -> List[Po
     return out
 
 
+def segment_crosses_passage(
+    p0: Point2D,
+    p1: Point2D,
+    is_passage_fn: Callable[[float, float], bool],
+    *,
+    cell_step_m: float = 0.05,
+) -> Tuple[bool, float]:
+    """Traverse every fine grid sample along p0->p1 to detect passage crossings without skipping thin cells.
+
+    Returns `(crossed, entry_frac)` where `entry_frac in [0, 1]` is the first crossing fraction along p0->p1.
+    """
+    dx = p1[0] - p0[0]
+    dy = p1[1] - p0[1]
+    seg = math.hypot(dx, dy)
+    if seg <= _EPS:
+        hit = bool(is_passage_fn(p0[0], p0[1]))
+        return hit, 0.0
+    steps = max(1, int(math.ceil(seg / max(1e-3, cell_step_m))))
+    for k in range(steps + 1):
+        frac = k / steps
+        if is_passage_fn(p0[0] + frac * dx, p0[1] + frac * dy):
+            return True, frac
+    return False, 1.0
+
+
 @dataclass
 class SpeedProfile27:
     """Direct port of `sentry_grid_planner::SpeedProfile` + `limitPathSpeed`."""
@@ -106,6 +131,7 @@ class SpeedProfile27:
     s: List[float] = field(default_factory=list)
     speed: List[float] = field(default_factory=list)
     passage_flags: List[bool] = field(default_factory=list)
+    passage_entry_arcs: List[float] = field(default_factory=list)
 
     @property
     def length_m(self) -> float:
@@ -174,12 +200,15 @@ class SpeedProfile27:
         return best_s, math.sqrt(best_d2)
 
     def dist_to_next_passage(self, cur_arc: float) -> Optional[float]:
-        """Remaining arc distance to the next passage/tunnel cell ahead along the route, or 0 if inside."""
+        """Remaining arc distance to the next passage/tunnel entry ahead along the route, or 0 if inside."""
         if not self.passage_flags:
             return None
         idx, _ = self._locate(cur_arc)
         if self.passage_flags[idx]:
             return 0.0
+        for entry_s in self.passage_entry_arcs:
+            if entry_s >= cur_arc - 1e-6:
+                return max(0.0, entry_s - cur_arc)
         for i in range(idx + 1, len(self.passage_flags)):
             if self.passage_flags[i]:
                 return max(0.0, self.s[i] - cur_arc)
@@ -201,8 +230,25 @@ def build_speed_profile_27(
     s: List[float] = [0.0]
     for i in range(1, len(pts)):
         s.append(s[-1] + math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]))
-    p_flags = [bool(is_passage_fn(px, py)) for px, py in pts] if is_passage_fn is not None else [False] * len(pts)
-    prof = SpeedProfile27(points=pts, s=s, speed=[max_speed_mps] * len(pts), passage_flags=p_flags)
+    p_flags: List[bool] = [False] * len(pts)
+    entry_arcs: List[float] = []
+    if is_passage_fn is not None:
+        p_flags[0] = bool(is_passage_fn(pts[0][0], pts[0][1]))
+        if p_flags[0]:
+            entry_arcs.append(0.0)
+        for i in range(1, len(pts)):
+            seg_hit, entry_frac = segment_crosses_passage(pts[i - 1], pts[i], is_passage_fn, cell_step_m=0.05)
+            end_hit = bool(is_passage_fn(pts[i][0], pts[i][1]))
+            p_flags[i] = bool(end_hit or seg_hit)
+            if p_flags[i] and not p_flags[i - 1]:
+                entry_arcs.append(s[i - 1] + entry_frac * (s[i] - s[i - 1]))
+    prof = SpeedProfile27(
+        points=pts,
+        s=s,
+        speed=[max_speed_mps] * len(pts),
+        passage_flags=p_flags,
+        passage_entry_arcs=entry_arcs,
+    )
 
     # 1) Curvature-based cornering speed bound (exact port of speed_profile.cpp:154-168)
     n = len(pts)
@@ -334,6 +380,21 @@ class BodyDriveState27:
     passage_settle_rem_s: float = 0.0
     was_in_passage: bool = False
     passage_committed: bool = False
+    # V13: Explicit passage lock phase & 4.0s no-progress watchdog (arc-length progress only)
+    passage_state: str = "none"  # "none" | "pre_lock" | "in_tunnel" | "recovery"
+    passage_lock_reason: str = ""
+    passage_no_progress_s: float = 0.0
+    passage_progress_arc_m: float = 0.0
+    passage_recovery_cooldown_s: float = 0.0
+    last_route_reject_reason: str = ""
+
+    def clear_passage_lock(self, *, state: str = "none", reason: str = "") -> None:
+        self.passage_committed = False
+        self.passage_state = state
+        self.passage_lock_reason = reason
+        self.passage_no_progress_s = 0.0
+        self.passage_progress_arc_m = 0.0
+        self.passage_settle_rem_s = 0.0
 
     def reset(self) -> None:
         self.delay_queue.clear()
@@ -342,6 +403,12 @@ class BodyDriveState27:
         self.passage_settle_rem_s = 0.0
         self.was_in_passage = False
         self.passage_committed = False
+        self.passage_state = "none"
+        self.passage_lock_reason = ""
+        self.passage_no_progress_s = 0.0
+        self.passage_progress_arc_m = 0.0
+        self.passage_recovery_cooldown_s = 0.0
+        self.last_route_reject_reason = ""
 
     def step_velocity(
         self,

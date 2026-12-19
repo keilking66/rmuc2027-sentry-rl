@@ -54,6 +54,7 @@ V10_GOAL_DIM = 8
 V10_POSTURE_DIM = 3
 V12_OUT_DIM = V10_GOAL_DIM + V10_POSTURE_DIM + 2 + 1  # 8 + 3 + 2 + 1 = 14
 V10_POSTURE_NAMES: Tuple[str, str, str] = ("move", "attack", "defense")
+DEFAULT_V12_GOAL_HYSTERESIS_MARGIN: float = 0.30
 
 _ENEMY_UNIT_INDICES: Tuple[int, ...] = (2, 3, 4)
 _NO_COMMS_MASK_OFFSETS: Tuple[int, ...] = (1, 2, 3, 5, 6, 7, 8, 9, 10)
@@ -1058,8 +1059,30 @@ class SentryPolicyAdapter:
             "safety_shield_applied": shielded,
         }
 
-    def infer(self, obs: Any, context: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    def infer(
+        self,
+        obs: Any,
+        context: Optional[Dict[str, Any]] = None,
+        *,
+        prev_goal: Optional[int] = None,
+        goal_hysteresis_margin: Optional[float] = None,
+    ) -> Dict[str, Any]:
         """End-to-end: validate obs -> deterministic inference -> shielded ROS2/Nav2 command."""
+        if getattr(self, "is_v12_preheal", False):
+            eff_margin = (
+                DEFAULT_V12_GOAL_HYSTERESIS_MARGIN
+                if (goal_hysteresis_margin is None and prev_goal is not None)
+                else float(goal_hysteresis_margin or 0.0)
+            )
+            goal_id, posture_id, offset_norm, pre_heal = self.predict_v12_action(
+                obs,
+                prev_goal=prev_goal,
+                goal_hysteresis_margin=eff_margin,
+            )
+            cmd = self.action_to_command(goal_id, context=context, offset_norm=offset_norm)
+            cmd["posture"] = V10_POSTURE_NAMES[int(posture_id) % 3]
+            cmd["request_remote_heal"] = bool(pre_heal)
+            return cmd
         if self.is_decoupled_v10:
             goal_id, posture_id, offset_norm = self.predict_v10_action(obs)
             cmd = self.action_to_command(goal_id, context=context, offset_norm=offset_norm)
@@ -1074,10 +1097,16 @@ class SentryPolicyAdapter:
         semantic_context: Optional[Dict[str, str]],
         context: Optional[Dict[str, Any]] = None,
         next_semantic_context: Optional[Dict[str, str]] = None,
+        *,
+        prev_goal: Optional[int] = None,
+        goal_hysteresis_margin: Optional[float] = None,
+        comms_lost: bool = False,
     ) -> Dict[str, Any]:
-        """Concatenate base obs (99-dim legacy, 144-dim V10, or 156-dim V11) with 32-dim radar SemanticQueue context and infer."""
+        """Concatenate base obs (99-dim legacy, 144-dim V10, 156-dim V11, or 160-dim V12) with 32-dim radar SemanticQueue context and infer."""
         base = np.asarray(base_obs_99, dtype=np.float32)
-        if self.obs_dim == V11_POLICY_OBS_DIM:
+        if self.obs_dim == V12_POLICY_OBS_DIM:
+            expected_base = V12_BASE_OBS_DIM
+        elif self.obs_dim == V11_POLICY_OBS_DIM:
             expected_base = V11_BASE_OBS_DIM
         elif self.is_decoupled_v10:
             expected_base = V10_BASE_OBS_DIM
@@ -1086,17 +1115,34 @@ class SentryPolicyAdapter:
         if base.ndim != 1 or base.shape[0] != expected_base:
             raise ValueError(f"Expected 1D base observation of shape ({expected_base},), got {base.shape}")
         eff_semantic_context = (
-            dict(DEFAULT_FALLBACK_CONTEXT) if semantic_context is None else semantic_context
+            None
+            if comms_lost
+            else (dict(DEFAULT_FALLBACK_CONTEXT) if semantic_context is None else semantic_context)
         )
-        if self.obs_dim in (V11_POLICY_OBS_DIM, V10_POLICY_OBS_DIM, SEMANTIC_POLICY_OBS_DIM):
-            full_obs = np.concatenate([base, encode_semantic_pair(eff_semantic_context, next_semantic_context)])
+        if self.obs_dim in (V12_POLICY_OBS_DIM, V11_POLICY_OBS_DIM, V10_POLICY_OBS_DIM, SEMANTIC_POLICY_OBS_DIM):
+            sem_vec = (
+                np.zeros(SEMANTIC_PAIR_OBS_DIM, dtype=np.float32)
+                if comms_lost
+                else encode_semantic_pair(eff_semantic_context, next_semantic_context)
+            )
+            full_obs = np.concatenate([base, sem_vec])
         elif self.obs_dim == OBS_DIM + SEMANTIC_OBS_DIM:
-            full_obs = np.concatenate([base, encode_semantic_context(eff_semantic_context)])
+            sem_vec = (
+                np.zeros(SEMANTIC_OBS_DIM, dtype=np.float32)
+                if comms_lost
+                else encode_semantic_context(eff_semantic_context)
+            )
+            full_obs = np.concatenate([base, sem_vec])
         elif self.obs_dim == OBS_DIM:
             full_obs = base
         else:
             raise ValueError(f"Unsupported adapter obs_dim={self.obs_dim} for semantic context inference")
-        cmd = self.infer(full_obs, context=context)
+        cmd = self.infer(
+            full_obs,
+            context=context,
+            prev_goal=prev_goal,
+            goal_hysteresis_margin=goal_hysteresis_margin,
+        )
         cmd["semantic_context"] = eff_semantic_context
-        cmd["next_semantic_context"] = next_semantic_context
+        cmd["next_semantic_context"] = None if comms_lost else next_semantic_context
         return cmd

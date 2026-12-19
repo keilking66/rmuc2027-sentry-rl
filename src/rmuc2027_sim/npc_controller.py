@@ -967,6 +967,10 @@ class SquadNPCController:
         is_lead_attacker = (slot == 1) or (slot == 2 and not std1_alive)
         out_of_ammo = (r.ammo <= 0) and (pending_ammo == 0) and (not can_replenish) and (not using_fortress_reserve)
         enemy_outpost_hp = float(env.red_outpost_hp if self.team == "blue" else env.blue_outpost_hp)
+        enemy_outpost_active = (
+            enemy_outpost_hp > 0.0
+            and env.outpost_owner.get(f"{self.enemy_team}_outpost_pos", self.enemy_team) == self.enemy_team
+        )
         enemy_base_hp = float(env.red_base_hp if self.team == "blue" else env.blue_base_hp)
         own_base_hp = float(env.blue_base_hp if self.team == "blue" else env.red_base_hp)
         base_max_hp = max(1.0, float(env.config.base_max_hp))
@@ -1408,6 +1412,10 @@ class SquadNPCController:
         no_deep_push = bool(self.team == "blue" and getattr(env.config, "blue_heavy_no_deep_push", False))
         lob_enabled = bool(getattr(env, "team_heavy_lob_enabled", {}).get(self.team, False)) or no_deep_push
         enemy_outpost_hp = float(env.red_outpost_hp if self.team == "blue" else env.blue_outpost_hp)
+        enemy_outpost_active = (
+            enemy_outpost_hp > 0.0
+            and env.outpost_owner.get(f"{self.enemy_team}_outpost_pos", self.enemy_team) == self.enemy_team
+        )
         enemy_base_hp = float(env.red_base_hp if self.team == "blue" else env.blue_base_hp)
         enemy_base_shielded = env._is_base_shielded(self.enemy_team)
 
@@ -1439,7 +1447,7 @@ class SquadNPCController:
                     return self._commit_interrupt(
                         st, "heavy_frontline", "safe_own_side_support_while_shielded", safe_sup, t + 3.0
                     )
-                if bool(getattr(env.config, "enable_outpost_attack", False)) and enemy_outpost_hp > 0.0:
+                if bool(getattr(env.config, "enable_outpost_attack", False)) and enemy_outpost_active:
                     out_cands = cands["outpost_pressure"]
                     target_out = out_cands[st.candidate_idx % len(out_cands)]
                     return self._commit_interrupt(
@@ -1561,7 +1569,7 @@ class SquadNPCController:
             options["defend_fortress"] = (u_def, "heavy_defend_own_fortress", self._safe_point(env, *own_fort_xy))
 
         # B3) Break Enemy Outpost (ONLY if heavy has 42mm ammo and allowed to push forward)
-        if (not no_deep_push) and has_42_ammo and bool(getattr(env.config, "enable_outpost_attack", False)) and enemy_outpost_hp > 0.0:
+        if (not no_deep_push) and has_42_ammo and bool(getattr(env.config, "enable_outpost_attack", False)) and enemy_outpost_active:
             u_out = 0.70 + 0.24 * self.params.push_bias + blind_bonus
             if enemy_base_shielded:
                 u_out += 0.16

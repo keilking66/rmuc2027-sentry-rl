@@ -936,6 +936,9 @@ class RadarQueueDirector:
 
         own_outpost_hp = env.blue_outpost_hp if self.team == "blue" else env.red_outpost_hp
         enemy_outpost_hp = env.red_outpost_hp if self.team == "blue" else env.blue_outpost_hp
+        outpost_owner = getattr(env, "outpost_owner", {})
+        own_outpost_owned = outpost_owner.get(f"{self.team}_outpost_pos", self.team) == self.team
+        enemy_outpost_owned_by_enemy = outpost_owner.get(f"{enemy_team}_outpost_pos", enemy_team) == enemy_team
         own_base_hp = env.blue_base_hp if self.team == "blue" else env.red_base_hp
         enemy_base_hp = env.red_base_hp if self.team == "blue" else env.blue_base_hp
 
@@ -957,8 +960,10 @@ class RadarQueueDirector:
             "own_sentry.hp_ratio": wrap(float(own_sentry.hp / max(1.0, own_sentry.max_hp))),
             "enemy_sentry.alive": wrap(bool(enemy_sentry.alive)),
             "enemy_sentry.hp_ratio": wrap(float(enemy_sentry.hp / max(1.0, enemy_sentry.max_hp))),
-            "own_outpost.hp_ratio": wrap(float(own_outpost_hp / max(1.0, env.config.outpost_max_hp))),
-            "enemy_outpost.destroyed": wrap(bool(enemy_outpost_hp <= 0.0)),
+            "own_outpost.hp_ratio": wrap(
+                float((own_outpost_hp if own_outpost_owned else 0.0) / max(1.0, env.config.outpost_max_hp))
+            ),
+            "enemy_outpost.destroyed": wrap(bool((enemy_outpost_hp <= 0.0) or (not enemy_outpost_owned_by_enemy))),
             "own_base.hp_ratio": wrap(float(own_base_hp / max(1.0, env.config.base_max_hp))),
             "enemy_base.hp_ratio": wrap(float(enemy_base_hp / max(1.0, env.config.base_max_hp))),
             "own_base.armor_open": wrap(own_base_open),
@@ -993,8 +998,13 @@ class RadarQueueDirector:
             now_ms = self.queue.last_ms
         evidence = self.build_evidence(env, now_ms)
 
-        # 仅在有雷达通信时允许动态紧急插队；无通信时按本地预置队列与裁判系统证据自然推进
-        has_comms = bool(getattr(env, "team_has_radar_comms", {"blue": True, "red": True}).get(self.team, True))
+        # V10+ 合规观测断联期间严格冻结雷达语义队列推进与动态插队（与部署文档“断联全零”对齐）；V8 兼容模式保留本地推进
+        has_comms = (
+            (not bool(getattr(env.config, "enable_comms_dropout", False)))
+            or bool(getattr(env, "team_has_radar_comms", {"blue": True, "red": True}).get(self.team, True))
+        )
+        if (not has_comms) and bool(getattr(env.config, "use_v10_compliant_obs", False)):
+            return None
         if has_comms:
             # 事件 0：敌方正在占领己方堡垒企图让基地开花，紧急回防基地/堡垒
             if evidence["own_fortress.under_attack"]["value"] and "fortress_emergency" not in self._injected_keys:

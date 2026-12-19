@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass, field
 import copy
 from enum import Enum, IntEnum
 import math
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Protocol, Tuple, Union, runtime_checkable
+from typing import Any, Callable, Deque, Dict, List, Optional, Protocol, Tuple, Union, runtime_checkable
 import weakref
 
 import numpy as np
@@ -41,6 +42,7 @@ from .sentry27_nav import (
 )
 
 DEFAULT_ARENA_NPZ = Path(__file__).resolve().parents[2] / "assets" / "rmuc2027" / "arena_25d_v1.npz"
+SUPPLY_HEAL_RADIUS_M: float = 2.20
 
 # Module-level cache for loaded ArenaMap25D (landmark & A* caches live on arena.__dict__ to avoid id() leak/aliasing)
 _DEFAULT_ARENA_CACHE: Optional[ArenaMap25D] = None
@@ -869,6 +871,8 @@ class RobotState:
     target_xy: Tuple[float, float] = field(default_factory=lambda: (0.0, 0.0))
     waypoints: List[Tuple[float, float]] = field(default_factory=list)
     planned_goal_xy: Tuple[float, float] = field(default_factory=lambda: (0.0, 0.0))
+    requested_goal_xy: Tuple[float, float] = field(default_factory=lambda: (0.0, 0.0))
+    recent_damage_events: Deque[Tuple[float, float]] = field(default_factory=deque)
     navigation_stall_s: float = 0.0
     navigation_replans: int = 0
     stall_anchor_xy: Optional[Tuple[float, float]] = None
@@ -1474,6 +1478,13 @@ class RMUC2027SentryEnv:
         self._v12_home_camp_s: float = 0.0
         self._sentry27_params: Sentry27NavParams = Sentry27NavParams()
         self._blue_outpost_last_dmg_t: float = -1e9
+        self._outpost_last_dmg_t_by_owner: Dict[str, float] = {"blue": -1e9, "red": -1e9}
+        self._step_outpost_dmg_to_enemy: Dict[str, float] = {"blue": 0.0, "red": 0.0}
+        self._outpost_owner_flip_events: List[Dict[str, Any]] = []
+        self._team_has_preheal_head: Dict[str, bool] = {
+            "blue": bool(self.config.enable_v12_preheal_action),
+            "red": False,
+        }
         self._step_ego_lob_heavy_dmg: float = 0.0
         self._step_ego_lob_heavy_kills: int = 0
         self._step_ego_long_range_miss_pen: float = 0.0
@@ -2318,6 +2329,182 @@ class RMUC2027SentryEnv:
             ]
         return points
 
+    def is_outpost_alive_for_owner(self, side: str, expected_owner: str) -> bool:
+        """Single source of truth: True iff pedestal `side` has HP > 0 AND is currently owned by `expected_owner`."""
+        hp = self.blue_outpost_hp if side == "blue" else self.red_outpost_hp
+        owner = self.outpost_owner.get(f"{side}_outpost_pos", side)
+        return bool(hp > 0.0 and owner == expected_owner)
+
+    def is_enemy_outpost_active(self, team: str) -> bool:
+        """True iff the enemy's initial outpost pedestal is still alive and owned by the enemy."""
+        enemy = "red" if team == "blue" else "blue"
+        return self.is_outpost_alive_for_owner(enemy, enemy)
+
+    def is_enemy_outpost_neutralized(self, team: str) -> bool:
+        """True iff the enemy's initial outpost is destroyed OR has been rebuilt under `team`'s ownership."""
+        return not self.is_enemy_outpost_active(team)
+
+    def _available_outpost_heal_sites(self, team: str) -> List[Tuple[float, float]]:
+        """All outpost buff pads (blue or red side) currently legally healing `team`."""
+        if not (self.config.enable_teammate_respawn or self.config.enable_official_sentry_supply_heal):
+            return []
+        lm_op = _build_arena_landmarks(self.arena)
+        sites: List[Tuple[float, float]] = []
+        for op_side in ("blue", "red"):
+            op_pos = f"{op_side}_outpost_pos"
+            if (
+                self.team_outpost_buff_disabled_s.get(op_side, 0.0) <= 0.0
+                and self.position_owner.get(op_pos) == team
+                and self.position_full_control.get(op_pos, False)
+            ):
+                sites.append(lm_op[op_side]["outpost"])
+        return sites
+
+    def _is_in_free_heal_zone(self, robot: RobotState) -> bool:
+        """Unified free-heal zone predicate (own Supply <2.2m OR any controlled+full-control outpost pad <=2.2m)."""
+        sx, sy = _semantic_anchor(self.arena, "supply", robot.team)
+        if math.hypot(robot.x - sx, robot.y - sy) < SUPPLY_HEAL_RADIUS_M:
+            return True
+        for ox_h, oy_h in self._available_outpost_heal_sites(robot.team):
+            if math.hypot(robot.x - ox_h, robot.y - oy_h) <= SUPPLY_HEAL_RADIUS_M:
+                return True
+        return False
+
+    def _is_passage_point(self, x: float, y: float) -> bool:
+        """True iff `(x, y)` lies inside a registered northern/southern highway tunnel passage."""
+        if not isinstance(self.arena, ArenaMap25D):
+            return False
+        return bool((y >= 6.20 or y <= -3.00) and self.arena.is_in_tunnel(x, y))
+
+    def _is_enemy_pos_known(self, team: str, enemy: RobotState) -> bool:
+        """Field-level visibility: whether `team` currently knows `enemy`'s position (comms or direct local vision)."""
+        if not enemy.alive:
+            return False
+        if (not self.config.enable_comms_dropout) or self.team_has_radar_comms.get(team, True):
+            return True
+        own_s = self.robots.get(f"{team}_sentry")
+        if own_s is None or not own_s.alive:
+            return False
+        d = math.hypot(enemy.x - own_s.x, enemy.y - own_s.y)
+        return bool(d <= self.config.sentry_target_range_m and self._has_sensor_vision(own_s, enemy))
+
+    def _is_enemy_detail_known(self, team: str, enemy: RobotState) -> bool:
+        """Field-level visibility: whether `team` knows `enemy`'s HP/status/equipment (radar info-wave or direct LOS)."""
+        if not enemy.alive:
+            return False
+        own_s = self.robots.get(f"{team}_sentry")
+        if own_s is not None and own_s.alive:
+            d = math.hypot(enemy.x - own_s.x, enemy.y - own_s.y)
+            if d <= self.config.sentry_target_range_m and self._has_sensor_vision(own_s, enemy):
+                return True
+        if self.config.enable_comms_dropout and not self.team_has_radar_comms.get(team, True):
+            return False
+        if self.config.enable_radar_electromagnetic_wave:
+            return bool(self.team_radar_info_wave_active.get(team, False))
+        return True
+
+    def _record_robot_damage_event(self, robot: RobotState, applied_dmg: float, event_t: Optional[float] = None) -> None:
+        """Record actual HP deducted at simulation time `event_t` for symmetric 0.5s focus-fire slot 147."""
+        if applied_dmg <= 0.0:
+            return
+        t_now = float(self.match_time_s if event_t is None else event_t)
+        robot.recent_damage_events.append((t_now, float(applied_dmg)))
+        cutoff = t_now - 1.0
+        while robot.recent_damage_events and robot.recent_damage_events[0][0] < cutoff:
+            robot.recent_damage_events.popleft()
+
+    def _recent_robot_damage_sum(self, robot: RobotState, window_s: float = 0.5) -> float:
+        """Sum actual HP damage taken by `robot` over the past `window_s` simulation seconds."""
+        t_now = float(self.match_time_s)
+        cutoff = t_now - float(window_s) - 1e-9
+        while robot.recent_damage_events and robot.recent_damage_events[0][0] < t_now - 1.0:
+            robot.recent_damage_events.popleft()
+        return sum(d for ts, d in robot.recent_damage_events if ts >= cutoff)
+
+    def _reset_robot_nav_state(self, robot: RobotState, *, clear_damage_history: bool = False) -> None:
+        """Clear waypoints, 27sentry_ws drive/passage lock, speed profile, route-switch memory, and stall trackers."""
+        robot.waypoints = []
+        robot.speed_profile_27 = None
+        robot.navigation_stall_s = 0.0
+        robot.stall_anchor_xy = (robot.x, robot.y)
+        robot._goal_prog_stall_s = 0.0
+        robot._goal_prog_anchor_d = 1e9
+        robot.planned_goal_xy = (robot.x, robot.y)
+        robot.requested_goal_xy = (robot.x, robot.y)
+        robot.target_xy = (robot.x, robot.y)
+        if robot.body_drive_27 is not None:
+            robot.body_drive_27.reset()
+        if robot.route_switch_27 is not None:
+            robot.route_switch_27.reset()
+        if clear_damage_history:
+            robot.recent_damage_events.clear()
+
+    def _ensure_non_tunnel_final_target(
+        self,
+        team: str,
+        cand: Tuple[float, float],
+        fallback: Tuple[float, float],
+        snap_arena: ArenaLike,
+    ) -> Tuple[float, float]:
+        """Ensure a Sentry final endpoint never lands inside a tunnel passage (intermediate waypoints stay allowed)."""
+        if not self._is_passage_point(cand[0], cand[1]):
+            return cand
+        if (not self._is_passage_point(fallback[0], fallback[1])) and (
+            not self.is_in_restricted_zone(team, fallback[0], fallback[1])
+        ):
+            return fallback
+        # Search a small ring outside the tunnel for a legal navigable point on the same side
+        for r_m in (0.6, 1.0, 1.5, 2.0, 2.6):
+            for ang_idx in range(12):
+                ang = (2.0 * math.pi * ang_idx) / 12.0
+                px = cand[0] + r_m * math.cos(ang)
+                py = cand[1] + r_m * math.sin(ang)
+                if self._is_passage_point(px, py):
+                    continue
+                if self.is_in_restricted_zone(team, px, py):
+                    continue
+                if _arena_is_passable(snap_arena, px, py):
+                    if not (
+                        team == "blue"
+                        and self.config.sentry_block_steep_ramps_ge_20deg
+                        and isinstance(self.arena, ArenaMap25D)
+                        and self.arena.is_on_steep_ramp_ge_20deg(px, py)
+                    ):
+                        return (float(px), float(py))
+        sx, sy = _semantic_anchor(self.arena, "supply", team)
+        return self._apply_safety_shield(team, sx, sy)
+
+    def _compute_terrain_fire_block_reason(
+        self,
+        r: RobotState,
+        x_before: float,
+        y_before: float,
+        z_before: float,
+        cad_arena: ArenaMap25D,
+        ordinary_step_limit: float,
+    ) -> Optional[str]:
+        """Compute terrain-based firing ban (union of pre-move and current position; never overrides heat/weakened)."""
+        in_tunnel_now = (r.y >= 6.20 or r.y <= -3.00) and cad_arena.is_in_tunnel(r.x, r.y)
+        in_tunnel_prev = (y_before >= 6.20 or y_before <= -3.00) and cad_arena.is_in_tunnel(x_before, y_before)
+        if in_tunnel_now or ((r.vx or r.vy) and in_tunnel_prev):
+            return "tunnel"
+        if abs(r.z - z_before) > ordinary_step_limit and not cad_arena.can_move(
+            (x_before, y_before), (r.x, r.y), max_step_m=ordinary_step_limit
+        ):
+            return "terrain_step"
+        if self.config.forbid_firing_on_terrain_crossing:
+            for px, py in ((r.x, r.y), (x_before, y_before)):
+                if (
+                    cad_arena.is_on_inclined_slope(px, py)
+                    or cad_arena.is_on_one_step_stairs(px, py)
+                    or cad_arena.is_on_central_stairs(px, py)
+                    or cad_arena.is_on_heavy_stairs(px, py)
+                    or cad_arena.is_on_bumpy_road(px, py)
+                    or cad_arena.is_in_tunnel(px, py)
+                ):
+                    return "terrain_crossing"
+        return None
+
     def _sentry_uses_stairs_mode(self, robot: RobotState) -> bool:
         """Whether this robot is a stair-climbing enemy sentry (10% teams: stairs allowed, tunnels forbidden)."""
         return bool(robot.role == "sentry" and robot.team == "red" and self.red_sentry_can_cross_steps)
@@ -2572,32 +2759,8 @@ class RMUC2027SentryEnv:
     def _movement_clear(
         self, robot: RobotState, x: float, y: float, limit: Optional[float]
     ) -> bool:
-        if self.config.enable_capability_profiles:
-            mode = self._robot_active_terrain_mode(robot)
-            if mode == "flat_only":
-                nav_arena = self._flat_only_arena
-            elif robot.role == "hero_engineer" and robot.phase == HeroEngineerPhase.COMBAT and self.config.enable_heavy_base_lob:
-                nav_arena = self._heavy_no_tunnels_arena if mode == "stairs_only" else self._heavy_nav_arena
-            elif mode == "tunnel_only":
-                if robot.role == "sentry" and robot.team == "blue" and self.config.sentry_block_steep_ramps_ge_20deg:
-                    nav_arena = self._sentry_no_stairs_no_bumpy_no_steep_arena
-                else:
-                    nav_arena = self._sentry_no_stairs_arena
-            elif mode == "stairs_only":
-                nav_arena = self._sentry_no_tunnels_arena
-            else:
-                nav_arena = self.arena
-        elif robot.role == "hero_engineer" and self.config.enable_heavy_base_lob:
-            nav_arena = self._heavy_nav_arena
-        elif robot.role == "sentry":
-            if self._sentry_uses_stairs_mode(robot) and self.config.red_sentry_forbid_tunnels_when_climbing:
-                nav_arena = self._sentry_no_tunnels_arena
-            elif self.config.sentry_block_all_stairs:
-                nav_arena = self._sentry_no_stairs_arena
-            else:
-                nav_arena = self.arena
-        else:
-            nav_arena = self.arena
+        """Single-source-of-truth terrain passability check sharing `_nav_arena_for_robot` across plan/move/depenetration."""
+        nav_arena = self._nav_arena_for_robot(robot)
         if (
             robot.role == "sentry"
             and robot.team == "blue"
@@ -2638,34 +2801,49 @@ class RMUC2027SentryEnv:
         r: RobotState,
         goal_xy: Tuple[float, float],
     ) -> None:
-        """Fast cached A* waypoint planner (straight-line first, bucketed A* fallback)."""
-        gx, gy = self._apply_safety_shield(r.team, goal_xy[0], goal_xy[1])
-        old_goal_d = math.hypot(gx - r.planned_goal_xy[0], gy - r.planned_goal_xy[1])
+        """Fast cached A* waypoint planner (straight-line first, bucketed A* fallback).
 
-        # If goal barely changed and we still have waypoints, keep following them
-        if r.waypoints and old_goal_d < 0.8:
-            r.target_xy = (gx, gy)
+        Keeps `requested_goal_xy` separate from accepted `planned_goal_xy` / `target_xy` so rejected or
+        short-delta requests never desync `target_xy` from active waypoints, and short-distance updates
+        are re-evaluated immediately once the current route completes.
+        """
+        gx, gy = self._apply_safety_shield(r.team, goal_xy[0], goal_xy[1])
+        r.requested_goal_xy = (gx, gy)
+        old_goal_d = math.hypot(gx - r.planned_goal_xy[0], gy - r.planned_goal_xy[1])
+        use_27_guard = bool(
+            self.config.enable_sentry27_nav_model
+            and r.role == "sentry"
+            and r.route_switch_27 is not None
+        )
+
+        # Keep active waypoints unchanged if the requested goal barely moved
+        skip_thresh = 0.15 if use_27_guard else 0.80
+        if r.waypoints and old_goal_d < skip_thresh:
+            r.target_xy = r.planned_goal_xy
+            if r.body_drive_27 is not None:
+                r.body_drive_27.last_route_reject_reason = "goal_delta_below_threshold"
             return
 
-        r.target_xy = (gx, gy)
         limit = self._step_limit(r)
         if limit is not None:
             cand_wps = self._plan_height_aware_path(r, (gx, gy), limit)
-            # V12.9 `27sentry_ws` route-switch anti-reversal & improvement gate (`route_switch.cpp`):
-            # When current route is active, heading toward a similar target (<1.8m), and not stalled,
-            # reject candidate switches that reverse heading within one body diameter or fail 15%/0.5m gain.
+            # V13 `27sentry_ws` route-switch anti-reversal & improvement gate (`route_switch.cpp`):
+            # Only compare path lengths for essentially the same destination (old_goal_d < 0.80m),
+            # never silently rejecting a genuine switch to a different tactical destination.
             if (
-                self.config.enable_sentry27_nav_model
-                and r.role == "sentry"
+                use_27_guard
                 and r.waypoints
                 and cand_wps
-                and old_goal_d < 1.8
+                and old_goal_d < 0.80
                 and r.navigation_stall_s < 0.30
                 and r.route_switch_27 is not None
             ):
                 cur_full = [(r.x, r.y)] + list(r.waypoints)
                 new_full = [(r.x, r.y)] + list(cand_wps)
                 if _reverses_route_27(cur_full, new_full, self._sentry27_params.reverse_lookahead_m):
+                    r.target_xy = r.planned_goal_xy
+                    if r.body_drive_27 is not None:
+                        r.body_drive_27.last_route_reject_reason = "route_switch_reverse"
                     return
                 if not r.route_switch_27.should_switch(
                     _path_length_27(cur_full),
@@ -2674,16 +2852,24 @@ class RMUC2027SentryEnv:
                     ratio=self._sentry27_params.path_switch_ratio,
                     abs_m=self._sentry27_params.path_switch_abs_m,
                 ):
+                    r.target_xy = r.planned_goal_xy
+                    if r.body_drive_27 is not None:
+                        r.body_drive_27.last_route_reject_reason = "route_switch_hysteresis"
                     return
                 r.route_switch_27.record_switch(self.match_time_s)
+            if r.body_drive_27 is not None:
+                r.body_drive_27.last_route_reject_reason = ""
             r.planned_goal_xy = (gx, gy)
+            r.target_xy = (gx, gy)
             r.waypoints = cand_wps
             if not r.waypoints:
                 r.target_xy = (r.x, r.y)
+                r.planned_goal_xy = (r.x, r.y)
             self._refresh_sentry27_speed_profile(r)
             return
 
         r.planned_goal_xy = (gx, gy)
+        r.target_xy = (gx, gy)
 
         dist = math.hypot(gx - r.x, gy - r.y)
         if dist < 0.5:
@@ -2702,7 +2888,7 @@ class RMUC2027SentryEnv:
                 r.waypoints = [(gx, gy)]
                 return
 
-            # Bucketed A* cache (1.0 m grid buckets); keyed by fix_non_sentry_navigation & bounded
+            # Bucketed A* cache (1.0 m grid buckets); keyed by terrain mode & phase so stage changes never reuse stale paths
             cache = nav_arena.__dict__.setdefault("_rmuc_astar_bucket_cache", {})
             if len(cache) > 8192:
                 cache.clear()
@@ -2712,6 +2898,8 @@ class RMUC2027SentryEnv:
                 int(round(gx)),
                 int(round(gy)),
                 bool(self.config.fix_non_sentry_navigation),
+                self._robot_active_terrain_mode(r),
+                r.phase.value if r.role == "hero_engineer" else "",
             )
             cached = cache.get(key)
             if cached is None:
@@ -2796,35 +2984,30 @@ class RMUC2027SentryEnv:
         elif act == TacticalAction.HARASS_ENEMY_MINER:
             enemy_he = self.robots[f"{other}_hero_engineer"]
             own_sentry = self.robots[f"{team}_sentry"]
-            can_locate_enemy_he = (
-                enemy_he.alive
-                and (
-                    (not self.config.enable_comms_dropout)
-                    or self.team_has_radar_comms.get(team, True)
-                    or (
-                        math.hypot(enemy_he.x - own_sentry.x, enemy_he.y - own_sentry.y)
-                        <= self.config.sentry_target_range_m
-                        and self._has_robot_los(own_sentry, enemy_he)
-                    )
-                )
-            )
+            can_locate_enemy_he = self._is_enemy_pos_known(team, enemy_he)
+            can_detail_enemy_he = self._is_enemy_detail_known(team, enemy_he)
             if self.config.enable_v11_tactical_actions and isinstance(self.arena, ArenaMap25D):
                 # V11: Opening (<35s) & aggressive invasion pocket directly below enemy Central Highland
                 # (pure 0.0m flat floor outside enemy fortress 20° ramp and R57 restricted zone, reachable
                 # in ~7-10s via tunnel with 1.5x cooling buff!). Also presses exposed enemy miner when nearby.
                 cy = 0.5 * (self.arena.y_min + self.arena.y_max)
                 invade_pt = (-5.45, cy) if team == "blue" else (5.45, cy)
-                enemy_he_lobbing = enemy_he.alive and self.can_heavy_lob_enemy_base(enemy_he)
+                # Strict visibility check: never read hidden heavy lobbing/position without comms or local LOS
+                enemy_he_lobbing = (
+                    can_locate_enemy_he
+                    and can_detail_enemy_he
+                    and self.can_heavy_lob_enemy_base(enemy_he)
+                )
                 # V12.4 Late-game coordinated base push: when enemy base is open & unshielded (or enemy outpost
-                # is destroyed and an ally infantry is already pushing deep into enemy half), push together to
-                # the legal flat enemy-base flank (clear of 20° fortress ramp & R56 base zone, 100% flat-fire LOS!).
+                # is destroyed/captured and an ally infantry is already pushing deep into enemy half), push together
+                # to the legal flat enemy-base flank (clear of 20° fortress ramp & R56 base zone, 100% flat-fire LOS!).
                 ally_infs = [
                     self.robots[rk]
                     for rk in (f"{team}_standard", f"{team}_standard_2")
                     if rk in self.robots and self.robots[rk].alive
                 ]
                 sign_t = 1.0 if team == "blue" else -1.0
-                enemy_outpost_dead = (self.red_outpost_hp <= 0.0) if team == "blue" else (self.blue_outpost_hp <= 0.0)
+                enemy_outpost_dead = self.is_enemy_outpost_neutralized(team)
                 ally_deep_push = any((sign_t * a_r.x) < -3.5 for a_r in ally_infs)
                 enemy_base_pushable = (
                     (bool(self.base_armor_open.get(other, False)) and not self._is_base_shielded(other))
@@ -2910,28 +3093,36 @@ class RMUC2027SentryEnv:
                 )
         elif act == TacticalAction.RETREAT_TO_SUPPLY:
             if self.config.enable_v11_tactical_actions:
-                # V11 smart nearest-free-heal: prefer closer own Outpost heal pad (50% supply rate,
-                # half the travel distance) when own outpost is alive, owned, buff enabled, ammo >= 60,
-                # and no enemy is camping within 4.5m of own outpost; otherwise retreat to own Supply.
+                # V13 smart nearest-free-heal: evaluate all controlled outpost heal pads (own or captured enemy side)
+                # using strictly visible enemies only; require reachable non-tunnel pad inside effective heal zone,
+                # otherwise fall back to own Supply.
                 own_s = self.robots[f"{team}_sentry"]
-                ox, oy = _semantic_anchor(self.arena, "outpost", team)
                 sx, sy = _semantic_anchor(self.arena, "supply", team)
-                outpost_hp = self.blue_outpost_hp if team == "blue" else self.red_outpost_hp
-                outpost_ok = (
-                    outpost_hp > 0.0
-                    and self._is_base_shielded(team)
-                    and self.team_outpost_buff_disabled_s.get(team, 0.0) <= 0.0
-                    and own_s.ammo >= 60
-                    and math.hypot(own_s.x - ox, own_s.y - oy) + 1.5 < math.hypot(own_s.x - sx, own_s.y - sy)
-                )
-                if outpost_ok:
-                    enemy_near_outpost = any(
-                        er.alive and er.team == other and math.hypot(er.x - ox, er.y - oy) <= 4.5
-                        for er in self.robots.values()
-                    )
-                    raw = (sx, sy) if enemy_near_outpost else (ox, oy)
-                else:
-                    raw = (sx, sy)
+                d_supply = math.hypot(own_s.x - sx, own_s.y - sy)
+                raw = (sx, sy)
+                if own_s.ammo >= 60:
+                    best_op: Optional[Tuple[float, float]] = None
+                    best_op_d = d_supply - 1.5
+                    nav_a_s = self._nav_arena_for_robot(own_s)
+                    for ox, oy in self._available_outpost_heal_sites(team):
+                        if self._is_passage_point(ox, oy) or self.is_in_restricted_zone(team, ox, oy):
+                            continue
+                        if not _arena_is_passable(nav_a_s, ox, oy):
+                            continue
+                        d_op = math.hypot(own_s.x - ox, own_s.y - oy)
+                        if d_op >= best_op_d:
+                            continue
+                        enemy_near_outpost = any(
+                            er.team == other
+                            and self._is_enemy_pos_known(team, er)
+                            and math.hypot(er.x - ox, er.y - oy) <= 4.5
+                            for er in self.robots.values()
+                        )
+                        if not enemy_near_outpost:
+                            best_op = (ox, oy)
+                            best_op_d = d_op
+                    if best_op is not None:
+                        raw = best_op
             else:
                 raw = _semantic_anchor(self.arena, "supply", team)
         elif act == TacticalAction.DEFEND_OUTPOST:
@@ -2995,8 +3186,10 @@ class RMUC2027SentryEnv:
             # Onboard safety state machine: a weakened or newly respawned sentry returns to
             # own Supply to clear weakened and heal to sentry_respawn_heal_target_ratio (>=90% in V9)
             # before resuming tactical actions. Uses MOVE en route and DEFENSE while healing in Supply.
+            if sentry.body_drive_27 is not None and sentry.body_drive_27.passage_committed:
+                sentry.body_drive_27.clear_passage_lock(reason="weakened_takeover")
             sx, sy = _semantic_anchor(self.arena, "supply", team)
-            if (not sentry.weakened) and math.hypot(sentry.x - sx, sentry.y - sy) <= 2.2:
+            if (not sentry.weakened) and math.hypot(sentry.x - sx, sentry.y - sy) <= SUPPLY_HEAL_RADIUS_M:
                 self.set_sentry_posture(team, SentryPosture.DEFENSE)
             else:
                 self.set_sentry_posture(team, SentryPosture.MOVE)
@@ -3005,21 +3198,14 @@ class RMUC2027SentryEnv:
         # V12.9 Onboard empty-ammo reload gate: when 17mm ammo is completely exhausted (ammo <= 0),
         # force immediate return to own Supply/reload pad (prevents standing idle with 0 ammo!).
         if self.config.enable_sentry27_nav_model and sentry.ammo <= 0:
+            if sentry.body_drive_27 is not None and sentry.body_drive_27.passage_committed:
+                sentry.body_drive_27.clear_passage_lock(reason="empty_ammo_takeover")
             sx, sy = _semantic_anchor(self.arena, "supply", team)
-            if math.hypot(sentry.x - sx, sentry.y - sy) <= 2.2:
+            if math.hypot(sentry.x - sx, sentry.y - sy) <= SUPPLY_HEAL_RADIUS_M:
                 self.set_sentry_posture(team, SentryPosture.DEFENSE)
             else:
                 self.set_sentry_posture(team, SentryPosture.MOVE)
             self._plan_waypoints(sentry, (sx, sy))
-            return
-        # V12.9 `27sentry_ws` passage-commit lock (`execution_passage_id != ""`):
-        # While traversing a registered tunnel passage, never cancel/flip the mid-tunnel route!
-        if (
-            self.config.enable_sentry27_nav_model
-            and sentry.body_drive_27 is not None
-            and sentry.body_drive_27.passage_committed
-            and sentry.waypoints
-        ):
             return
         act_id, dx_n, dy_n, parsed_posture = self._parse_action_full(action)
         if offset_norm != (0.0, 0.0):
@@ -3034,6 +3220,22 @@ class RMUC2027SentryEnv:
             self.set_sentry_posture(team, SentryPosture.DEFENSE)
         elif act == TacticalAction.SWITCH_POSTURE_MOVE:
             self.set_sentry_posture(team, SentryPosture.MOVE)
+
+        # V13 `27sentry_ws` passage-commit lock (`execution_passage_id != ""`):
+        # Protects mid-tunnel route only (never swallows posture, never locks onto a tunnel endpoint,
+        # and automatically yields if waypoints are empty or recovery cooldown is active).
+        if (
+            self.config.enable_sentry27_nav_model
+            and sentry.body_drive_27 is not None
+            and sentry.body_drive_27.passage_committed
+        ):
+            final_wp_in_tunnel = bool(sentry.waypoints and self._is_passage_point(*sentry.waypoints[-1]))
+            if (not sentry.waypoints) or final_wp_in_tunnel or sentry.body_drive_27.passage_recovery_cooldown_s > 0.0:
+                sentry.body_drive_27.clear_passage_lock(reason="invalid_or_completed_route")
+            else:
+                # Preserve requested goal for observability while keeping committed passage route intact
+                sentry.requested_goal_xy = self._resolve_tactical_target(team, act_id)
+                return
 
         target = self._resolve_tactical_target(team, act_id)
         if abs(dx_n) > 1e-6 or abs(dy_n) > 1e-6:
@@ -3060,7 +3262,12 @@ class RMUC2027SentryEnv:
             if self.config.enable_v11_tactical_actions and act == TacticalAction.HARASS_ENEMY_MINER:
                 other_team = "red" if team == "blue" else "blue"
                 ehe = self.robots.get(f"{other_team}_hero_engineer")
-                if ehe is not None and ehe.alive and self.can_heavy_lob_enemy_base(ehe):
+                if (
+                    ehe is not None
+                    and self._is_enemy_pos_known(team, ehe)
+                    and self._is_enemy_detail_known(team, ehe)
+                    and self.can_heavy_lob_enemy_base(ehe)
+                ):
                     max_m = min(max_m, 0.80)
                 else:
                     # V12.5: Tighten late-game coordinated base-push offset so Sentry stays on the legal
@@ -3070,31 +3277,19 @@ class RMUC2027SentryEnv:
                         for rk in (f"{team}_standard", f"{team}_standard_2")
                         if rk in self.robots and self.robots[rk].alive
                     ]
-                    enemy_outpost_dead_o = (self.red_outpost_hp <= 0.0) if team == "blue" else (self.blue_outpost_hp <= 0.0)
+                    enemy_outpost_dead_o = self.is_enemy_outpost_neutralized(team)
                     ally_deep_o = any((sign * a_r.x) < -3.5 for a_r in ally_infs_o)
                     if (
                         (bool(self.base_armor_open.get(other_team, False)) and not self._is_base_shielded(other_team))
                         or (enemy_outpost_dead_o and ally_deep_o and self.match_time_s >= 150.0)
                     ):
                         max_m = min(max_m, 0.70)
-            s_mode = self._robot_active_terrain_mode(sentry)
-            if s_mode == "bumpy_only":
-                snap_arena = self._flat_only_arena
-            elif s_mode == "stairs_only":
-                snap_arena = self._sentry_no_tunnels_no_bumpy_arena if self.config.sentry_block_bumpy_road else self._sentry_no_tunnels_arena
-            elif s_mode == "tunnel_only":
-                if team == "blue" and self.config.sentry_block_steep_ramps_ge_20deg:
-                    snap_arena = self._sentry_no_stairs_no_bumpy_no_steep_arena
-                else:
-                    snap_arena = self._sentry_no_stairs_no_bumpy_arena if self.config.sentry_block_bumpy_road else self._sentry_no_stairs_arena
-            else:
-                snap_arena = self.arena
+            snap_arena = self._nav_arena_for_robot(sentry)
             base_z = _arena_elevation(self.arena, target[0], target[1])
             chosen_target = target
-            # V11.3 elevation-consistent offset clamping: when the base anchor is on an elevated deck
-            # (e.g. Central Highland z>=0.22m), shrink offset if it would fall off a cliff onto the floor,
-            # preventing 14m tunnel ping-pong detours caused by saturated (dx, dy) offsets straddling a cliff.
-            scales = (1.0, 0.65, 0.35, 0.0) if (self.config.enable_v11_tactical_actions and base_z >= 0.22) else (1.0,)
+            # V11.3 elevation-consistent offset clamping + V13 non-tunnel final-endpoint guard:
+            # shrink offset if it would fall off a cliff or land inside a tunnel passage.
+            scales = (1.0, 0.65, 0.35, 0.0) if (self.config.enable_v11_tactical_actions and (base_z >= 0.22 or self.config.enable_sentry27_nav_model)) else (1.0,)
             for sc in scales:
                 if sc <= 0.0:
                     chosen_target = target
@@ -3118,6 +3313,10 @@ class RMUC2027SentryEnv:
                         cand_safe[0], cand_safe[1]
                     ):
                         cand_safe = target
+                if self.config.enable_sentry27_nav_model and self._is_passage_point(cand_safe[0], cand_safe[1]):
+                    continue
+                if self.config.enable_sentry27_nav_model and act == TacticalAction.RETREAT_TO_SUPPLY and math.hypot(cand_safe[0] - target[0], cand_safe[1] - target[1]) > SUPPLY_HEAL_RADIUS_M - 0.15:
+                    continue
                 if (not self.config.enable_v11_tactical_actions) or base_z < 0.22:
                     chosen_target = cand_safe
                     break
@@ -3126,6 +3325,9 @@ class RMUC2027SentryEnv:
                     chosen_target = cand_safe
                     break
             target = chosen_target
+        if self.config.enable_sentry27_nav_model:
+            fallback_anchor = _semantic_anchor(self.arena, "supply", team) if act == TacticalAction.RETREAT_TO_SUPPLY else self._safe_central_point(team)
+            target = self._ensure_non_tunnel_final_target(team, target, fallback_anchor, self._nav_arena_for_robot(sentry))
         self._plan_waypoints(self.robots[f"{team}_sentry"], target)
 
     def _is_out_of_combat(self, robot: RobotState) -> bool:
@@ -3174,8 +3376,7 @@ class RMUC2027SentryEnv:
             or not self._is_out_of_combat(sentry)
         ):
             return False
-        sx, sy = _semantic_anchor(self.arena, "supply", team)
-        if (sentry.x - sx) ** 2 + (sentry.y - sy) ** 2 <= 9.0:
+        if self._is_in_free_heal_zone(sentry):
             return False
         last_act = self._last_ego_action if team == "blue" else self._last_opp_action
         # V12.7 Tier-A economy-protective remote-heal gate:
@@ -3296,9 +3497,14 @@ class RMUC2027SentryEnv:
         self._last_ego_offset = (ego_dx, ego_dy)
         self._last_ego_posture = ego_posture
         opp_preheal_req = False
+        opp_has_preheal_head = False
         if self.opponent_policy is not None:
             opp_raw = self.opponent_policy(self._get_opponent_state_view())
             opp_act_id, opp_dx, opp_dy, opp_posture = self._parse_action_full(opp_raw)
+            opp_has_preheal_head = (
+                (isinstance(opp_raw, dict) and "request_remote_heal" in opp_raw)
+                or (isinstance(opp_raw, (tuple, list, np.ndarray)) and len(opp_raw) >= 5)
+            )
             opp_preheal_req = self._extract_preheal_request(opp_raw)
             self._last_opp_action = opp_act_id
             self._last_opp_offset = (opp_dx, opp_dy)
@@ -3307,6 +3513,8 @@ class RMUC2027SentryEnv:
             self._last_opp_action = int(TacticalAction.CONTEST_CENTRAL_BUFF)
             self._last_opp_offset = (0.0, 0.0)
             self._last_opp_posture = None
+        self._team_has_preheal_head["blue"] = bool(self.config.enable_v12_preheal_action)
+        self._team_has_preheal_head["red"] = bool(self.config.enable_v12_preheal_action and opp_has_preheal_head)
 
         # Apply high-level actions & plan waypoints at 2 Hz decision boundary
         self._apply_sentry_action("blue", self._last_ego_action, self._last_ego_offset, posture_override=self._last_ego_posture)
@@ -3403,9 +3611,11 @@ class RMUC2027SentryEnv:
         self._step_ego_preheal_landed = False
         self._step_ego_preheal_actual_hp = 0.0
         self._step_ego_preheal_clutch_hp = 0.0
+        self._step_outpost_dmg_to_enemy = {"blue": 0.0, "red": 0.0}
         if self.config.enable_v12_preheal_action:
             self._try_sentry_v12_preheal("blue", ego_preheal_req)
-            self._try_sentry_v12_preheal("red", opp_preheal_req)
+            if self._team_has_preheal_head["red"]:
+                self._try_sentry_v12_preheal("red", opp_preheal_req)
 
         for _ in range(n_substeps):
             self._physics_substep(self.config.physics_dt)
@@ -3502,11 +3712,14 @@ class RMUC2027SentryEnv:
                 )
                 if ego.alive:
                     step_elapsed_s = substeps_executed * self.config.physics_dt
-                    if self.blue_outpost_hp < start_blue_outpost - 1e-6:
-                        self._blue_outpost_last_dmg_t = self.match_time_s
+                    if self._outpost_last_dmg_t_by_owner.get("blue", -1e9) > self._blue_outpost_last_dmg_t:
+                        self._blue_outpost_last_dmg_t = self._outpost_last_dmg_t_by_owner["blue"]
+                    blue_owns_alive_outpost = any(
+                        self.is_outpost_alive_for_owner(side_o, "blue") for side_o in ("blue", "red")
+                    )
                     blue_outpost_under_attack = (
-                        self.blue_outpost_hp > 0.0
-                        and (self.match_time_s - self._blue_outpost_last_dmg_t) <= 4.0
+                        blue_owns_alive_outpost
+                        and (self.match_time_s - self._outpost_last_dmg_t_by_owner.get("blue", -1e9)) <= 4.0
                     )
                     sx, sy = _semantic_anchor(self.arena, "supply", "blue")
                     ox, oy = _semantic_anchor(self.arena, "outpost", "blue")
@@ -3613,7 +3826,7 @@ class RMUC2027SentryEnv:
                     red_sentry_dead = not bool(self.robots["red_sentry"].alive)
                     has_team_adv = (
                         (blue_alive_cnt > red_alive_cnt)
-                        or (self.red_outpost_hp <= 0.0)
+                        or self.is_enemy_outpost_neutralized("blue")
                         or red_sentry_dead
                     )
                     if has_team_adv and hp_frac_end >= 0.58 and ego.ammo >= 50:
@@ -3764,7 +3977,12 @@ class RMUC2027SentryEnv:
             or self.config.enable_fortress_mechanics
             or self.config.enable_heavy_base_lob
         ):
-            outpost_dmg_diff = (start_red_outpost - self.red_outpost_hp) - (start_blue_outpost - self.blue_outpost_hp)
+            # V13 Event-based outpost damage accounting: strictly sums actual HP deducted from
+            # currently enemy-owned outposts (capped at remaining HP; rebuild 0->500 has 0 damage!).
+            outpost_dmg_diff = (
+                self._step_outpost_dmg_to_enemy.get("blue", 0.0)
+                - self._step_outpost_dmg_to_enemy.get("red", 0.0)
+            )
             base_dmg_diff = (start_red_base - self.red_base_hp) - (start_blue_base - self.blue_base_hp)
             reward += 0.002 * outpost_dmg_diff + 0.001 * base_dmg_diff
             if self.base_armor_open["red"] and not start_red_open:
@@ -3927,6 +4145,14 @@ class RMUC2027SentryEnv:
             "red_gold": self.team_gold["red"],
             "blue_assembly_gold_per_10s": self.team_assembly_gold_per_10s["blue"],
             "red_assembly_gold_per_10s": self.team_assembly_gold_per_10s["red"],
+            "blue_sentry_requested_goal_xy": [round(float(ego.requested_goal_xy[0]), 3), round(float(ego.requested_goal_xy[1]), 3)],
+            "blue_sentry_planned_goal_xy": [round(float(ego.planned_goal_xy[0]), 3), round(float(ego.planned_goal_xy[1]), 3)],
+            "blue_sentry_passage_state": ego.body_drive_27.passage_state if ego.body_drive_27 is not None else "none",
+            "blue_sentry_passage_lock_reason": ego.body_drive_27.passage_lock_reason if ego.body_drive_27 is not None else "",
+            "blue_sentry_passage_no_progress_s": round(float(ego.body_drive_27.passage_no_progress_s), 3) if ego.body_drive_27 is not None else 0.0,
+            "blue_sentry_route_reject_reason": ego.body_drive_27.last_route_reject_reason if ego.body_drive_27 is not None else "",
+            "blue_sentry_remaining_route_m": round(float(_path_length_27([(ego.x, ego.y)] + list(ego.waypoints))), 3) if ego.waypoints else 0.0,
+            "outpost_owner_flip_count": len(self._outpost_owner_flip_events),
         }
         if self.config.enable_semantic_queue:
             blue_q = self.semantic_directors["blue"].queue
@@ -4147,13 +4373,13 @@ class RMUC2027SentryEnv:
                     he.phase = HeroEngineerPhase.MOUNTING_BARREL
                     he.mounting_progress_s = 0.0
                     he.carrying_energy_unit = False
-                    he.waypoints = []
+                    self._reset_robot_nav_state(he)
 
         elif he.phase == HeroEngineerPhase.MOUNTING_BARREL:
             if self.config.mounting_barrel_end_s is not None:
                 if self.match_time_s >= self.config.mounting_barrel_end_s:
                     he.phase = HeroEngineerPhase.COMBAT
-                    he.waypoints = []
+                    self._reset_robot_nav_state(he)
                     if he.max_hp < 600.0:
                         he.hp += 600.0 - he.max_hp
                         he.max_hp = 600.0
@@ -4164,7 +4390,7 @@ class RMUC2027SentryEnv:
                     he.mounting_progress_s += dt
                     if he.mounting_progress_s >= self.config.heavy_mount_duration_s:
                         he.phase = HeroEngineerPhase.COMBAT
-                        he.waypoints = []
+                        self._reset_robot_nav_state(he)
                         if he.max_hp < 600.0:
                             he.hp += 600.0 - he.max_hp
                             he.max_hp = 600.0
@@ -4330,12 +4556,21 @@ class RMUC2027SentryEnv:
     def _rebuild_outpost(self, side: str, new_owner: str) -> None:
         """§5.6.1 & Q&A #192/#416: Rebuild outpost on `side` pedestal as `new_owner`'s with 500 HP (non-spinning)."""
         pos_name = f"{side}_outpost_pos"
+        prev_owner = self.outpost_owner.get(pos_name, side)
         self.outpost_owner[pos_name] = new_owner
         self.outpost_spinning[pos_name] = False
         if side == "blue":
             self.blue_outpost_hp = 500.0
         else:
             self.red_outpost_hp = 500.0
+        self._outpost_owner_flip_events.append(
+            {
+                "t": round(float(self.match_time_s), 2),
+                "side": side,
+                "prev_owner": prev_owner,
+                "new_owner": new_owner,
+            }
+        )
 
     def _is_base_shielded(self, target_team: str) -> bool:
         """§5.6.1 & Q&A #316/#416: Base has 100% defense iff own outpost position is in own Full Control."""
@@ -5038,18 +5273,23 @@ class RMUC2027SentryEnv:
                         r.pending_remote_ammo_eta_s = self.match_time_s + self.config.remote_ammo_delay_s
 
             # 7) §5.3.1 Remote Gold -> HP exchange when strictly out of combat >= 6s (6s delay, +60% Max HP * λ)
-            # Never auto-buy remote HP while weakened, returning to free supply, or when V12 RL model
-            # directly owns the Pre-Heal decision head (for blue_sentry).
+            # Never auto-buy remote HP while weakened, inside any free-heal zone (supply or controlled outpost),
+            # returning to free supply, or for any sentry whose policy actually owns the V12 Pre-Heal head.
             npc_ctrl_rh = self.npc_controllers.get(team)
             npc_retreating_supply = bool(
                 npc_ctrl_rh is not None
                 and r.robot_id in npc_ctrl_rh._units
                 and npc_ctrl_rh._units[r.robot_id].intent in ("retreat_supply", "retreat_weakened")
             )
-            skip_auto_rh_v12 = bool(self.config.enable_v12_preheal_action and r.robot_id == "blue_sentry")
+            skip_auto_rh_v12 = bool(
+                self.config.enable_v12_preheal_action
+                and r.role == "sentry"
+                and self._team_has_preheal_head.get(team, False)
+            )
             if (
                 (not skip_auto_rh_v12)
                 and (not in_supply)
+                and (not self._is_in_free_heal_zone(r))
                 and (not r.weakened)
                 and (not r.needs_supply_heal)
                 and (not npc_retreating_supply)
@@ -5109,7 +5349,7 @@ class RMUC2027SentryEnv:
         robot.respawn_power_boost_s = 4.0
         robot.radar_mark_x = 0.0  # §5.7.4: P preserved on respawn, x reset to 0
         robot.is_spinning = False
-        robot.waypoints = []
+        self._reset_robot_nav_state(robot, clear_damage_history=True)
         return True
 
     def is_radar_countered(self, team: str) -> bool:
@@ -5352,7 +5592,7 @@ class RMUC2027SentryEnv:
         if self.team_heavy_lob_enabled.get(team, False):
             # If enemy base is still 100% protected by Full Outpost Control, first help break enemy outpost
             if self._is_base_shielded(enemy_team):
-                if self.config.enable_outpost_attack and enemy_outpost_hp > 0.0:
+                if self.config.enable_outpost_attack and self.is_enemy_outpost_active(team):
                     ox, oy = _objective_physical_center(self.arena, "outpost", enemy_team)
                     sign = 1.0 if team == "blue" else -1.0
                     cand = _snap_to_navigable(self.arena, ox + sign * 3.0, oy)
@@ -5378,7 +5618,7 @@ class RMUC2027SentryEnv:
             return spots[spot_idx % len(spots)]
 
         # Frontline heavy: break enemy outpost -> capture enemy fortress (bloom base!) -> attack open base -> central
-        if self.config.enable_outpost_attack and enemy_outpost_hp > 0.0:
+        if self.config.enable_outpost_attack and self.is_enemy_outpost_active(team):
             ox, oy = _objective_physical_center(self.arena, "outpost", enemy_team)
             sign = 1.0 if team == "blue" else -1.0
             cand = _snap_to_navigable(self.arena, ox + sign * 3.1, oy)
@@ -5640,6 +5880,7 @@ class RMUC2027SentryEnv:
         # §5.3.2: required bar = round(10 + elapsed/10) + 20 * cumulative_buybacks
         r.respawn_required_s = float(round(10.0 + self.match_time_s / 10.0) + 20 * r.buyback_count)
         r.death_time_s = self.match_time_s
+        self._reset_robot_nav_state(r, clear_damage_history=True)
         # Clear any stale pre-death NPC intent/commit (e.g. old defend_fortress) so respawn starts fresh
         ctrl = self.npc_controllers.get(r.team)
         if ctrl is not None and r.robot_id in ctrl._units:
@@ -5700,7 +5941,7 @@ class RMUC2027SentryEnv:
                     r.heat_locked = False
                     r.radar_mark_x = 0.0  # §5.7.4: P preserved on respawn, x reset to 0
                     r.is_spinning = False
-                    r.waypoints = []
+                    self._reset_robot_nav_state(r, clear_damage_history=True)
                     if r.role == "sentry":
                         # Fresh post-respawn supply heal allowance so revived Sentry can recover to full HP
                         r.supply_heal_remaining = float(r.max_hp)
@@ -5841,6 +6082,7 @@ class RMUC2027SentryEnv:
                     # §5.7.3: Dart moving-target HP shock counts toward shooter team's total damage dealt
                     self.team_total_damage_dealt[shooter_team] += shock_dmg
                     r.last_damaged_time_s = self.match_time_s
+                    self._record_robot_damage_event(r, shock_dmg)
                     if r.hp <= 0.0:
                         r.alive = False
                         r.locked_target_id = None
@@ -6061,9 +6303,15 @@ class RMUC2027SentryEnv:
         self._update_heavy_robot_lifecycle("red", dt)
 
         # 1) Movement, posture timers, cooling, supply reload/heal
+        pre_move_pos: Dict[str, Tuple[float, float, float]] = {}
         for rid in self._robot_order:
             r = self.robots[rid]
             r.fire_block_reason = None
+            pre_move_pos[rid] = (float(r.x), float(r.y), float(r.z))
+            if r.body_drive_27 is not None and r.body_drive_27.passage_recovery_cooldown_s > 0.0:
+                r.body_drive_27.passage_recovery_cooldown_s = max(
+                    0.0, r.body_drive_27.passage_recovery_cooldown_s - dt
+                )
             if not r.alive:
                 r.vx = 0.0
                 r.vy = 0.0
@@ -6315,23 +6563,25 @@ class RMUC2027SentryEnv:
                         and r.role == "sentry"
                         and r.body_drive_27 is not None
                     ):
-                        # V12.9: Full `27sentry_ws` Sim2Real-verified 2D speed profile + passage staging +
-                        # 68.7ms transport delay & tau=[0.0999, 0.1937]s 4-omni velocity response!
+                        # V13: Full `27sentry_ws` Sim2Real-verified 2D speed profile + passage staging +
+                        # 68.7ms transport delay & tau=[0.0999, 0.1937]s 4-omni velocity response +
+                        # explicit pre-lock/in-tunnel/exit state machine & 4.0s arc-progress watchdog!
                         used_vec_inertia = True
                         drv27 = r.body_drive_27
                         p27 = self._sentry27_params
-                        in_pass_now = (
-                            cad_arena is not None
-                            and (r.y >= 6.20 or r.y <= -3.00)
-                            and cad_arena.is_in_tunnel(r.x, r.y)
-                        )
+                        in_pass_now = self._is_passage_point(r.x, r.y)
+                        final_in_tunnel = bool(r.waypoints and self._is_passage_point(*r.waypoints[-1]))
                         if in_pass_now and not drv27.was_in_passage:
                             # Passage entry yaw alignment & settle (`floor2_handoff.yaml`: 0.5s align + 0.12s settle)
                             drv27.passage_settle_rem_s = 0.35
+                        exited_passage = drv27.was_in_passage and (not in_pass_now)
                         drv27.was_in_passage = in_pass_now
-                        drv27.passage_committed = in_pass_now
+                        if exited_passage:
+                            drv27.clear_passage_lock(reason="exited_passage")
 
                         des_spd = target_speed
+                        arc_now = 0.0
+                        d_next_p: Optional[float] = None
                         if r.speed_profile_27 is not None and r.speed_profile_27.length_m > 0.15:
                             arc_now, _ = r.speed_profile_27.project_arc(r.x, r.y)
                             prof_v = r.speed_profile_27.speed_at(arc_now) * speed_mult
@@ -6339,10 +6589,49 @@ class RMUC2027SentryEnv:
                                 prof_v = max(prof_v, min(target_speed, max(0.25, math.sqrt(2.0 * p27.braking_accel_mps2 * dist))))
                             des_spd = min(des_spd, prof_v)
                             d_next_p = r.speed_profile_27.dist_to_next_passage(arc_now)
-                            if d_next_p is not None and d_next_p <= 0.70:
-                                drv27.passage_committed = True
                         elif len(r.waypoints) <= 1:
                             des_spd = min(des_spd, math.sqrt(2.0 * p27.braking_accel_mps2 * dist))
+
+                        can_lock_passage = (
+                            (not final_in_tunnel)
+                            and bool(r.waypoints)
+                            and drv27.passage_recovery_cooldown_s <= 0.0
+                        )
+                        if can_lock_passage and in_pass_now:
+                            if not drv27.passage_committed:
+                                drv27.passage_progress_arc_m = arc_now
+                                drv27.passage_no_progress_s = 0.0
+                            drv27.passage_committed = True
+                            drv27.passage_state = "in_tunnel"
+                            drv27.passage_lock_reason = "in_tunnel"
+                        elif can_lock_passage and (d_next_p is not None and d_next_p <= 0.70):
+                            if not drv27.passage_committed:
+                                drv27.passage_progress_arc_m = arc_now
+                                drv27.passage_no_progress_s = 0.0
+                            drv27.passage_committed = True
+                            drv27.passage_state = "pre_lock"
+                            drv27.passage_lock_reason = "pre_lock_0p7m"
+                        elif not in_pass_now:
+                            if drv27.passage_committed:
+                                drv27.clear_passage_lock(reason="outside_passage")
+
+                        # 4.0s arc-length no-progress watchdog: only genuine forward arc advancement resets timer
+                        if drv27.passage_committed:
+                            if arc_now > drv27.passage_progress_arc_m + 0.12:
+                                drv27.passage_progress_arc_m = arc_now
+                                drv27.passage_no_progress_s = 0.0
+                            else:
+                                drv27.passage_no_progress_s += dt
+                            if drv27.passage_no_progress_s >= 4.0:
+                                drv27.clear_passage_lock(state="recovery", reason="watchdog_4s_no_progress")
+                                drv27.passage_recovery_cooldown_s = 1.5
+                                r.waypoints = []
+                                r.speed_profile_27 = None
+                                r.navigation_replans += 1
+                                safe_exit = self._ensure_non_tunnel_final_target(
+                                    r.team, (r.x, r.y), _semantic_anchor(self.arena, "supply", r.team), self._nav_arena_for_robot(r)
+                                )
+                                self._plan_waypoints(r, safe_exit)
 
                         if drv27.passage_settle_rem_s > 0.0:
                             drv27.passage_settle_rem_s = max(0.0, drv27.passage_settle_rem_s - dt)
@@ -6505,8 +6794,20 @@ class RMUC2027SentryEnv:
                     if enable_lob and r.role == "hero_engineer" and cad_arena is not None and cad_arena.is_on_heavy_stairs(r.x, r.y):
                         r.z = min(0.40, r.z)
                 else:
-                    if len(r.waypoints) > 1:
+                    if len(r.waypoints) > 1 or (
+                        r.waypoints
+                        and (
+                            self.config.enable_sentry27_nav_model
+                            or math.hypot(r.target_xy[0] - r.x, r.target_xy[1] - r.y) <= stop_distance
+                        )
+                    ):
                         r.waypoints.pop(0)
+                    if not r.waypoints:
+                        r.speed_profile_27 = None
+                        if r.body_drive_27 is not None:
+                            r.body_drive_27.was_in_passage = self._is_passage_point(r.x, r.y)
+                            if r.body_drive_27.passage_committed:
+                                r.body_drive_27.clear_passage_lock(reason="endpoint_reached")
                     if (
                         self.config.enable_capability_profiles
                         and self.config.enable_v12_preheal_action
@@ -6538,31 +6839,11 @@ class RMUC2027SentryEnv:
 
             if cad_arena is not None:
                 self._recover_stalled_navigation(r, dt)
-                # Both ends count so the robot cannot fire on the step that leaves a tunnel.
-                in_tunnel = (r.y >= 6.20 or r.y <= -3.00) and cad_arena.is_in_tunnel(r.x, r.y)
-                leaving_tunnel = (
-                    (r.vx or r.vy)
-                    and (y_before >= 6.20 or y_before <= -3.00)
-                    and cad_arena.is_in_tunnel(x_before, y_before)
+                terrain_block = self._compute_terrain_fire_block_reason(
+                    r, x_before, y_before, z_before, cad_arena, ordinary_step_limit
                 )
-                if in_tunnel or leaving_tunnel:
-                    r.fire_block_reason = "tunnel"
-                # A continuous ramp can accumulate height within a single substep.
-                elif abs(r.z - z_before) > ordinary_step_limit and not cad_arena.can_move(
-                    (x_before, y_before), (r.x, r.y), max_step_m=ordinary_step_limit
-                ):
-                    r.fire_block_reason = "terrain_step"
-                # V12.5: Strictly forbid firing while physically crossing terrain (inclined ramps/slopes,
-                # 1/2/3-step stairs, tunnels, or bumpy road; flat Fortress/Highland tops remain combat-eligible).
-                elif self.config.forbid_firing_on_terrain_crossing and (
-                    cad_arena.is_on_inclined_slope(r.x, r.y)
-                    or cad_arena.is_on_one_step_stairs(r.x, r.y)
-                    or cad_arena.is_on_central_stairs(r.x, r.y)
-                    or cad_arena.is_on_heavy_stairs(r.x, r.y)
-                    or cad_arena.is_on_bumpy_road(r.x, r.y)
-                    or cad_arena.is_in_tunnel(r.x, r.y)
-                ):
-                    r.fire_block_reason = "terrain_crossing"
+                if terrain_block is not None and r.fire_block_reason is None:
+                    r.fire_block_reason = terrain_block
 
             if enable_terrain_leap:
                 self._update_terrain_leap_buffs(r, cad_arena, dt)
@@ -6671,9 +6952,27 @@ class RMUC2027SentryEnv:
             if (not enable_gold) and enable_lob and r.ammo < r.max_ammo and on_own_hg:
                 r.ammo = min(r.max_ammo, r.ammo + max(1, int(10 * dt)))
 
-        # 1b) V9 per-role inter-robot hard collision depenetration
+        # 1b) V9 per-role inter-robot hard collision depenetration + post-depenetration safety re-verification
         if self.config.enable_robot_collision:
+            post_move_pos = {rid: (float(self.robots[rid].x), float(self.robots[rid].y)) for rid in self._robot_order}
             self._resolve_robot_collisions()
+            if cad_arena is not None:
+                for rid in self._robot_order:
+                    r_p = self.robots[rid]
+                    if not r_p.alive:
+                        continue
+                    pmx, pmy = post_move_pos[rid]
+                    if abs(r_p.x - pmx) > 1e-6 or abs(r_p.y - pmy) > 1e-6:
+                        xb_p, yb_p, zb_p = pre_move_pos[rid]
+                        # Union of pre-move, post-move, and post-depenetration terrain firing bans
+                        post_dep_reason = self._compute_terrain_fire_block_reason(
+                            r_p, xb_p, yb_p, zb_p, cad_arena, ordinary_step_limit
+                        )
+                        if post_dep_reason is not None and r_p.fire_block_reason is None:
+                            r_p.fire_block_reason = post_dep_reason
+                        if self.is_in_restricted_zone(r_p.team, r_p.x, r_p.y):
+                            self.restricted_zone_violations += 1
+                            r_p.vx, r_p.vy = 0.0, 0.0
 
         # 2) Combat / firing using per-robot independent RNG streams
         for rid in self._robot_order:
@@ -6964,6 +7263,7 @@ class RMUC2027SentryEnv:
                     target.hp = max(0.0, target.hp - dmg)
                     self.team_total_damage_dealt[shooter.team] += applied_rob
                     target.last_damaged_time_s = self.match_time_s
+                    self._record_robot_damage_event(target, applied_rob)
                     if shooter.role == "standard":
                         self._grant_infantry_xp(shooter, 4.0 * dmg)
                     self.last_substep_hit_events.append(
@@ -7144,7 +7444,7 @@ class RMUC2027SentryEnv:
             return self._apply_safety_shield(team, *cand)
 
         # 5) Lead attacker pushes into legal outpost attack ring (3.2m from physical outpost tower) while enemy outpost stands
-        if is_lead_attacker and self.config.enable_outpost_attack and enemy_outpost_hp > 0.0:
+        if is_lead_attacker and self.config.enable_outpost_attack and self.is_enemy_outpost_active(team):
             ox, oy = _objective_physical_center(self.arena, "outpost", enemy_team)
             sign = 1.0 if team == "blue" else -1.0
             cand = _snap_to_navigable(self.arena, ox + sign * 3.1, oy + (0.4 if team == "blue" else -0.4))
@@ -7268,6 +7568,8 @@ class RMUC2027SentryEnv:
             prev_owner_dmg = self.outpost_owner.get(pos_name, target_side)
             atk_dmg = "red" if prev_owner_dmg == "blue" else "blue"
             self.team_total_damage_dealt[atk_dmg] += applied
+            self._step_outpost_dmg_to_enemy[atk_dmg] = self._step_outpost_dmg_to_enemy.get(atk_dmg, 0.0) + applied
+            self._outpost_last_dmg_t_by_owner[prev_owner_dmg] = float(self.match_time_s)
 
         if cur_hp > 0.0 and new_hp <= 0.0:
             # §5.6.1: Outpost armor permanently stops rotating upon first destruction
@@ -7559,6 +7861,7 @@ class RMUC2027SentryEnv:
                     applied = min(ally.hp, dmg)
                     ally.hp = max(0.0, ally.hp - dmg)
                     ally.last_damaged_time_s = t
+                    self._record_robot_damage_event(ally, applied, event_t=t)
                     self.friendly_fire_hits += 1
                     self.friendly_fire_damage += applied
                     self.last_substep_hit_events.append(
@@ -8123,9 +8426,13 @@ class RMUC2027SentryEnv:
             arr[pos_idx] = np.where(nonzero, np.clip(arr[pos_idx] + noise, -1.5, 1.5), 0.0)
 
         if self.config.enable_semantic_queue:
-            director = self.semantic_directors.get(team)
-            next_ctx = director.queue.next_context() if director is not None else None
-            sem_vec = encode_semantic_pair(self.current_semantic_context.get(team), next_ctx)
+            has_sem_comms = (not self.config.enable_comms_dropout) or self.team_has_radar_comms.get(team, True)
+            if not has_sem_comms:
+                sem_vec = np.zeros(SEMANTIC_PAIR_OBS_DIM, dtype=np.float32)
+            else:
+                director = self.semantic_directors.get(team)
+                next_ctx = director.queue.next_context() if director is not None else None
+                sem_vec = encode_semantic_pair(self.current_semantic_context.get(team), next_ctx)
             return np.concatenate([arr, sem_vec])
         return arr
 
@@ -8180,22 +8487,19 @@ class RMUC2027SentryEnv:
 
         local_adv = max(-1.0, min(1.0, float(local_allies + 1 - local_enemies) / 3.0))
         under_fire = (self.match_time_s - ego.last_damaged_time_s) <= 1.5
-        recent_heavy_dps = (team == "blue") and (self._v11_recent_ego_dmg_taken >= 45.0)
+        # Symmetric per-team 0.5s actual damage sum matching docs §2.2 slot 147
+        recent_heavy_dps = self._recent_robot_damage_sum(ego, 0.5) >= 45.0
         taking_focus_fire = 1.0 if (under_fire and (local_enemies >= 2 or recent_heavy_dps)) else 0.0
         hp_ratio = ego.hp / max(1.0, ego.max_hp)
         hp_crit = max(0.0, min(1.0, (0.45 - hp_ratio) / 0.45))
 
         sx, sy = _semantic_anchor(self.arena, "supply", team)
-        ox, oy = _semantic_anchor(self.arena, "outpost", team)
-        outpost_hp = self.blue_outpost_hp if team == "blue" else self.red_outpost_hp
-        outpost_heal_ok = (
-            outpost_hp > 0.0
-            and self._is_base_shielded(team)
-            and self.team_outpost_buff_disabled_s.get(team, 0.0) <= 0.0
-        )
         d_supply = math.hypot(ego.x - sx, ego.y - sy)
-        d_outpost = math.hypot(ego.x - ox, ego.y - oy)
-        nearest_heal_dist = min(d_supply, d_outpost) if outpost_heal_ok else d_supply
+        outpost_heal_sites = self._available_outpost_heal_sites(team)
+        outpost_heal_ok = bool(outpost_heal_sites)
+        nearest_heal_dist = min(
+            [d_supply] + [math.hypot(ego.x - ox, ego.y - oy) for ox, oy in outpost_heal_sites]
+        )
 
         atk_cum_s = float(ego.posture_time_s.get(SentryPosture.ATTACK, 0.0))
         atk_margin = max(0.0, min(1.0, (180.0 - atk_cum_s) / 180.0))
@@ -8263,22 +8567,7 @@ class RMUC2027SentryEnv:
             )
             else 0.0
         )
-        sx, sy = _semantic_anchor(self.arena, "supply", team)
-        ox, oy = _semantic_anchor(self.arena, "outpost", team)
-        outpost_hp = self.blue_outpost_hp if team == "blue" else self.red_outpost_hp
-        outpost_ok = (
-            outpost_hp > 0.0
-            and self._is_base_shielded(team)
-            and self.team_outpost_buff_disabled_s.get(team, 0.0) <= 0.0
-        )
-        in_free = (
-            1.0
-            if (
-                math.hypot(ego.x - sx, ego.y - sy) <= 2.4
-                or (outpost_ok and math.hypot(ego.x - ox, ego.y - oy) <= 2.2)
-            )
-            else 0.0
-        )
+        in_free = 1.0 if self._is_in_free_heal_zone(ego) else 0.0
         preheal4 = np.asarray([ooc_prog, rh_eta_norm, can_afford, in_free], dtype=np.float32)
         if sem32 is not None:
             return np.concatenate([base156, preheal4, sem32])
