@@ -1,0 +1,210 @@
+{
+  "ts_path": "outputs/v13_3_ballistics/sentry_policy_2027_v13_3_imca_openings.ts.pt",
+  "ts_sha256": "c4a4c67b568b5792433ba4cc58d73252ea3f1545aee2ba641a2825bd0c144fb9",
+  "ts_max_diff": 0.0,
+  "five_openings_seed2095": {
+    "central_control": {
+      "step0": {
+        "goal_id": 0,
+        "posture_id": 2,
+        "offset": [
+          0.532,
+          0.576
+        ],
+        "expected_goal_id": 0
+      },
+      "snaps": {
+        "12": [
+          2.4,
+          6.1,
+          0
+        ],
+        "20": [
+          2.8,
+          3.36,
+          0
+        ],
+        "30": [
+          2.8,
+          3.36,
+          0
+        ],
+        "42": [
+          2.8,
+          3.36,
+          0
+        ]
+      },
+      "min_x_45s": 2.36,
+      "red_outpost_hp_45s": 525.0,
+      "blue_sentry_hp_45s": 260.0
+    },
+    "rush_outpost": {
+      "step0": {
+        "goal_id": 2,
+        "posture_id": 1,
+        "offset": [
+          -0.028,
+          0.019
+        ],
+        "expected_goal_id": 2
+      },
+      "snaps": {
+        "12": [
+          2.52,
+          -2.97,
+          2
+        ],
+        "20": [
+          1.5,
+          -4.41,
+          2
+        ],
+        "30": [
+          -4.69,
+          -4.29,
+          2
+        ]
+      },
+      "min_x_45s": -5.79,
+      "red_outpost_hp_45s": 485.0,
+      "blue_sentry_hp_45s": 400.0
+    },
+    "defend_counter": {
+      "step0": {
+        "goal_id": 6,
+        "posture_id": 1,
+        "offset": [
+          0.453,
+          0.563
+        ],
+        "expected_goal_id": 6
+      },
+      "snaps": {
+        "12": [
+          4.29,
+          5.8,
+          6
+        ],
+        "20": [
+          4.49,
+          6.07,
+          6
+        ],
+        "30": [
+          4.5,
+          6.08,
+          6
+        ],
+        "42": [
+          4.53,
+          6.08,
+          6
+        ]
+      },
+      "min_x_45s": 4.23,
+      "red_outpost_hp_45s": 555.0,
+      "blue_sentry_hp_45s": 400.0
+    },
+    "anti_heavy": {
+      "step0": {
+        "goal_id": 2,
+        "posture_id": 2,
+        "offset": [
+          0.097,
+          0.166
+        ],
+        "expected_goal_id": 2
+      },
+      "snaps": {
+        "12": [
+          1.5,
+          -4.41,
+          2
+        ],
+        "20": [
+          -4.59,
+          -4.33,
+          2
+        ],
+        "30": [
+          -5.44,
+          -1.61,
+          5
+        ]
+      },
+      "min_x_45s": -5.44,
+      "red_outpost_hp_45s": 500.0,
+      "blue_sentry_hp_45s": 96.0
+    },
+    "blitz_base": {
+      "step0": {
+        "goal_id": 2,
+        "posture_id": 1,
+        "offset": [
+          -0.025,
+          0.015
+        ],
+        "expected_goal_id": 2
+      },
+      "snaps": {
+        "12": [
+          1.71,
+          7.9,
+          2
+        ],
+        "20": [
+          0.38,
+          6.41,
+          2
+        ],
+        "30": [
+          -2.44,
+          7.13,
+          2
+        ]
+      },
+      "min_x_45s": -6.14,
+      "red_outpost_hp_45s": 395.0,
+      "blue_sentry_hp_45s": 45.8
+    }
+  },
+  "eval_24ep": {
+    "eval_eps": 25,
+    "scr_wr": 0.9,
+    "v11_wr": 0.8,
+    "peer_wr": 1.0,
+    "nocomms_wr": 0.8,
+    "avg_acc": 0.4159,
+    "ctrl_diff": 102.32,
+    "goal_ent": 1.309,
+    "goals_active": 5,
+    "goal_shares": [
+      0.291,
+      0.0,
+      0.45,
+      0.11,
+      0.0,
+      0.127,
+      0.022,
+      0.0
+    ],
+    "posture_shares": [
+      0.279,
+      0.167,
+      0.554
+    ],
+    "deaths_per_ep": 1.16,
+    "lowhp_safe_rate": 0.876,
+    "opening_invade_rate": 0.4,
+    "cross_mid_rate": 0.241,
+    "rear_camp_rate": 0.525,
+    "home_camp_rate": 0.111,
+    "preheal_per_ep": 1.36,
+    "preheal_clutch": 9,
+    "preheal_eff_hp": 188.7,
+    "steep_viol": 0,
+    "viol": 0,
+    "score": 107.37
+  }
+}

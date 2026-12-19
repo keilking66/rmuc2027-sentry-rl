@@ -2701,7 +2701,17 @@ class RMUC2027SentryEnv:
             if abs(r.x - cx) <= 1.0 and (y_lo - 0.5 <= r.y <= y_hi + 0.5):
                 for my in (y_app_lo, y_app_hi):
                     if _arena_is_passable(nav_a, cx, my) and not self.is_in_restricted_zone(r.team, cx, my):
-                        candidates.append((math.hypot(cx - r.x, my - r.y), (float(cx), float(my))))
+                        y_min_seg = min(r.y, my) - 0.25
+                        y_max_seg = max(r.y, my) + 0.25
+                        mouth_blocked = any(
+                            oid != r.robot_id
+                            and (o.alive or self.config.dead_robots_remain_solid_obstacles)
+                            and abs(o.x - cx) <= 0.55
+                            and (y_min_seg <= o.y <= y_max_seg)
+                            for oid, o in self.robots.items()
+                        )
+                        dist_pen = 50.0 if mouth_blocked else 0.0
+                        candidates.append((math.hypot(cx - r.x, my - r.y) + dist_pen, (float(cx), float(my))))
         for r_m in (0.9, 1.4, 2.0, 2.6, 3.2):
             for ang_idx in range(16):
                 ang = (2.0 * math.pi * ang_idx) / 16.0
@@ -3037,8 +3047,37 @@ class RMUC2027SentryEnv:
                         robot.target_xy = exit_pt
                         robot.planned_goal_xy = exit_pt
                 else:
-                    robot.target_xy = (robot.x, robot.y)
-                    robot.planned_goal_xy = (robot.x, robot.y)
+                    fx_own, fy_own = _semantic_anchor(self.arena, "fortress", robot.team)
+                    if robot.role == "standard" and math.hypot(robot.x - fx_own, robot.y - fy_own) <= 2.6:
+                        # Never park an infantry on top of its own Fortress while waiting for a corpse to respawn
+                        fallback_pt = _semantic_anchor(self.arena, "central_highland", robot.team)
+                        route_fb = nav_arena.astar_path(
+                            p0,
+                            _snap_to_navigable(nav_arena, *fallback_pt),
+                            max_step_m=limit,
+                            heuristic_weight=1.5,
+                            blocked_disks=corpse_disks,
+                        )
+                        if not route_fb:
+                            fallback_pt = _semantic_anchor(self.arena, "supply", robot.team)
+                            route_fb = nav_arena.astar_path(
+                                p0,
+                                _snap_to_navigable(nav_arena, *fallback_pt),
+                                max_step_m=limit,
+                                heuristic_weight=1.5,
+                                blocked_disks=corpse_disks,
+                            )
+                        if route_fb:
+                            route = route_fb
+                            goal = fallback_pt
+                            robot.target_xy = fallback_pt
+                            robot.planned_goal_xy = fallback_pt
+                        else:
+                            robot.target_xy = (robot.x, robot.y)
+                            robot.planned_goal_xy = (robot.x, robot.y)
+                    else:
+                        robot.target_xy = (robot.x, robot.y)
+                        robot.planned_goal_xy = (robot.x, robot.y)
         else:
             p0 = _snap_to_navigable(nav_arena, *start_pt)
             p1 = _snap_to_navigable(nav_arena, goal[0], goal[1])
@@ -3653,9 +3692,14 @@ class RMUC2027SentryEnv:
             # Onboard safety state machine: a weakened or newly respawned sentry returns to
             # own Supply to clear weakened and heal to sentry_respawn_heal_target_ratio (>=90% in V9)
             # before resuming tactical actions. Uses MOVE en route and DEFENSE while healing in Supply.
-            if sentry.body_drive_27 is not None and sentry.body_drive_27.passage_committed:
-                sentry.body_drive_27.clear_passage_lock(reason="weakened_takeover")
             sx, sy = _semantic_anchor(self.arena, "supply", team)
+            already_to_supply = math.hypot(sentry.planned_goal_xy[0] - sx, sentry.planned_goal_xy[1] - sy) <= 0.6
+            if (
+                sentry.body_drive_27 is not None
+                and sentry.body_drive_27.passage_committed
+                and not already_to_supply
+            ):
+                sentry.body_drive_27.clear_passage_lock(reason="weakened_takeover")
             if (not sentry.weakened) and math.hypot(sentry.x - sx, sentry.y - sy) <= SUPPLY_HEAL_RADIUS_M:
                 self.set_sentry_posture(team, SentryPosture.DEFENSE)
             else:
@@ -3665,9 +3709,14 @@ class RMUC2027SentryEnv:
         # V12.9 Onboard empty-ammo reload gate: when 17mm ammo is completely exhausted (ammo <= 0),
         # force immediate return to own Supply/reload pad (prevents standing idle with 0 ammo!).
         if self.config.enable_sentry27_nav_model and sentry.ammo <= 0:
-            if sentry.body_drive_27 is not None and sentry.body_drive_27.passage_committed:
-                sentry.body_drive_27.clear_passage_lock(reason="empty_ammo_takeover")
             sx, sy = _semantic_anchor(self.arena, "supply", team)
+            already_to_supply = math.hypot(sentry.planned_goal_xy[0] - sx, sentry.planned_goal_xy[1] - sy) <= 0.6
+            if (
+                sentry.body_drive_27 is not None
+                and sentry.body_drive_27.passage_committed
+                and not already_to_supply
+            ):
+                sentry.body_drive_27.clear_passage_lock(reason="empty_ammo_takeover")
             if math.hypot(sentry.x - sx, sentry.y - sy) <= SUPPLY_HEAL_RADIUS_M:
                 self.set_sentry_posture(team, SentryPosture.DEFENSE)
             else:

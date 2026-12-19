@@ -723,8 +723,10 @@ class SquadNPCController:
             # Pull cautiously toward own side / safe cover or hold if already safely back
             own_bx = lm_team["base"][0]
             chx = lm_team["central_highland"][0]
+            own_fx, own_fy = lm_team["fortress"]
             on_own_half = (r.x - chx) * (own_bx - chx) > 1.5
-            if on_own_half and hp_ratio >= 0.70:
+            away_from_own_fort = math.hypot(r.x - own_fx, r.y - own_fy) > 2.5
+            if on_own_half and hp_ratio >= 0.70 and away_from_own_fort:
                 target = self._safe_point(env, r.x, r.y)
             elif env.position_owner.get(f"{self.team}_outpost_pos") == self.team:
                 target = self._safe_point(env, *lm_team["outpost"])
