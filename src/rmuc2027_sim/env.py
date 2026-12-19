@@ -14,9 +14,11 @@ import weakref
 import numpy as np
 
 from .capability_profile import (
+    AlignedPhysicsSpec,
     CapabilityPriorConfig,
     MatchCapabilityProfile,
     SENTRY_AUTO_SPEC,
+    aligned_robot_physics_spec,
     estimate_speed_from_power_w,
     infantry_stats_for_level,
     level_from_xp,
@@ -488,8 +490,13 @@ class MatchConfig:
     # V9 per-role inter-robot hard collision volumes (tangential slide + mass-weighted depenetration)
     enable_robot_collision: bool = False
     heavy_collision_radius_m: float = 0.36
+    heavy_uninstalled_collision_radius_m: float = 0.32
     sentry_collision_radius_m: float = 0.28
     infantry_collision_radius_m: float = 0.28
+    # V13 independent switches (keep physics, chase semantics, and active-push shaping separable for ablation)
+    enable_v13_aligned_physics: bool = False
+    enable_v13_tactical_chase: bool = False
+    enable_v13_active_push_reward: bool = False
     # Optional explicit time overrides (primarily for fast unit tests)
     mining_end_s: Optional[float] = None
     mounting_barrel_end_s: Optional[float] = None
@@ -838,6 +845,17 @@ class MatchConfig:
         v12_defaults.update(overrides)
         return cls.v11_imca_tactical(**v12_defaults)
 
+    @classmethod
+    def v13_imca_aligned(cls, **overrides: Any) -> "MatchConfig":
+        """Factory for V13 IMCA: Commit A fixes + RMUL/RMUC aligned physics + toggleable chase & active push."""
+        v13_defaults: Dict[str, Any] = dict(
+            enable_v13_aligned_physics=True,
+            enable_v13_tactical_chase=True,
+            enable_v13_active_push_reward=True,
+        )
+        v13_defaults.update(overrides)
+        return cls.v12_imca_preheal(**v13_defaults)
+
 
 @dataclass
 class RobotState:
@@ -980,6 +998,7 @@ class RobotState:
     level: int = 1
     xp: float = 0.0
     chassis_power_w: float = 60.0
+    mass_kg: float = 18.0
     respawn_power_boost_s: float = 0.0
     terrain_xp_claimed: set[str] = field(default_factory=set)
     # §5.1.1 / §5.4.2: 42mm firing & death timestamps for 42mm damage shielding
@@ -1894,7 +1913,12 @@ class RMUC2027SentryEnv:
                         rob.max_hp = st_lv1["max_hp"]
                         rob.hp = st_lv1["max_hp"]
                         rob.chassis_power_w = st_lv1["chassis_power_w"]
-                        rob.speed_mps = st_lv1["speed_mps"]
+                        if self.config.enable_v13_aligned_physics:
+                            spec = aligned_robot_physics_spec("standard", rob.chassis_power_w)
+                            rob.speed_mps = spec.nominal_speed_mps
+                            rob.mass_kg = spec.mass_kg
+                        else:
+                            rob.speed_mps = st_lv1["speed_mps"]
                         rob.max_heat = st_lv1["max_heat"]
                         rob.cooling_per_s = st_lv1["cooling_per_s"]
                     elif rob.role == "sentry":
@@ -1902,6 +1926,7 @@ class RMUC2027SentryEnv:
                         rob.max_hp = s_hp
                         rob.hp = s_hp
                         rob.chassis_power_w = s_pow
+                        rob.mass_kg = 22.0
                         if self.config.enable_sentry27_nav_model:
                             rob.body_drive_27 = BodyDriveState27()
                             rob.route_switch_27 = RouteSwitchMemory27(
@@ -1929,7 +1954,16 @@ class RMUC2027SentryEnv:
                         rob.cooling_per_s = s_cool
                     elif rob.role == "hero_engineer":
                         rob.chassis_power_w = 50.0
-                        rob.speed_mps = estimate_speed_from_power_w("hero_engineer", 50.0)
+                        if self.config.enable_v13_aligned_physics:
+                            spec_he = aligned_robot_physics_spec(
+                                "hero_engineer",
+                                50.0,
+                                barrel_installed=(rob.phase == HeroEngineerPhase.COMBAT),
+                            )
+                            rob.speed_mps = spec_he.nominal_speed_mps
+                            rob.mass_kg = spec_he.mass_kg
+                        else:
+                            rob.speed_mps = estimate_speed_from_power_w("hero_engineer", 50.0)
 
         self._last_spotted_enemies = self._currently_spotted_enemies("blue")
         self._prev_ego_offset: Tuple[float, float] = (0.0, 0.0)
@@ -3009,10 +3043,45 @@ class RMUC2027SentryEnv:
                 sign_t = 1.0 if team == "blue" else -1.0
                 enemy_outpost_dead = self.is_enemy_outpost_neutralized(team)
                 ally_deep_push = any((sign_t * a_r.x) < -3.5 for a_r in ally_infs)
+                enemy_alive_cnt = sum(
+                    1 for er in self.robots.values() if er.team == other and er.alive
+                )
                 enemy_base_pushable = (
                     (bool(self.base_armor_open.get(other, False)) and not self._is_base_shielded(other))
                     or (enemy_outpost_dead and ally_deep_push and self.match_time_s >= 150.0)
+                    or (
+                        self.config.enable_v13_tactical_chase
+                        and enemy_outpost_dead
+                        and enemy_alive_cnt <= 1
+                        and self.match_time_s >= 150.0
+                    )
                 )
+                # V13 optional chase target: visible low-HP enemy on legal flat floor (never reads hidden truth)
+                chase_target_xy: Optional[Tuple[float, float]] = None
+                if self.config.enable_v13_tactical_chase and self.match_time_s > 35.0:
+                    best_chase_d = 9.0
+                    nav_chase = self._nav_arena_for_robot(own_sentry)
+                    for er in self.robots.values():
+                        if er.team != other:
+                            continue
+                        if not (self._is_enemy_pos_known(team, er) and self._is_enemy_detail_known(team, er)):
+                            continue
+                        if (er.hp / max(1.0, er.max_hp)) >= 0.45:
+                            continue
+                        d_er = math.hypot(er.x - own_sentry.x, er.y - own_sentry.y)
+                        if d_er > best_chase_d:
+                            continue
+                        if self.is_in_restricted_zone(team, er.x, er.y) or self._is_passage_point(er.x, er.y):
+                            continue
+                        if (
+                            team == "blue"
+                            and self.config.sentry_block_steep_ramps_ge_20deg
+                            and self.arena.is_on_steep_ramp_ge_20deg(er.x, er.y)
+                        ):
+                            continue
+                        if _arena_is_passable(nav_chase, er.x, er.y):
+                            best_chase_d = d_er
+                            chase_target_xy = (float(er.x), float(er.y))
                 if (
                     enemy_he_lobbing
                     and (not self.is_in_restricted_zone(team, enemy_he.x, enemy_he.y))
@@ -3034,6 +3103,8 @@ class RMUC2027SentryEnv:
                         raw = (8.80, 2.0 * cy - 3.20) if avg_ally_y <= cy else (9.00, 2.0 * cy - 0.05)
                 elif self.match_time_s <= 35.0:
                     raw = invade_pt
+                elif chase_target_xy is not None:
+                    raw = chase_target_xy
                 elif (
                     can_locate_enemy_he
                     and (not self.is_in_restricted_zone(team, enemy_he.x, enemy_he.y))
@@ -3759,6 +3830,15 @@ class RMUC2027SentryEnv:
                     # for > 6.0s regardless of HP/ammo (eliminates 24s tunnel-choke & empty-ammo stalls).
                     if self.config.enable_sentry27_nav_model and (not ego.weakened) and (not ego.needs_supply_heal):
                         in_central_zone = (-3.8 <= ego.x <= 3.8 and -2.5 <= ego.y <= 3.6)
+                        central_secure_idle = (
+                            self.config.enable_v13_active_push_reward
+                            and in_central_zone
+                            and self.central_buff_owner == 1
+                            and (not blue_outpost_under_attack)
+                            and (not enemy_near_own_base)
+                            and hp_frac_end >= 0.60
+                            and ego.ammo >= 80
+                        )
                         if ego.universal_idle_anchor_xy is None:
                             ego.universal_idle_anchor_xy = (ego.x, ego.y)
                         moved_idle = math.hypot(
@@ -3769,15 +3849,16 @@ class RMUC2027SentryEnv:
                             moved_idle
                             or self._step_ego_direct_dmg > 0.0
                             or in_supply_heal_zone
-                            or in_central_zone
+                            or (in_central_zone and not central_secure_idle)
                             or self.match_time_s < 8.0
                         ):
                             ego.universal_idle_anchor_xy = (ego.x, ego.y)
                             ego.universal_idle_s = 0.0
                         else:
                             ego.universal_idle_s += step_elapsed_s
-                            if ego.universal_idle_s > 6.0:
-                                reward -= 0.22
+                            idle_lim = 12.0 if central_secure_idle else 6.0
+                            if ego.universal_idle_s > idle_lim:
+                                reward -= 0.08 if central_secure_idle else 0.22
 
                     # V12.2 Anti-Permanent-DEFENSE-Turtle:
                     # Penalize sitting in DEFENSE posture (1/3 cooling!) when healthy (>=55% HP), not under
@@ -3849,6 +3930,26 @@ class RMUC2027SentryEnv:
                                 reward += 0.06
                     else:
                         self._v11_rear_camp_s = 0.0
+                    # V13 independent active-push shaping: when enemy is decimated (<=1 alive) or ally infantry
+                    # are pushing deep into enemy half after enemy outpost neutralization, reward healthy sentry joining push
+                    if (
+                        self.config.enable_v13_active_push_reward
+                        and self.is_enemy_outpost_neutralized("blue")
+                        and hp_frac_end >= 0.55
+                        and ego.ammo >= 80
+                    ):
+                        ally_inf_deep = any(
+                            self.robots[rk].alive and self.robots[rk].x < -3.5
+                            for rk in ("blue_standard", "blue_standard_2")
+                            if rk in self.robots
+                        )
+                        if red_alive_cnt <= 1 or ally_inf_deep:
+                            if ego.x <= -5.0:
+                                reward += 0.14
+                            elif ego.x <= -2.0:
+                                reward += 0.08
+                            elif ego.x > 1.5 and self._step_ego_direct_dmg <= 0.0:
+                                reward -= 0.08
                     # Compute nearest safe free-heal point (own outpost if alive/shielded/buff-on & ammo>=60 else supply)
                     outpost_ok = (
                         self.blue_outpost_hp > 0.0
@@ -4378,22 +4479,35 @@ class RMUC2027SentryEnv:
         elif he.phase == HeroEngineerPhase.MOUNTING_BARREL:
             if self.config.mounting_barrel_end_s is not None:
                 if self.match_time_s >= self.config.mounting_barrel_end_s:
-                    he.phase = HeroEngineerPhase.COMBAT
-                    self._reset_robot_nav_state(he)
-                    if he.max_hp < 600.0:
-                        he.hp += 600.0 - he.max_hp
-                        he.max_hp = 600.0
+                    self._finalize_heavy_barrel_mount(he)
             else:
                 wx, wy = _semantic_anchor(self.arena, "workbench", team)
                 mount_r = 1.2 if self.config.heavy_single_trip_assembly else 2.5
                 if math.hypot(he.x - wx, he.y - wy) < mount_r:
                     he.mounting_progress_s += dt
                     if he.mounting_progress_s >= self.config.heavy_mount_duration_s:
-                        he.phase = HeroEngineerPhase.COMBAT
-                        self._reset_robot_nav_state(he)
-                        if he.max_hp < 600.0:
-                            he.hp += 600.0 - he.max_hp
-                            he.max_hp = 600.0
+                        self._finalize_heavy_barrel_mount(he)
+
+    def _finalize_heavy_barrel_mount(self, he: RobotState) -> None:
+        """Transition Heavy from MOUNTING_BARREL -> COMBAT, updating aligned physics, terrain legality & depenetration."""
+        he.phase = HeroEngineerPhase.COMBAT
+        self._reset_robot_nav_state(he)
+        if he.max_hp < 600.0:
+            he.hp += 600.0 - he.max_hp
+            he.max_hp = 600.0
+        if self.config.enable_v13_aligned_physics:
+            spec_he = aligned_robot_physics_spec("hero_engineer", he.chassis_power_w, barrel_installed=True)
+            he.speed_mps = spec_he.nominal_speed_mps
+            he.mass_kg = spec_he.mass_kg
+            # Verify current cell remains legal under post-barrel terrain mode & resolve 0.32->0.36m overlap
+            nav_after = self._nav_arena_for_robot(he)
+            if not _arena_is_passable(nav_after, he.x, he.y) or self.is_in_restricted_zone(he.team, he.x, he.y):
+                sx_n, sy_n = _snap_to_navigable(nav_after, he.x, he.y)
+                sx_n, sy_n = self._apply_safety_shield(he.team, sx_n, sy_n)
+                he.x, he.y = float(sx_n), float(sy_n)
+                he.z = _arena_elevation(self.arena, he.x, he.y)
+            if self.config.enable_robot_collision:
+                self._resolve_robot_collisions()
 
     def _sentry_posture_modifiers(self, sentry: RobotState) -> Tuple[float, float, float, float]:
         """Return (speed_mult, cooling_mult, damage_taken_mult, shot_heat_mult) for sentry."""
@@ -5783,7 +5897,11 @@ class RMUC2027SentryEnv:
             if robot.alive and robot.max_hp > old_max_hp:
                 robot.hp = min(robot.max_hp, robot.hp + (robot.max_hp - old_max_hp))
             robot.chassis_power_w = st["chassis_power_w"]
-            robot.speed_mps = st["speed_mps"]
+            robot.speed_mps = (
+                aligned_robot_physics_spec("standard", robot.chassis_power_w).nominal_speed_mps
+                if self.config.enable_v13_aligned_physics
+                else st["speed_mps"]
+            )
             robot.max_heat = st["max_heat"]
             robot.cooling_per_s = st["cooling_per_s"]
 
@@ -6127,16 +6245,33 @@ class RMUC2027SentryEnv:
                 elif self.team_darts_remaining.get(sched["shooter"], 0) > 0:
                     self.team_darts_remaining[sched["shooter"]] -= 1
 
-    def _robot_collision_radius(self, role: str) -> float:
-        if role == "hero_engineer":
-            return float(self.config.heavy_collision_radius_m)
+    def _robot_collision_radius(self, role_or_robot: Union[str, RobotState]) -> float:
+        if isinstance(role_or_robot, RobotState):
+            role = role_or_robot.role
+            if role == "hero_engineer":
+                if self.config.enable_v13_aligned_physics and role_or_robot.phase != HeroEngineerPhase.COMBAT:
+                    return float(self.config.heavy_uninstalled_collision_radius_m)
+                return float(self.config.heavy_collision_radius_m)
+        else:
+            role = str(role_or_robot)
+            if role == "hero_engineer":
+                return float(self.config.heavy_collision_radius_m)
         if role == "sentry":
             return float(self.config.sentry_collision_radius_m)
         return float(self.config.infantry_collision_radius_m)
 
-    def _robot_collision_mass(self, role: str) -> float:
-        if role == "hero_engineer":
-            return 2.5
+    def _robot_collision_mass(self, role_or_robot: Union[str, RobotState]) -> float:
+        """Collision depenetration weight (explicitly separate from physical `mass_kg`)."""
+        if isinstance(role_or_robot, RobotState):
+            role = role_or_robot.role
+            if role == "hero_engineer":
+                if self.config.enable_v13_aligned_physics and role_or_robot.phase != HeroEngineerPhase.COMBAT:
+                    return 2.0
+                return 2.5
+        else:
+            role = str(role_or_robot)
+            if role == "hero_engineer":
+                return 2.5
         if role == "sentry":
             return 1.2
         return 1.0
@@ -6145,7 +6280,7 @@ class RMUC2027SentryEnv:
         self, r: RobotState, nx: float, ny: float
     ) -> Tuple[float, float]:
         """Prevent inter-robot penetration by projecting out inward normal velocity (smooth tangential slide)."""
-        r_rad = self._robot_collision_radius(r.role)
+        r_rad = self._robot_collision_radius(r)
         mx = nx - r.x
         my = ny - r.y
         step_len = math.hypot(mx, my)
@@ -6157,7 +6292,7 @@ class RMUC2027SentryEnv:
             o = self.robots[other_id]
             if not o.alive:
                 continue
-            min_d = r_rad + self._robot_collision_radius(o.role)
+            min_d = r_rad + self._robot_collision_radius(o)
             cand_dx = (r.x + mx) - o.x
             cand_dy = (r.y + my) - o.y
             cand_d = math.hypot(cand_dx, cand_dy)
@@ -6208,12 +6343,12 @@ class RMUC2027SentryEnv:
             any_overlap = False
             for i in range(n):
                 ra = self.robots[alive_ids[i]]
-                rad_a = self._robot_collision_radius(ra.role)
-                inv_ma = 1.0 / self._robot_collision_mass(ra.role)
+                rad_a = self._robot_collision_radius(ra)
+                inv_ma = 1.0 / self._robot_collision_mass(ra)
                 step_a = self._step_limit(ra)
                 for j in range(i + 1, n):
                     rb = self.robots[alive_ids[j]]
-                    min_d = rad_a + self._robot_collision_radius(rb.role)
+                    min_d = rad_a + self._robot_collision_radius(rb)
                     dx = ra.x - rb.x
                     dy = ra.y - rb.y
                     dist = math.hypot(dx, dy)
@@ -6225,7 +6360,7 @@ class RMUC2027SentryEnv:
                         ux, uy = dx / dist, dy / dist
                     else:
                         ux, uy = 1.0, 0.0
-                    inv_mb = 1.0 / self._robot_collision_mass(rb.role)
+                    inv_mb = 1.0 / self._robot_collision_mass(rb)
                     inv_sum = inv_ma + inv_mb
                     # Freeze mounting heavy at workbench AND actively assembling heavy at central core
                     # (prevents teammates/enemies from nudging the invulnerable assembling heavy off its pad)
@@ -6691,6 +6826,42 @@ class RMUC2027SentryEnv:
                         step_dist = min(dist, eff_speed * dt)
                         nx = r.x + ux * step_dist
                         ny = r.y + uy * step_dist
+                    elif self.config.enable_v13_aligned_physics and r.role in ("standard", "hero_engineer"):
+                        # V13 RMUL/RMUC aligned 2D vector accel/brake inertia for Infantry (1.85/1.50) and
+                        # Heavy uninstalled (1.25/1.20) / installed (1.00/1.05).
+                        used_vec_inertia = True
+                        spec_m = aligned_robot_physics_spec(
+                            r.role,
+                            r.chassis_power_w,
+                            barrel_installed=(r.phase == HeroEngineerPhase.COMBAT),
+                        )
+                        des_spd = (
+                            min(target_speed, math.sqrt(2.0 * spec_m.braking_accel_mps2 * dist))
+                            if len(r.waypoints) <= 1
+                            else target_speed
+                        )
+                        v_des_x = ux * des_spd
+                        v_des_y = uy * des_spd
+                        dvx = v_des_x - r.vx
+                        dvy = v_des_y - r.vy
+                        dv_norm = math.hypot(dvx, dvy)
+                        cur_spd_v = math.hypot(r.vx, r.vy)
+                        is_braking = (v_des_x * r.vx + v_des_y * r.vy < 0.0) or (des_spd < cur_spd_v - 1e-3)
+                        a_eff = spec_m.braking_accel_mps2 if is_braking else spec_m.max_accel_mps2
+                        max_dv = a_eff * dt
+                        if dv_norm > max_dv and dv_norm > 1e-9:
+                            vx_cmd = r.vx + dvx * (max_dv / dv_norm)
+                            vy_cmd = r.vy + dvy * (max_dv / dv_norm)
+                        else:
+                            vx_cmd, vy_cmd = v_des_x, v_des_y
+                        cmd_spd = math.hypot(vx_cmd, vy_cmd)
+                        max_allow_spd = max(target_speed, cur_spd_v - spec_m.braking_accel_mps2 * dt)
+                        if cmd_spd > max_allow_spd and cmd_spd > 1e-9:
+                            vx_cmd *= max_allow_spd / cmd_spd
+                            vy_cmd *= max_allow_spd / cmd_spd
+                        nx = r.x + vx_cmd * dt
+                        ny = r.y + vy_cmd * dt
+                        step_dist = math.hypot(nx - r.x, ny - r.y)
                     elif self.config.enable_strict_stair_physics:
                         # Realistic RMUC chassis acceleration (~8.5 m/s^2) so standstill robots still need run-up to climb stairs
                         cur_speed = math.hypot(r.vx, r.vy)
@@ -7655,14 +7826,26 @@ class RMUC2027SentryEnv:
         if self.config.enable_capability_profiles and shooter is not None and target is not None:
             if target.is_spinning:
                 prob *= float(shooter.anti_spin_hit_mult)
-                if self.config.enable_v12_preheal_action and target.role == "hero_engineer":
+                if (
+                    self.config.enable_v12_preheal_action
+                    and (not self.config.enable_v13_aligned_physics)
+                    and target.role == "hero_engineer"
+                ):
                     # V12.8 P1b: Even when a non-IMCA Heavy spins, its bulky 50W chassis spins slowly
                     prob *= 1.25
             else:
                 prior = self.config.capability_prior if self.config.capability_prior is not None else CapabilityPriorConfig()
                 boost = prior.non_spin_close_hit_boost if distance_m <= 3.0 else prior.non_spin_far_hit_boost
                 prob *= float(boost) * float(shooter.non_spin_hit_mult)
-            if self.config.enable_v12_preheal_action and target.role == "hero_engineer":
+            if self.config.enable_v13_aligned_physics and target.role == "hero_engineer":
+                # V13 RMUL/RMUC aligned Heavy target hit bonus (1.28 installed / 1.15 uninstalled)
+                spec_ht = aligned_robot_physics_spec(
+                    "hero_engineer",
+                    target.chassis_power_w,
+                    barrel_installed=(target.phase == HeroEngineerPhase.COMBAT),
+                )
+                prob *= float(spec_ht.target_hit_bonus)
+            elif self.config.enable_v12_preheal_action and target.role == "hero_engineer":
                 # V12.8 P1b: Bulky 50W dual-arm + 42mm Heavy has large silhouette & sluggish mobility -> easier to hit
                 prob *= 1.30
 

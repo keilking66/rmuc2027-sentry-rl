@@ -184,6 +184,75 @@ def infantry_stats_for_level(
     }
 
 
+@dataclass(frozen=True)
+class AlignedPhysicsSpec:
+    """RMUL/RMUC 2027 aligned per-role physical specification (separate mass_kg vs collision_mass_weight)."""
+
+    collision_radius_m: float
+    mass_kg: float
+    collision_mass_weight: float
+    nominal_speed_mps: float
+    max_accel_mps2: float
+    braking_accel_mps2: float
+    max_spin_rad_s: float
+    target_hit_bonus: float = 1.0
+
+
+def aligned_robot_physics_spec(
+    role: str,
+    power_w: float,
+    *,
+    barrel_installed: bool = True,
+) -> AlignedPhysicsSpec:
+    """Return RMUL/RMUC 2027 aligned physical properties (pending real-vehicle calibration for non-sentry)."""
+    if role == "hero_engineer":
+        if barrel_installed:
+            return AlignedPhysicsSpec(
+                collision_radius_m=0.36,
+                mass_kg=30.0,
+                collision_mass_weight=2.5,
+                nominal_speed_mps=1.15,
+                max_accel_mps2=1.00,
+                braking_accel_mps2=1.05,
+                max_spin_rad_s=0.8,
+                target_hit_bonus=1.28,
+            )
+        return AlignedPhysicsSpec(
+            collision_radius_m=0.32,
+            mass_kg=24.0,
+            collision_mass_weight=2.0,
+            nominal_speed_mps=1.32,
+            max_accel_mps2=1.25,
+            braking_accel_mps2=1.20,
+            max_spin_rad_s=0.0,
+            target_hit_bonus=1.15,
+        )
+    if role == "sentry":
+        return AlignedPhysicsSpec(
+            collision_radius_m=0.28,
+            mass_kg=22.0,
+            collision_mass_weight=1.2,
+            nominal_speed_mps=2.20,
+            max_accel_mps2=2.00,
+            braking_accel_mps2=1.50,
+            max_spin_rad_s=6.0,
+            target_hit_bonus=1.0,
+        )
+    # Infantry (standard): 75W HP-priority aligns to 1.93 m/s (scaled by (P/75)^0.45 across Lv1..10)
+    p = max(25.0, min(200.0, float(power_w)))
+    inf_spd = round(float(1.93 * ((p / 75.0) ** 0.45)), 3)
+    return AlignedPhysicsSpec(
+        collision_radius_m=0.28,
+        mass_kg=18.0,
+        collision_mass_weight=1.0,
+        nominal_speed_mps=inf_spd,
+        max_accel_mps2=1.85,
+        braking_accel_mps2=1.50,
+        max_spin_rad_s=4.0,
+        target_hit_bonus=1.0,
+    )
+
+
 def estimate_speed_from_power_w(role: str, power_w: float) -> float:
     """Realistic battlefield cruise-speed estimate (m/s) from official RMUC 2027 chassis power limit (W).
 

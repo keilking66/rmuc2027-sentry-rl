@@ -1502,6 +1502,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Run Gate 2 audit under MatchConfig.v12_imca_preheal() (192->14 single-model Pre-Heal)",
     )
     parser.add_argument(
+        "--v13",
+        action="store_true",
+        help="Run Gate 2 audit under MatchConfig.v13_imca_aligned() (192->14 V13 aligned physics & fixes)",
+    )
+    parser.add_argument(
         "--goal-hysteresis-margin",
         type=float,
         default=DEFAULT_V12_GOAL_HYSTERESIS_MARGIN,
@@ -1542,8 +1547,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     # Load arena & models once to keep RSS <= 350 MiB.
     arena = load_default_arena()
-    use_v10_or_v11 = bool(args.v10 or args.v11 or args.v12)
-    if args.v12:
+    use_v10_or_v11 = bool(args.v10 or args.v11 or args.v12 or args.v13)
+    if args.v13:
+        config = MatchConfig.v13_imca_aligned(
+            domain_randomization=False,
+            radar_comms_probability=0.80,
+        )
+    elif args.v12:
         config = MatchConfig.v12_imca_preheal(
             domain_randomization=False,
             radar_comms_probability=0.80,
@@ -1640,15 +1650,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "quick": bool(args.quick),
         "base_seed": int(args.base_seed),
         "config_factory": (
-            "MatchConfig.v12_imca_preheal(domain_randomization=False, radar_comms_probability=0.80)"
-            if args.v12
+            "MatchConfig.v13_imca_aligned(domain_randomization=False, radar_comms_probability=0.80)"
+            if args.v13
             else (
-                "MatchConfig.v11_imca_tactical(domain_randomization=False, radar_comms_probability=0.80)"
-                if args.v11
+                "MatchConfig.v12_imca_preheal(domain_randomization=False, radar_comms_probability=0.80)"
+                if args.v12
                 else (
-                    "MatchConfig.v10_imca_selfplay(domain_randomization=False, radar_comms_probability=0.80)"
-                    if args.v10
-                    else "MatchConfig.v9_realistic(domain_randomization=False, radar_comms_probability=0.80)"
+                    "MatchConfig.v11_imca_tactical(domain_randomization=False, radar_comms_probability=0.80)"
+                    if args.v11
+                    else (
+                        "MatchConfig.v10_imca_selfplay(domain_randomization=False, radar_comms_probability=0.80)"
+                        if args.v10
+                        else "MatchConfig.v9_realistic(domain_randomization=False, radar_comms_probability=0.80)"
+                    )
                 )
             )
         ),
@@ -1658,7 +1672,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "current_rss_mib": round(curr_rss_mib, 2),
     }
 
-    report = aggregate_and_evaluate(episodes, meta=meta, v10_mode=bool(args.v10 or args.v11 or args.v12))
+    report = aggregate_and_evaluate(episodes, meta=meta, v10_mode=bool(args.v10 or args.v11 or args.v12 or args.v13))
     write_json_atomic(out_path, report)
     print(format_markdown_summary(report, out_path))
 
