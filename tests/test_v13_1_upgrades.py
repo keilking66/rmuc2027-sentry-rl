@@ -261,6 +261,38 @@ def test_v13_1_corpse_blocked_doghole_bidirectional_and_respawn_recovery(cad_are
     assert math.hypot(bs.x - 4.68, bs.y - 5.75) <= 0.25, f"Failed to traverse after respawn: ({bs.x:.2f},{bs.y:.2f})"
 
 
+def test_v13_1_natural_respawn_clears_blocked_doghole_via_npc_step(cad_arena):
+    """Non-blocking GPT follow-up: natural in-place respawn drives weakened NPC out of doghole toward Supply,
+    unblocking blue_sentry via normal env.step() without manual teleportation."""
+    cfg = MatchConfig.v13_1_imca_openings(domain_randomization=False)
+    env = RMUC2027SentryEnv(arena=cad_arena, config=cfg, seed=408)
+    env.reset(seed=408)
+    for rid, r in env.robots.items():
+        if rid not in ("blue_sentry", "blue_standard"):
+            r.alive = False
+            r.hp = 0.0
+            r.x, r.y = 11.5 if r.team == "blue" else -11.5, 6.5 if r.team == "blue" else -3.5
+            r.respawn_required_s = 999.0
+
+    corpse = env.robots["blue_standard"]
+    corpse.alive = False
+    corpse.hp = 0.0
+    corpse.x, corpse.y, corpse.z = 4.68, 7.15, 0.0
+    corpse.respawn_required_s = 1.0
+    corpse.respawn_progress_s = 0.6  # will naturally respawn in-place within ~0.5s!
+
+    bs = env.robots["blue_sentry"]
+    env._reset_robot_nav_state(bs)
+    bs.x, bs.y, bs.z = 4.68, 5.75, 0.0
+    # Step 12 decision steps (~6s): corpse respawns in-place -> weakened -> heads to Supply -> clears doghole!
+    for _ in range(12):
+        env.step((int(TacticalAction.HARASS_ENEMY_MINER), 0, 0.0, 0.0, 0.0))
+    assert corpse.alive is True
+    assert not env._is_passage_point(corpse.x, corpse.y), (
+        f"Respawned weakened NPC failed to clear doghole: ({corpse.x:.2f},{corpse.y:.2f})"
+    )
+
+
 def test_v13_1_double_frozen_pinned_heavy_vs_corpse_never_moves_corpse(cad_arena):
     """GPT P1#3 probe: overlapping a pinned mounting Heavy with a dead corpse must NEVER move the dead corpse."""
     from rmuc2027_sim.env import HeroEngineerPhase
