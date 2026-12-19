@@ -69,9 +69,16 @@ def test_v13_1_outpost_range_6p3m_and_distance_hit_curve(cad_arena):
     p_stop_far = env._outpost_hit_probability(bs, pos_side="red")
     assert p_stop_far == pytest.approx(0.92, abs=0.01)
 
-    # 2) Close range <= 3.5m
+    # 2) Close range: Sentry <3.0m cannot reach Outpost elevation pitch, whereas 3.0-3.5m hits ~97%/99%
     env.outpost_spinning["red_outpost_pos"] = True
-    bs.x, bs.y, bs.z = -0.50, -2.25, 0.0  # d = 2.59m
+    bs.x, bs.y, bs.z = -0.50, -2.25, 0.0  # d = 2.59m < 3.0m
+    assert not env.can_attack_enemy_outpost(bs), "Sentry within 3.0m lacks upward pitch to hit Outpost"
+    # Infantry at 2.59m still has 36 deg upward pitch
+    bi = env.robots["blue_standard"]
+    bi.x, bi.y, bi.z = -0.50, -2.25, 0.0
+    assert env.can_attack_enemy_outpost(bi)
+    # Sentry at 3.29m (in [3.0, 3.5]) can legally hit Outpost at ~97%/99%
+    bs.x, bs.y, bs.z = 0.20, -2.25, 0.0  # d = 3.29m
     assert env.can_attack_enemy_outpost(bs)
     p_spin_close = env._outpost_hit_probability(bs, pos_side="red")
     assert p_spin_close == pytest.approx(0.97, abs=0.01)
@@ -585,3 +592,100 @@ def test_v13_2_corpse_plugging_doghole_exit_mouth_triggers_clean_detour(cad_aren
     assert any(math.hypot(cx - corpse.x, cy - corpse.y) < 1e-6 and rad >= 0.30 for cx, cy, rad in disks), (
         f"Expected corpse plugging doghole mouth to appear in _corpse_blocked_disks, got {disks}"
     )
+
+
+def test_v13_3_calibrated_ballistics_curves_and_outpost_pitch(cad_arena):
+    """V13.3 user-calibrated ballistics:
+    1) Both stationary, 0.5-5.0m, non-spinning target -> near 100% (~96-98%);
+    2) Spinning target, 0.5-3.0m -> 60% (Heavy shooter -5% -> 55%), linearly decaying above 3.0m;
+    3) Sentry within 3.0m cannot hit Outpost due to upward pitch limit;
+    4) Heavy base lobbing is 10% lower than legacy (+0.00 vs +0.10 bonus);
+    5) Close-range flat-firing open Base (0.5-5.0m stationary) matches near-100% (~96-98%).
+    """
+    cfg = MatchConfig.v13_1_imca_openings(domain_randomization=False)
+    assert cfg.enable_v13_3_calibrated_ballistics is True
+    assert cfg.sentry_outpost_min_range_m == pytest.approx(3.0)
+    assert cfg.heavy_lob_hit_bonus == pytest.approx(0.0)
+
+    env = RMUC2027SentryEnv(arena=cad_arena, config=cfg, seed=730)
+    env.reset(seed=730)
+    env._episode_hit_prob_mult = 1.0
+
+    inf = env.robots["blue_standard"]
+    he = env.robots["blue_hero_engineer"]
+    tgt = env.robots["red_standard"]
+    for r in (inf, he, tgt):
+        r.vx, r.vy = 0.0, 0.0
+        r.irregular_motion_score = 0.0
+        r.anti_spin_hit_mult = 1.0
+        r.non_spin_hit_mult = 1.0
+
+    # 1) Non-spinning stationary 0.5m..5.0m -> near 100% (96%); >=6.0m lowered by extra 3%
+    assert cfg.engagement_range_m == pytest.approx(9.0)
+    assert cfg.sentry_target_range_m == pytest.approx(9.0)
+    tgt.is_spinning = False
+    for d in (0.6, 2.0, 4.9):
+        p_inf = env._hit_probability(d, shooter=inf, target=tgt)
+        p_he = env._hit_probability(d, shooter=he, target=tgt)
+        assert p_inf == pytest.approx(0.96, abs=0.01)
+        assert p_he == pytest.approx(0.96, abs=0.01)
+    assert env._hit_probability(6.0, shooter=inf, target=tgt) == pytest.approx(0.83, abs=0.01)
+    assert env._hit_probability(7.0, shooter=inf, target=tgt) == pytest.approx(0.73, abs=0.01)
+    assert env._hit_probability(9.0, shooter=inf, target=tgt) == pytest.approx(0.53, abs=0.01)
+    tgt.vx = 1.0  # moving target at 9.0m drops sharply compared to stationary target
+    assert env._hit_probability(9.0, shooter=inf, target=tgt) == pytest.approx(0.25 * 0.78, abs=0.01)
+    tgt.vx = 0.0
+
+    # 2) Spinning stationary 0.5m..3.0m -> 60% (Heavy shooter 55%), linear decay to 9.0m & -3% at >=6.0m
+    tgt.is_spinning = True
+    for d in (0.6, 2.0, 3.0):
+        assert env._hit_probability(d, shooter=inf, target=tgt) == pytest.approx(0.60, abs=0.01)
+        assert env._hit_probability(d, shooter=he, target=tgt) == pytest.approx(0.55, abs=0.01)
+    assert env._hit_probability(6.0, shooter=inf, target=tgt) == pytest.approx(0.39, abs=0.01)
+    assert env._hit_probability(6.0, shooter=he, target=tgt) == pytest.approx(0.345, abs=0.01)
+    assert env._hit_probability(9.0, shooter=inf, target=tgt) == pytest.approx(0.21, abs=0.01)
+    assert env._hit_probability(9.0, shooter=he, target=tgt) == pytest.approx(0.17, abs=0.01)
+    tgt.vx = 1.0
+    assert env._hit_probability(9.0, shooter=inf, target=tgt) == pytest.approx(0.07 * 0.78, abs=0.01)
+    tgt.vx = 0.0
+
+    # Verify Red at Red Rune (-5.20, 4.75) can now engage exposed Blue Sentry at Blue Outpost west (2.15, 5.50, d=7.39m)
+    rs = env.robots["red_standard"]
+    bs_tmp = env.robots["blue_sentry"]
+    rs.alive = True
+    rs.x, rs.y, rs.z = -5.20, 4.75, 0.0
+    bs_tmp.alive = True
+    bs_tmp.x, bs_tmp.y, bs_tmp.z = 2.15, 5.50, 0.30
+    assert env._valid_combat_target(rs, bs_tmp) is True
+
+    # 3) Sentry <3.0m cannot hit Outpost
+    bs = env.robots["blue_sentry"]
+    assert env.outpost_min_range_m(0.0, role="sentry") >= 3.0
+    assert env.outpost_min_range_m(0.30, role="sentry") >= 3.0
+    assert env.outpost_min_range_m(0.0, role="standard") < 2.0
+
+    # 4) Heavy base lobbing is 10% lower than legacy bonus=0.10
+    from rmuc2027_sim.env import _objective_physical_center
+    bx_r, by_r = _objective_physical_center(env.arena, "base", "red")
+    he.x, he.y = bx_r + 16.0, by_r
+    p_lob_new = env._heavy_base_lob_hit_probability(he)
+    cfg_old = MatchConfig.v13_1_imca_openings(domain_randomization=False, heavy_lob_hit_bonus=0.10)
+    env_old = RMUC2027SentryEnv(arena=cad_arena, config=cfg_old, seed=730)
+    env_old.reset(seed=730)
+    env_old._episode_hit_prob_mult = 1.0
+    he_old = env_old.robots["blue_hero_engineer"]
+    he_old.x, he_old.y, he_old.vx, he_old.vy = bx_r + 16.0, by_r, 0.0, 0.0
+    # Match lob multiplier to 1.0 on both for exact 10% delta check
+    env.match_capability_profile.teams["blue"] = env.match_capability_profile.teams["blue"].__class__(
+        **{**env.match_capability_profile.teams["blue"].__dict__, "heavy_lob_acc_mult": 1.0}
+    )
+    env_old.match_capability_profile.teams["blue"] = env_old.match_capability_profile.teams["blue"].__class__(
+        **{**env_old.match_capability_profile.teams["blue"].__dict__, "heavy_lob_acc_mult": 1.0}
+    )
+    assert env_old._heavy_base_lob_hit_probability(he_old) - env._heavy_base_lob_hit_probability(he) == pytest.approx(0.10, abs=1e-6)
+
+    # 5) Close-range flat-firing open Base (0.5-5.0m stationary) -> near 100% (96%)
+    inf.x, inf.y = bx_r + 3.5, by_r
+    assert env._flat_base_hit_probability(inf, bx_r, by_r, base_open=True) == pytest.approx(0.96, abs=0.01)
+    inf.vx = 1.0  # moving penalty still applies
+    assert env._flat_base_hit_probability(inf, bx_r, by_r, base_open=True) == pytest.approx(0.96 * 0.80, abs=0.01)

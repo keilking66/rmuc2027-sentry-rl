@@ -576,6 +576,8 @@ class MatchConfig:
     # V13.1 slightly stronger healthy combat-engagement desire (more active skirmishing/chasing, still survival-safe)
     enable_v13_1_combat_aggression: bool = False
     enable_v13_2_midgame_outpost: bool = False
+    enable_v13_3_calibrated_ballistics: bool = False
+    sentry_outpost_min_range_m: float = 0.0
 
     # Radar Semantic Task Queue (hierarchical decision-making: queue -> model -> waypoint)
     enable_semantic_queue: bool = False
@@ -892,6 +894,11 @@ class MatchConfig:
             large_rune_channel_s=11.5,
             enable_v13_1_combat_aggression=True,
             enable_v13_2_midgame_outpost=True,
+            enable_v13_3_calibrated_ballistics=True,
+            engagement_range_m=9.0,
+            sentry_target_range_m=9.0,
+            sentry_outpost_min_range_m=3.0,
+            heavy_lob_hit_bonus=0.0,
             outpost_fire_rate_mult=0.80,
         )
         v13_1_defaults.update(overrides)
@@ -8038,7 +8045,7 @@ class RMUC2027SentryEnv:
                     if intercepted_enemy_target is None:
                         rng = self._robot_rngs[rid]
                         base_open = self.base_armor_open.get(enemy_team, False)
-                        hit_prob = 0.85 * (1.0 if base_open else self.config.base_closed_flat_hit_mult) * self._episode_hit_prob_mult
+                        hit_prob = self._flat_base_hit_probability(shooter, bx_t, by_t, base_open)
                         if self._consume_ammo(shooter):
                             shooter.last_fired_time_s = self.match_time_s
                             shooter.heat += shot_heat
@@ -8430,7 +8437,8 @@ class RMUC2027SentryEnv:
         return (float(self.config.sentry_pitch_down_deg), float(self.config.outpost_max_pitch_deg))
 
     def outpost_min_range_m(self, shooter_z: float, role: str = "sentry") -> float:
-        """Minimum horizontal range to hit enemy outpost armor within role max pitch (heavy=39 deg, others=36 deg)."""
+        """Minimum horizontal range to hit enemy outpost armor within role max pitch (heavy=39 deg, others=36 deg;
+        under V13.3 sentry upward pitch cannot hit outpost within 3.0m)."""
         gun_h = self._role_gun_height_m(role)
         dz = max(0.0, self.config.outpost_armor_height_m - (shooter_z + gun_h))
         pitch_deg = (
@@ -8439,7 +8447,10 @@ class RMUC2027SentryEnv:
             else self.config.outpost_max_pitch_deg
         )
         tan_pitch = math.tan(math.radians(max(1.0, min(85.0, pitch_deg))))
-        return dz / tan_pitch
+        d_min = dz / tan_pitch
+        if role == "sentry" and self.config.sentry_outpost_min_range_m > 0.0:
+            d_min = max(d_min, float(self.config.sentry_outpost_min_range_m))
+        return d_min
 
     def _target_outpost_side(self, shooter: RobotState) -> Optional[str]:
         """Return pedestal side ('blue'/'red') of an enemy-owned alive outpost that `shooter` can legally hit."""
@@ -8548,6 +8559,40 @@ class RMUC2027SentryEnv:
                 prob *= max(0.1, 1.0 - self.config.hit_irregular_penalty_max * 0.6 * min(1.0, shooter.irregular_motion_score))
         return float(min(max_cap, max(0.05, prob)))
 
+    def _flat_base_hit_probability(
+        self,
+        shooter: RobotState,
+        bx_t: float,
+        by_t: float,
+        base_open: bool,
+    ) -> float:
+        """Direct flat-fire hit probability vs enemy Base (V13.3: 0.5-5.0m stationary open armor ~96-98%)."""
+        armor_mult = 1.0 if base_open else float(self.config.base_closed_flat_hit_mult)
+        if not self.config.enable_v13_3_calibrated_ballistics:
+            return float(0.85 * armor_mult * self._episode_hit_prob_mult)
+        d_base = math.hypot(bx_t - shooter.x, by_t - shooter.y)
+        if d_base < 0.50:
+            base_p = 0.50
+        elif d_base <= 5.0:
+            base_p = 0.96
+        else:
+            frac = min(1.0, max(0.0, (d_base - 5.0) / 4.0))
+            base_p = 0.96 + (0.56 - 0.96) * frac
+        if d_base >= 6.0:
+            base_p = max(0.02, base_p - 0.03)
+        prob = base_p * armor_mult * self._episode_hit_prob_mult
+        if self.config.use_v8_dynamic_hit_model:
+            if math.hypot(shooter.vx, shooter.vy) > 0.25:
+                prob *= self.config.hit_shooter_moving_mult
+            if shooter.irregular_motion_score > 0.0:
+                prob *= max(
+                    0.1,
+                    1.0 - self.config.hit_irregular_penalty_max * 0.6 * min(1.0, shooter.irregular_motion_score),
+                )
+        if self.config.enable_capability_profiles:
+            prob *= float(shooter.non_spin_hit_mult)
+        return float(min(0.98, max(0.02, prob)))
+
     def _hit_probability(
         self,
         distance_m: float,
@@ -8565,6 +8610,80 @@ class RMUC2027SentryEnv:
             peak = (nominal_peak + elevation_bonus) * self._episode_hit_prob_mult
             peak = min(0.92, max(0.15, peak))
             return nominal_probability * (peak / nominal_peak)
+
+        if self.config.enable_v13_3_calibrated_ballistics:
+            # V13.3 empirical calibrated hit curve (engagement range up to 9.0m):
+            #   - Non-spinning target:
+            #       * 0.5-5.0m stationary ~96-98%
+            #       * 5.0-9.0m: stationary target gets moderate boost (96%->56%), moving decays faster (96%->28% before moving mult)
+            #   - Spinning target:
+            #       * 0.5-3.0m stationary 60% (Heavy shooter -5% -> 55%)
+            #       * 3.0-9.0m: stationary target decays moderately (60%->24%, Heavy 55%->20%);
+            #         moving target decays steeper (60%->10%, Heavy 55%->8% before moving mult)
+            target_spinning = bool(target is not None and target.is_spinning)
+            is_heavy_shooter = bool(shooter is not None and shooter.role == "hero_engineer")
+            shooter_moving = shooter is not None and math.hypot(shooter.vx, shooter.vy) > 0.25
+            target_moving = target is not None and math.hypot(target.vx, target.vy) > 0.25
+            if not target_spinning:
+                if distance_m < 0.50:
+                    base_prob = 0.50
+                elif distance_m <= 5.0:
+                    base_prob = 0.96
+                else:
+                    frac = min(1.0, max(0.0, (distance_m - 5.0) / 4.0))
+                    far_floor = 0.28 if target_moving else 0.56
+                    base_prob = 0.96 + (far_floor - 0.96) * frac
+            else:
+                peak_spin = 0.55 if is_heavy_shooter else 0.60
+                if target_moving:
+                    floor_spin = 0.08 if is_heavy_shooter else 0.10
+                else:
+                    floor_spin = 0.20 if is_heavy_shooter else 0.24
+                if distance_m < 0.50:
+                    base_prob = 0.40
+                elif distance_m <= 3.0:
+                    base_prob = peak_spin
+                else:
+                    frac = min(1.0, max(0.0, (distance_m - 3.0) / 6.0))
+                    base_prob = peak_spin + (floor_spin - peak_spin) * frac
+
+            if distance_m >= 6.0:
+                base_prob = max(0.02, base_prob - 0.03)
+
+            if elevated:
+                base_prob += 0.05
+            prob = base_prob * self._episode_hit_prob_mult
+
+            if shooter_moving:
+                prob *= self.config.hit_shooter_moving_mult
+            if target_moving:
+                prob *= self.config.hit_target_moving_mult
+            if shooter_moving and target_moving:
+                prob *= self.config.hit_both_moving_extra_mult
+
+            irregular = 0.0
+            if target is not None:
+                irregular = max(irregular, float(target.irregular_motion_score))
+            if shooter is not None:
+                irregular = max(irregular, 0.6 * float(shooter.irregular_motion_score))
+            if irregular > 0.0:
+                prob *= max(0.1, 1.0 - self.config.hit_irregular_penalty_max * min(1.0, irregular))
+
+            if self.config.enable_capability_profiles and shooter is not None and target is not None:
+                if target.is_spinning:
+                    prob *= float(shooter.anti_spin_hit_mult)
+                else:
+                    prob *= float(shooter.non_spin_hit_mult)
+                if self.config.enable_v13_aligned_physics and target.role == "hero_engineer":
+                    spec_ht = aligned_robot_physics_spec(
+                        "hero_engineer",
+                        target.chassis_power_w,
+                        barrel_installed=(target.phase == HeroEngineerPhase.COMBAT),
+                    )
+                    prob *= float(spec_ht.target_hit_bonus)
+                elif self.config.enable_v12_preheal_action and target.role == "hero_engineer":
+                    prob *= 1.30
+            return float(min(0.98, max(0.02, prob)))
 
         # V8 dynamic hit model:
         #   - d <= 3.0m: 75% stationary baseline (all roles)
