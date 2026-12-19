@@ -635,12 +635,13 @@ def build_default_rmuc2027_queue(team: str) -> SemanticQueue:
     items = [
         {
             "item_id": f"{team}_phase1_opening_rune_cover",
-            "tactical_context": {"tactic": "support", "priority": "central_buff", "aggression": "balanced"},
+            "tactical_context": {"tactic": "engage", "priority": "central_buff", "aggression": "balanced"},
             "complete_when": {
                 "op": "any",
                 "children": [
                     _ev("own_rune.activated", "==", True, 0),
-                    _ev("match.time_s", ">=", 25.0, 0.0),
+                    _ev("match.time_s", ">=", 35.0, 0.0),
+                    _ev("own_outpost.hp_ratio", "<=", 0.45, 0.0),
                 ],
             },
             "min_active_ms": 0,
@@ -700,9 +701,10 @@ def build_default_rmuc2027_queue(team: str) -> SemanticQueue:
 
 PRESET_TACTIC_NAMES: Tuple[str, ...] = (
     "central_control",  # 稳健控图流（默认）
-    "rush_outpost",     # 强拆前哨流
-    "defend_counter",   # 防守反击流
-    "anti_heavy",       # 针对重装流
+    "rush_outpost",     # 吊射位5-6m强拆前哨流
+    "defend_counter",   # 守前哨防守反击流
+    "anti_heavy",       # 穿洞快攻针对重装流
+    "blitz_base",       # 开局直插敌基地侧翼暴力炸鱼流
 )
 
 
@@ -715,25 +717,19 @@ def build_preset_queue(preset: str, team: str = "blue") -> SemanticQueue:
     if preset == "rush_outpost":
         items = [
             {
-                "item_id": f"{team}_rush_p1_rune_cover",
-                "tactical_context": {"tactic": "support", "priority": "central_buff", "aggression": "balanced"},
-                "complete_when": {"op": "any", "children": [_ev("own_rune.activated", "==", True, 0), _ev("match.time_s", ">=", 20.0, 0.0)]},
-                "min_active_ms": 0, "timeout_ms": None, "valid_until_ms": 420_000, "on_timeout": "fallback", "on_invalid": "fallback",
-            },
-            {
-                "item_id": f"{team}_rush_p2_destroy_outpost",
+                "item_id": f"{team}_rush_p1_destroy_outpost",
                 "tactical_context": {"tactic": "push", "priority": "outpost", "aggression": "aggressive"},
-                "complete_when": {"op": "any", "children": [_ev("enemy_outpost.destroyed", "==", True, 0), _ev("match.time_s", ">=", 140.0, 0.0)]},
+                "complete_when": {"op": "any", "children": [_ev("enemy_outpost.destroyed", "==", True, 0), _ev("match.time_s", ">=", 120.0, 0.0)]},
                 "min_active_ms": 0, "timeout_ms": None, "valid_until_ms": 420_000, "on_timeout": "fallback", "on_invalid": "fallback",
             },
             {
-                "item_id": f"{team}_rush_p3_press_central",
+                "item_id": f"{team}_rush_p2_press_central",
                 "tactical_context": {"tactic": "push", "priority": "central_buff", "aggression": "aggressive"},
                 "complete_when": {"op": "any", "children": [_ev("match.time_s", ">=", 300.0, 0.0), _ev("own_base.hp_ratio", "<=", 0.85, 0.0)]},
                 "min_active_ms": 0, "timeout_ms": None, "valid_until_ms": 420_000, "on_timeout": "fallback", "on_invalid": "fallback",
             },
             {
-                "item_id": f"{team}_rush_p4_endgame_hold",
+                "item_id": f"{team}_rush_p3_endgame_hold",
                 "tactical_context": {"tactic": "hold", "priority": "base", "aggression": "balanced"},
                 "complete_when": _ev("match.time_s", ">=", 420.0, 0.0),
                 "min_active_ms": 0, "timeout_ms": None, "valid_until_ms": 430_000, "on_timeout": "fallback", "on_invalid": "fallback",
@@ -744,7 +740,7 @@ def build_preset_queue(preset: str, team: str = "blue") -> SemanticQueue:
             {
                 "item_id": f"{team}_def_p1_hold_outpost",
                 "tactical_context": {"tactic": "hold", "priority": "outpost", "aggression": "defensive"},
-                "complete_when": {"op": "any", "children": [_ev("enemy_sentry.alive", "==", False, 0), _ev("match.time_s", ">=", 120.0, 0.0)]},
+                "complete_when": {"op": "any", "children": [_ev("enemy_sentry.alive", "==", False, 0), _ev("match.time_s", ">=", 55.0, 0.0)]},
                 "min_active_ms": 0, "timeout_ms": None, "valid_until_ms": 420_000, "on_timeout": "fallback", "on_invalid": "fallback",
             },
             {
@@ -763,26 +759,47 @@ def build_preset_queue(preset: str, team: str = "blue") -> SemanticQueue:
     elif preset == "anti_heavy":
         items = [
             {
-                "item_id": f"{team}_anti_p1_rune_cover",
-                "tactical_context": {"tactic": "support", "priority": "central_buff", "aggression": "balanced"},
-                "complete_when": {"op": "any", "children": [_ev("own_rune.activated", "==", True, 0), _ev("match.time_s", ">=", 22.0, 0.0)]},
-                "min_active_ms": 0, "timeout_ms": None, "valid_until_ms": 420_000, "on_timeout": "fallback", "on_invalid": "fallback",
-            },
-            {
-                "item_id": f"{team}_anti_p2_harass_heavy",
+                "item_id": f"{team}_anti_p1_harass_heavy",
                 "tactical_context": {"tactic": "engage", "priority": "heavy_disrupt", "aggression": "aggressive"},
-                "complete_when": {"op": "any", "children": [_ev("enemy_heavy.combat", "==", True, 0), _ev("match.time_s", ">=", 210.0, 0.0)]},
+                "complete_when": {"op": "any", "children": [_ev("enemy_heavy.combat", "==", True, 0), _ev("match.time_s", ">=", 180.0, 0.0)]},
                 "min_active_ms": 0, "timeout_ms": None, "valid_until_ms": 420_000, "on_timeout": "fallback", "on_invalid": "fallback",
             },
             {
-                "item_id": f"{team}_anti_p3_escort_and_control",
+                "item_id": f"{team}_anti_p2_escort_and_control",
                 "tactical_context": {"tactic": "support", "priority": "robots", "aggression": "balanced"},
                 "complete_when": _ev("match.time_s", ">=", 330.0, 0.0),
                 "min_active_ms": 0, "timeout_ms": None, "valid_until_ms": 420_000, "on_timeout": "fallback", "on_invalid": "fallback",
             },
             {
-                "item_id": f"{team}_anti_p4_endgame_base",
+                "item_id": f"{team}_anti_p3_endgame_base",
                 "tactical_context": {"tactic": "hold", "priority": "base", "aggression": "defensive"},
+                "complete_when": _ev("match.time_s", ">=", 420.0, 0.0),
+                "min_active_ms": 0, "timeout_ms": None, "valid_until_ms": 430_000, "on_timeout": "fallback", "on_invalid": "fallback",
+            },
+        ]
+    elif preset == "blitz_base":
+        items = [
+            {
+                "item_id": f"{team}_blitz_p1_rear_raid",
+                "tactical_context": {"tactic": "push", "priority": "base", "aggression": "aggressive"},
+                "complete_when": {
+                    "op": "any",
+                    "children": [
+                        _ev("match.time_s", ">=", 45.0, 0.0),
+                        _ev("own_sentry.hp_ratio", "<=", 0.35, 0.0),
+                    ],
+                },
+                "min_active_ms": 0, "timeout_ms": None, "valid_until_ms": 420_000, "on_timeout": "fallback", "on_invalid": "fallback",
+            },
+            {
+                "item_id": f"{team}_blitz_p2_press_central",
+                "tactical_context": {"tactic": "push", "priority": "central_buff", "aggression": "aggressive"},
+                "complete_when": {"op": "any", "children": [_ev("match.time_s", ">=", 270.0, 0.0), _ev("own_base.hp_ratio", "<=", 0.85, 0.0)]},
+                "min_active_ms": 0, "timeout_ms": None, "valid_until_ms": 420_000, "on_timeout": "fallback", "on_invalid": "fallback",
+            },
+            {
+                "item_id": f"{team}_blitz_p3_endgame_push",
+                "tactical_context": {"tactic": "push", "priority": "base", "aggression": "aggressive"},
                 "complete_when": _ev("match.time_s", ">=", 420.0, 0.0),
                 "min_active_ms": 0, "timeout_ms": None, "valid_until_ms": 430_000, "on_timeout": "fallback", "on_invalid": "fallback",
             },

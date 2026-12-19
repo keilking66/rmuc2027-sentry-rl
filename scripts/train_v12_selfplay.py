@@ -262,9 +262,14 @@ def build_training_and_eval_configs(
 ) -> Tuple[MatchConfig, Callable[[float], MatchConfig], Dict[str, Any]]:
     """Shared config builder for training workers, internal eval, and summary metadata."""
     preset_norm = str(preset).strip().lower()
-    if preset_norm not in ("v12", "v13"):
-        raise ValueError(f"Unsupported preset={preset!r}; expected 'v12' or 'v13'")
-    base_factory = MatchConfig.v13_imca_aligned if preset_norm == "v13" else MatchConfig.v12_imca_preheal
+    if preset_norm not in ("v12", "v13", "v13_1"):
+        raise ValueError(f"Unsupported preset={preset!r}; expected 'v12', 'v13', or 'v13_1'")
+    if preset_norm == "v13_1":
+        base_factory = MatchConfig.v13_1_imca_openings
+    elif preset_norm == "v13":
+        base_factory = MatchConfig.v13_imca_aligned
+    else:
+        base_factory = MatchConfig.v12_imca_preheal
     switch_overrides: Dict[str, Any] = {}
     if aligned_physics is not None:
         switch_overrides["enable_v13_aligned_physics"] = bool(aligned_physics)
@@ -290,11 +295,21 @@ def build_training_and_eval_configs(
 
     meta = {
         "preset": preset_norm,
-        "track": "v13_imca_aligned" if preset_norm == "v13" else "v12_imca_preheal",
+        "track": (
+            "v13_1_imca_openings"
+            if preset_norm == "v13_1"
+            else ("v13_imca_aligned" if preset_norm == "v13" else "v12_imca_preheal")
+        ),
         "v13_switches": {
             "enable_v13_aligned_physics": bool(train_cfg.enable_v13_aligned_physics),
             "enable_v13_tactical_chase": bool(train_cfg.enable_v13_tactical_chase),
             "enable_v13_active_push_reward": bool(train_cfg.enable_v13_active_push_reward),
+        },
+        "v13_1_switches": {
+            "blue_dart_never_target_outpost": bool(train_cfg.blue_dart_never_target_outpost),
+            "enable_v13_1_outpost_ballistics": bool(train_cfg.enable_v13_1_outpost_ballistics),
+            "dead_robots_remain_solid_obstacles": bool(train_cfg.dead_robots_remain_solid_obstacles),
+            "enable_v13_1_opening_presets": bool(train_cfg.enable_v13_1_opening_presets),
         },
     }
     return train_cfg, _make_eval_cfg, meta
@@ -507,8 +522,9 @@ def main() -> None:
     parser.add_argument("--ent-start", type=float, default=0.032)
     parser.add_argument("--ent-end", type=float, default=0.014)
     parser.add_argument("--seed", type=int, default=2027120)
-    parser.add_argument("--preset", type=str, choices=("v12", "v13"), default="v12")
+    parser.add_argument("--preset", type=str, choices=("v12", "v13", "v13_1"), default="v12")
     parser.add_argument("--v13", action="store_true", help="Shorthand for --preset v13")
+    parser.add_argument("--v13-1", dest="v13_1", action="store_true", help="Shorthand for --preset v13_1")
     parser.add_argument("--aligned-physics", dest="aligned_physics", action="store_true", default=None)
     parser.add_argument("--no-aligned-physics", dest="aligned_physics", action="store_false")
     parser.add_argument("--tactical-chase", dest="tactical_chase", action="store_true", default=None)
@@ -518,7 +534,7 @@ def main() -> None:
     parser.add_argument("--ts-name", type=str, default="sentry_policy_2027_v12_imca_preheal.ts.pt")
     args = parser.parse_args()
 
-    eff_preset = "v13" if args.v13 else args.preset
+    eff_preset = "v13_1" if args.v13_1 else ("v13" if args.v13 else args.preset)
     torch.set_num_threads(1)
     np.random.seed(args.seed)
     torch.manual_seed(args.seed)
@@ -568,11 +584,12 @@ def main() -> None:
     ctx = mp.get_context("fork")
     conns = []
     procs = []
+    rand_q_prob = 0.15 if eff_preset == "v13_1" else 0.35
     for wid in range(args.num_envs):
         parent_c, child_c = ctx.Pipe()
         proc = ctx.Process(
             target=_v12_worker_loop,
-            args=(child_c, wid, args.seed, train_cfg, frozen_specs, args.hidden, 0.35, 0.35, arena),
+            args=(child_c, wid, args.seed, train_cfg, frozen_specs, args.hidden, rand_q_prob, 0.35, arena),
             daemon=True,
         )
         proc.start()

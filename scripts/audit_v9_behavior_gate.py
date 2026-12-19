@@ -1598,6 +1598,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Run Gate 2 audit under MatchConfig.v13_imca_aligned() (192->14 V13 aligned physics & fixes)",
     )
     parser.add_argument(
+        "--v13-1",
+        dest="v13_1",
+        action="store_true",
+        help="Run Gate 2 audit under MatchConfig.v13_1_imca_openings() (V13.1 darts/outpost/corpses/5-openings)",
+    )
+    parser.add_argument(
         "--goal-hysteresis-margin",
         type=float,
         default=DEFAULT_V12_GOAL_HYSTERESIS_MARGIN,
@@ -1643,8 +1649,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     # Load arena & models once to keep RSS <= 350 MiB.
     arena = load_default_arena()
-    use_v10_or_v11 = bool(args.v10 or args.v11 or args.v12 or args.v13)
-    if args.v13:
+    use_v10_or_v11 = bool(args.v10 or args.v11 or args.v12 or args.v13 or args.v13_1)
+    if args.v13_1:
+        config = MatchConfig.v13_1_imca_openings(
+            domain_randomization=False,
+            radar_comms_probability=0.80,
+        )
+    elif args.v13:
         config = MatchConfig.v13_imca_aligned(
             domain_randomization=False,
             radar_comms_probability=0.80,
@@ -1732,8 +1743,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     model_sha = file_sha256_short(model_path)
     v7_sha = file_sha256_short(v7_path)
 
-    # Mandatory fixed 2095 same-model mirror case for V12/V13 standard Gate 2 audits
-    require_mirror = bool((args.v12 or args.v13) and (not args.skip_mirror_2095))
+    # Mandatory fixed 2095 same-model mirror case for V12/V13/V13.1 standard Gate 2 audits
+    require_mirror = bool((args.v12 or args.v13 or args.v13_1) and (not args.skip_mirror_2095))
     mirror_2095_rec: Optional[Dict[str, Any]] = None
     if require_mirror:
         mirror_2095_rec = run_audit_episode(
@@ -1776,18 +1787,22 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "quick": bool(args.quick),
         "base_seed": int(args.base_seed),
         "config_factory": (
-            "MatchConfig.v13_imca_aligned(domain_randomization=False, radar_comms_probability=0.80)"
-            if args.v13
+            "MatchConfig.v13_1_imca_openings(domain_randomization=False, radar_comms_probability=0.80)"
+            if args.v13_1
             else (
-                "MatchConfig.v12_imca_preheal(domain_randomization=False, radar_comms_probability=0.80)"
-                if args.v12
+                "MatchConfig.v13_imca_aligned(domain_randomization=False, radar_comms_probability=0.80)"
+                if args.v13
                 else (
-                    "MatchConfig.v11_imca_tactical(domain_randomization=False, radar_comms_probability=0.80)"
-                    if args.v11
+                    "MatchConfig.v12_imca_preheal(domain_randomization=False, radar_comms_probability=0.80)"
+                    if args.v12
                     else (
-                        "MatchConfig.v10_imca_selfplay(domain_randomization=False, radar_comms_probability=0.80)"
-                        if args.v10
-                        else "MatchConfig.v9_realistic(domain_randomization=False, radar_comms_probability=0.80)"
+                        "MatchConfig.v11_imca_tactical(domain_randomization=False, radar_comms_probability=0.80)"
+                        if args.v11
+                        else (
+                            "MatchConfig.v10_imca_selfplay(domain_randomization=False, radar_comms_probability=0.80)"
+                            if args.v10
+                            else "MatchConfig.v9_realistic(domain_randomization=False, radar_comms_probability=0.80)"
+                        )
                     )
                 )
             )
@@ -1801,7 +1816,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     report = aggregate_and_evaluate(
         episodes,
         meta=meta,
-        v10_mode=bool(args.v10 or args.v11 or args.v12 or args.v13),
+        v10_mode=bool(args.v10 or args.v11 or args.v12 or args.v13 or args.v13_1),
         mirror_2095=mirror_2095_rec,
         require_mirror_2095=require_mirror,
     )

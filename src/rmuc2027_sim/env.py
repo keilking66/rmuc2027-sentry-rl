@@ -702,6 +702,15 @@ class MatchConfig:
     # V12.9: Port real-vehicle `27sentry_ws` 2D planning & motion effects (SpeedProfile curvature+passage
     # staging, RouteSwitchMemory + reversesRoute, 68.7ms delay + tau_xy 4-omni response, passage lock/fold).
     enable_sentry27_nav_model: bool = False
+    # V13.1 IMCA tactical & physical upgrades (all independently toggleable, default False for V1-V13 parity):
+    # 1) Blue team darts never target enemy Outpost (100% reserved for enemy Base targets)
+    # 2) Distance/elevation-calibrated Outpost ballistics (6.3m max range; 5-6m lob-spot ~80%; close/elevated ~97%)
+    # 3) Dead robots remain solid immovable obstacles until respawn (collision, avoidance, detour, ballistic occlusion)
+    # 4) Five distinct semantic opening presets (central_control, rush_outpost, defend_counter, anti_heavy, blitz_base)
+    blue_dart_never_target_outpost: bool = False
+    enable_v13_1_outpost_ballistics: bool = False
+    dead_robots_remain_solid_obstacles: bool = False
+    enable_v13_1_opening_presets: bool = False
 
     @classmethod
     def v8_realistic(cls, **overrides: Any) -> "MatchConfig":
@@ -858,6 +867,20 @@ class MatchConfig:
         )
         v13_defaults.update(overrides)
         return cls.v12_imca_preheal(**v13_defaults)
+
+    @classmethod
+    def v13_1_imca_openings(cls, **overrides: Any) -> "MatchConfig":
+        """Factory for V13.1 IMCA: V13 + Blue darts never hit Outpost + 6.3m/80%-97% Outpost ballistics +
+        solid dead-robot obstacles + 5 distinct pre-match opening presets (incl. blitz_base rear raid)."""
+        v13_1_defaults: Dict[str, Any] = dict(
+            blue_dart_never_target_outpost=True,
+            enable_v13_1_outpost_ballistics=True,
+            outpost_max_range_m=6.3,
+            dead_robots_remain_solid_obstacles=True,
+            enable_v13_1_opening_presets=True,
+        )
+        v13_1_defaults.update(overrides)
+        return cls.v13_imca_aligned(**v13_1_defaults)
 
 
 @dataclass
@@ -1554,10 +1577,17 @@ class RMUC2027SentryEnv:
                     for dart_i in range(2):
                         t_hit = t_open + 7.0 + dart_i * float(dart_rng.uniform(3.5, 6.0))
                         u = float(dart_rng.random())
+                        skip_outpost_dart = bool(
+                            self.config.blue_dart_never_target_outpost and shooter_team == "blue"
+                        )
                         if tp_s is not None:
                             if gate_idx == 0:
-                                t_kind = "outpost" if u < 0.65 else "base_random_fixed"
-                                hit_p = float(tp_s.dart_stationary_hit_prob) * (1.10 if t_kind == "outpost" else 0.95)
+                                if skip_outpost_dart:
+                                    t_kind = "base_random_fixed" if u < 0.60 else "base_fixed"
+                                    hit_p = float(tp_s.dart_stationary_hit_prob) * (0.95 if t_kind == "base_random_fixed" else 1.05)
+                                else:
+                                    t_kind = "outpost" if u < 0.65 else "base_random_fixed"
+                                    hit_p = float(tp_s.dart_stationary_hit_prob) * (1.10 if t_kind == "outpost" else 0.95)
                             else:
                                 rdm_p = float(tp_s.dart_target_rdmove_prob)
                                 if u < rdm_p:
@@ -1573,8 +1603,12 @@ class RMUC2027SentryEnv:
                         else:
                             # Gate 1 usually targets outpost or base_random_fixed; Gate 2 targets base_random_fixed / base_random_moving
                             if gate_idx == 0:
-                                t_kind = "outpost" if u < 0.65 else "base_random_fixed"
-                                hit_p = 0.72 if t_kind == "outpost" else 0.55
+                                if skip_outpost_dart:
+                                    t_kind = "base_random_fixed" if u < 0.60 else "base_fixed"
+                                    hit_p = 0.55 if t_kind == "base_random_fixed" else 0.60
+                                else:
+                                    t_kind = "outpost" if u < 0.65 else "base_random_fixed"
+                                    hit_p = 0.72 if t_kind == "outpost" else 0.55
                             else:
                                 t_kind = "base_random_fixed" if u < 0.60 else ("base_random_moving" if u < 0.88 else "base_fixed")
                                 hit_p = 0.60 if t_kind != "base_random_moving" else 0.42
@@ -2113,17 +2147,28 @@ class RMUC2027SentryEnv:
             if priority == "heavy_disrupt":
                 aligned = {
                     TacticalAction.HARASS_ENEMY_MINER,
-                    TacticalAction.CONTEST_CENTRAL_BUFF,
                     TacticalAction.SWITCH_POSTURE_ATTACK,
                 }
+                if not self.config.enable_v13_1_opening_presets:
+                    aligned.add(TacticalAction.CONTEST_CENTRAL_BUFF)
             elif priority == "central_buff":
                 aligned = {
                     TacticalAction.CONTEST_CENTRAL_BUFF,
                     TacticalAction.HOLD_TUNNEL_CHOKE,
                     TacticalAction.SWITCH_POSTURE_ATTACK,
                 }
-                if self.config.enable_v11_tactical_actions and self.match_time_s <= 25.0:
+                if (
+                    self.config.enable_v11_tactical_actions
+                    and (not self.config.enable_v13_1_opening_presets)
+                    and self.match_time_s <= 25.0
+                ):
                     aligned.add(TacticalAction.HARASS_ENEMY_MINER)
+            elif self.config.enable_v13_1_opening_presets and priority in ("base", "outpost"):
+                aligned = {
+                    TacticalAction.HARASS_ENEMY_MINER,
+                    TacticalAction.SWITCH_POSTURE_ATTACK,
+                    TacticalAction.SWITCH_POSTURE_MOVE,
+                }
             else:
                 aligned = {
                     TacticalAction.CONTEST_CENTRAL_BUFF,
@@ -2735,7 +2780,7 @@ class RMUC2027SentryEnv:
                 if oid == robot.robot_id:
                     continue
                 o = self.robots[oid]
-                if not o.alive:
+                if (not o.alive) and (not self.config.dead_robots_remain_solid_obstacles):
                     continue
                 od = math.hypot(o.x - robot.x, o.y - robot.y)
                 if 0.15 < od < nearest_d:
@@ -3144,6 +3189,26 @@ class RMUC2027SentryEnv:
                         if _arena_is_passable(nav_chase, er.x, er.y):
                             best_chase_d = d_er
                             chase_target_xy = (float(er.x), float(er.y))
+                # V13.1 Preset-conditioned opening anchors (strictly obeys comms-dropout mask: ctx=None when offline!)
+                cur_ctx_open = (
+                    None
+                    if (self.config.enable_comms_dropout and not self.team_has_radar_comms.get(team, True))
+                    else self.current_semantic_context.get(team)
+                )
+                is_blitz_base_open = bool(
+                    self.config.enable_v13_1_opening_presets
+                    and cur_ctx_open is not None
+                    and cur_ctx_open.get("tactic") == "push"
+                    and cur_ctx_open.get("priority") == "base"
+                    and cur_ctx_open.get("aggression") == "aggressive"
+                )
+                is_rush_outpost_open = bool(
+                    self.config.enable_v13_1_opening_presets
+                    and cur_ctx_open is not None
+                    and cur_ctx_open.get("tactic") == "push"
+                    and cur_ctx_open.get("priority") == "outpost"
+                    and (not enemy_outpost_dead)
+                )
                 if (
                     enemy_he_lobbing
                     and (not self.is_in_restricted_zone(team, enemy_he.x, enemy_he.y))
@@ -3156,6 +3221,42 @@ class RMUC2027SentryEnv:
                     )
                 ):
                     raw = (enemy_he.x, enemy_he.y)
+                elif is_blitz_base_open and self.match_time_s <= 45.0:
+                    # V13.1 `blitz_base`: 18.8s full-speed rear raid into legal flat enemy-base flank to shred
+                    # 100 HP mining heavy & rear infantry (zero steep ramp, zero R56/R57 restricted zone!).
+                    blitz_flank = (-8.80, 3.20) if team == "blue" else (8.80, 2.0 * cy - 3.20)
+                    in_enemy_rear = (sign_t * own_sentry.x) < -5.5
+                    rear_prey: Optional[Tuple[float, float]] = None
+                    if in_enemy_rear:
+                        best_prey_score = -1e9
+                        nav_prey = self._nav_arena_for_robot(own_sentry)
+                        for er in self.robots.values():
+                            if er.team != other or not er.alive:
+                                continue
+                            if not self._is_enemy_pos_known(team, er):
+                                continue
+                            d_p = math.hypot(er.x - own_sentry.x, er.y - own_sentry.y)
+                            if d_p > 6.5:
+                                continue
+                            if self.is_in_restricted_zone(team, er.x, er.y) or self._is_passage_point(er.x, er.y):
+                                continue
+                            if (
+                                team == "blue"
+                                and self.config.sentry_block_steep_ramps_ge_20deg
+                                and self.arena.is_on_steep_ramp_ge_20deg(er.x, er.y)
+                            ):
+                                continue
+                            if not _arena_is_passable(nav_prey, er.x, er.y):
+                                continue
+                            sc = (4.0 if er.role == "hero_engineer" else 1.5) - 0.5 * d_p
+                            if sc > best_prey_score:
+                                best_prey_score = sc
+                                rear_prey = (float(er.x), float(er.y))
+                    raw = rear_prey if rear_prey is not None else blitz_flank
+                elif is_rush_outpost_open:
+                    # V13.1 `rush_outpost`: safe flat lob-spot neighborhood 5.63m from enemy Outpost (100% 3D LOS,
+                    # 80% calibrated hit rate, zero >=20deg steep ramp, close retreat to own Supply!).
+                    raw = (2.50, -2.90) if team == "blue" else (-2.50, 2.0 * cy - (-2.90))
                 elif enemy_base_pushable:
                     # Pick flank side matching pushing ally (or north/south flat lane with clean LOS to enemy base)
                     avg_ally_y = (sum(a_r.y for a_r in ally_infs) / len(ally_infs)) if ally_infs else own_sentry.y
@@ -4058,8 +4159,73 @@ class RMUC2027SentryEnv:
                         self._v11_low_hp_flagged = False
                         self._v11_recovery_cd_until_s = self.match_time_s + 45.0
 
-                    # Opening high-tempo aggression (combat-backed, calibrated for real 1.25 m/s Sentry speed):
-                    if self.match_time_s <= 35.0 and hp_frac_end >= 0.55 and (not blue_outpost_under_attack):
+                    # Opening high-tempo shaping:
+                    # Under V13.1 `enable_v13_1_opening_presets`, condition opening reward on the active preset
+                    # so all 5 openings (`central_control`, `rush_outpost`, `defend_counter`, `anti_heavy`,
+                    # `blitz_base`) learn cleanly distinct early behaviors instead of collapsing to one rush!
+                    open_ctx_r = (
+                        None
+                        if (self.config.enable_comms_dropout and not self.team_has_radar_comms.get("blue", True))
+                        else self.current_semantic_context.get("blue")
+                    )
+                    if (
+                        self.config.enable_v13_1_opening_presets
+                        and open_ctx_r is not None
+                        and self.match_time_s <= 45.0
+                        and hp_frac_end >= 0.45
+                    ):
+                        ot = open_ctx_r.get("tactic", "")
+                        op = open_ctx_r.get("priority", "")
+                        if ot == "push" and op == "base":
+                            # blitz_base: reward fast arrival in enemy rear (x <= -6.0) & enemy-half kills/damage
+                            if ego.x <= -3.0:
+                                reward += 0.020 * self._step_ego_direct_dmg
+                            if (not self._v11_opening_invasion_awarded) and self.match_time_s <= 26.0 and ego.x <= -6.0:
+                                reward += 1.8
+                                self._v11_opening_invasion_awarded = True
+                            if self.match_time_s >= 14.0 and ego.x > 1.0 and ego.ammo >= 100:
+                                reward -= 0.06
+                        elif ot == "push" and op == "outpost":
+                            # rush_outpost: reward reaching 6.2m outpost firing range & dealing early outpost damage
+                            rox, roy = _objective_physical_center(self.arena, "outpost", "red")
+                            d_rop = math.hypot(ego.x - rox, ego.y - roy)
+                            ego_op_dmg = self._step_outpost_dmg_to_enemy.get("blue", 0.0)
+                            if ego_op_dmg > 0.0:
+                                reward += 0.008 * ego_op_dmg
+                            if (not self._v11_opening_invasion_awarded) and self.match_time_s <= 25.0 and d_rop <= 6.2:
+                                reward += 1.4
+                                self._v11_opening_invasion_awarded = True
+                        elif ot == "hold" and op == "outpost":
+                            # defend_counter: reward anchoring near own outpost & punishing enemy raiders
+                            box, boy = _objective_physical_center(self.arena, "outpost", "blue")
+                            d_bop = math.hypot(ego.x - box, ego.y - boy)
+                            if (not self._v11_opening_invasion_awarded) and self.match_time_s <= 20.0 and d_bop <= 3.5:
+                                reward += 1.2
+                                self._v11_opening_invasion_awarded = True
+                            if ego.x >= 0.0:
+                                reward += 0.020 * self._step_ego_direct_dmg
+                        elif ot in ("engage", "push") and op == "central_buff":
+                            # central_control: reward seizing central highland & early control points
+                            c_pt = self._safe_central_point("blue")
+                            d_cen = math.hypot(ego.x - c_pt[0], ego.y - c_pt[1])
+                            if (not self._v11_opening_invasion_awarded) and self.match_time_s <= 22.0 and d_cen <= 2.8:
+                                reward += 1.2
+                                self._v11_opening_invasion_awarded = True
+                            if ctrl_delta > 0.0:
+                                reward += 0.12 * ctrl_delta
+                        elif ot in ("engage", "push") and op == "heavy_disrupt":
+                            # anti_heavy: classic <25s doghole invasion into enemy central under-pocket
+                            if ego.x <= 1.5:
+                                reward += 0.018 * self._step_ego_direct_dmg
+                            if (
+                                (not self._v11_opening_invasion_awarded)
+                                and self.match_time_s <= 25.0
+                                and ego.x <= -1.5
+                                and ego.terrain_leap_cool_remaining_s > 0.0
+                            ):
+                                reward += 1.4
+                                self._v11_opening_invasion_awarded = True
+                    elif self.match_time_s <= 35.0 and hp_frac_end >= 0.55 and (not blue_outpost_under_attack):
                         if ego.x <= 1.5:
                             reward += 0.015 * self._step_ego_direct_dmg
                         if (
@@ -4254,6 +4420,17 @@ class RMUC2027SentryEnv:
                     in (TacticalAction.RETREAT_TO_SUPPLY, TacticalAction.SWITCH_POSTURE_DEFENSE)
                 ):
                     align_rew = 0.0
+            if (
+                self.config.enable_v13_1_opening_presets
+                and pre_step_ctx is not None
+                and self.match_time_s <= 35.0
+                and ego.alive
+                and ego_hp_ratio >= 0.45
+                and (not ego_respawn_recovering)
+                and (not ego_in_supply_healing)
+            ):
+                # Strong opening compliance during first 35s so all 5 presets reliably execute distinct openings
+                align_rew = 0.18 if semantic_aligned else -0.18
             reward += align_rew
 
             # Waypoint offset smoothness shaping (suppresses 2 Hz left-right jitter)
@@ -6352,7 +6529,7 @@ class RMUC2027SentryEnv:
             if other_id == r.robot_id:
                 continue
             o = self.robots[other_id]
-            if not o.alive:
+            if (not o.alive) and (not self.config.dead_robots_remain_solid_obstacles):
                 continue
             min_d = r_rad + self._robot_collision_radius(o)
             cand_dx = (r.x + mx) - o.x
@@ -6397,7 +6574,10 @@ class RMUC2027SentryEnv:
         """Mass-weighted circle-circle depenetration across alive robots without pushing into walls or restricted zones."""
         if not self.config.enable_robot_collision:
             return
-        alive_ids = [rid for rid in self._robot_order if self.robots[rid].alive]
+        if self.config.dead_robots_remain_solid_obstacles:
+            alive_ids = list(self._robot_order)
+        else:
+            alive_ids = [rid for rid in self._robot_order if self.robots[rid].alive]
         n = len(alive_ids)
         if n < 2:
             return
@@ -6410,6 +6590,8 @@ class RMUC2027SentryEnv:
                 step_a = self._step_limit(ra)
                 for j in range(i + 1, n):
                     rb = self.robots[alive_ids[j]]
+                    if (not ra.alive) and (not rb.alive):
+                        continue
                     min_d = rad_a + self._robot_collision_radius(rb)
                     dx = ra.x - rb.x
                     dy = ra.y - rb.y
@@ -6440,8 +6622,8 @@ class RMUC2027SentryEnv:
                             return math.hypot(rob.x - ax_c, rob.y - ay_c) <= 1.6
                         return False
 
-                    a_frozen = _is_heavy_pinned(ra)
-                    b_frozen = _is_heavy_pinned(rb)
+                    a_frozen = (not ra.alive) or _is_heavy_pinned(ra)
+                    b_frozen = (not rb.alive) or _is_heavy_pinned(rb)
                     if a_frozen and not b_frozen:
                         wa, wb = 0.0, 1.0
                     elif b_frozen and not a_frozen:
@@ -6713,7 +6895,9 @@ class RMUC2027SentryEnv:
                         r_self = self._robot_collision_radius(r.role)
                         avoid_x, avoid_y = 0.0, 0.0
                         for other_id, other_r in self.robots.items():
-                            if other_id == rid or not other_r.alive:
+                            if other_id == rid:
+                                continue
+                            if (not other_r.alive) and (not self.config.dead_robots_remain_solid_obstacles):
                                 continue
                             dx_to = other_r.x - r.x
                             dy_to = other_r.y - r.y
@@ -6725,10 +6909,10 @@ class RMUC2027SentryEnv:
                                 approach = ux * to_x + uy * to_y
                                 if approach > -0.15 or od < r_sum + 0.22:
                                     w_av = ((d_avoid - od) / d_avoid) ** 1.15
-                                    # Choose passing side: for stationary/slow teammates, steer smoothly toward goal side
-                                    # with 0.6s side-lock to prevent 25 Hz left/right tangent jitter beside walls.
-                                    other_spd = math.hypot(other_r.vx, other_r.vy)
-                                    if other_r.team == r.team and other_spd < 0.65:
+                                    # Choose passing side: for stationary/slow teammates or dead corpses, steer smoothly
+                                    # toward goal side with 0.6s side-lock to prevent 25 Hz left/right tangent jitter.
+                                    other_spd = math.hypot(other_r.vx, other_r.vy) if other_r.alive else 0.0
+                                    if ((not other_r.alive) or other_r.team == r.team) and other_spd < 0.65:
                                         if self.match_time_s < r._avoid_side_until_s and r._avoid_side != 0:
                                             side_s = r._avoid_side
                                         else:
@@ -7370,6 +7554,9 @@ class RMUC2027SentryEnv:
                     if self.config.enable_robot_ballistic_occlusion:
                         blk = self._find_ballistic_blocker(shooter, out_xyz, exclude_id=None)
                         if blk is not None:
+                            if not blk.alive:
+                                shooter.fire_block_reason = "corpse_blocked"
+                                continue
                             if blk.team == shooter.team:
                                 if self._handle_friendly_line_of_fire(
                                     shooter, blk, shot_heat, shooter_atk_mult, use_v8_buffs
@@ -7431,6 +7618,9 @@ class RMUC2027SentryEnv:
                     if self.config.enable_robot_ballistic_occlusion:
                         blk = self._find_ballistic_blocker(shooter, base_xyz, exclude_id=None)
                         if blk is not None:
+                            if not blk.alive:
+                                shooter.fire_block_reason = "corpse_blocked"
+                                continue
                             if blk.team == shooter.team:
                                 self._handle_friendly_line_of_fire(
                                     shooter, blk, shot_heat, shooter_atk_mult, use_v8_buffs
@@ -7488,6 +7678,9 @@ class RMUC2027SentryEnv:
             if self.config.enable_robot_ballistic_occlusion:
                 blk = self._find_ballistic_blocker(shooter, tgt_xyz, exclude_id=target.robot_id)
                 if blk is not None:
+                    if not blk.alive:
+                        shooter.fire_block_reason = "corpse_blocked"
+                        continue
                     if blk.team == shooter.team:
                         self._handle_friendly_line_of_fire(
                             shooter, blk, shot_heat, shooter_atk_mult, use_v8_buffs
@@ -7894,17 +8087,33 @@ class RMUC2027SentryEnv:
         return applied
 
     def _outpost_hit_probability(self, shooter: RobotState, pos_side: Optional[str] = None) -> float:
-        """Hit rate vs outpost: 85% while rotating (§5.6.1), 95% after armor stops rotating."""
+        """Hit rate vs outpost: legacy 85%/95%, or V13.1 empirical distance/elevation curve
+        (5-6.3m lob-spot band ~80%/92%, close <=3.5m or elevated z>=0.25m ~97%/99%)."""
         side = pos_side if pos_side is not None else ("red" if shooter.team == "blue" else "blue")
         spinning = self.outpost_spinning.get(f"{side}_outpost_pos", True)
-        base_prob = float(self.config.outpost_hit_prob) if spinning else 0.95
+        if self.config.enable_v13_1_outpost_ballistics:
+            ox, oy = _objective_physical_center(self.arena, "outpost", side)
+            d2d = math.hypot(ox - shooter.x, oy - shooter.y)
+            if d2d <= 3.5 or (shooter.z >= 0.25 and d2d <= 4.5):
+                base_prob = 0.97 if spinning else 0.99
+            elif d2d >= 5.0:
+                base_prob = 0.80 if spinning else 0.92
+            else:
+                frac = (d2d - 3.5) / 1.5
+                p_spin = 0.97 + (0.80 - 0.97) * frac
+                p_stop = 0.99 + (0.92 - 0.99) * frac
+                base_prob = p_spin if spinning else p_stop
+            max_cap = 0.99
+        else:
+            base_prob = float(self.config.outpost_hit_prob) if spinning else 0.95
+            max_cap = 0.95
         prob = base_prob * self._episode_hit_prob_mult
         if self.config.use_v8_dynamic_hit_model:
             if math.hypot(shooter.vx, shooter.vy) > 0.25:
                 prob *= self.config.hit_shooter_moving_mult
             if shooter.irregular_motion_score > 0.0:
                 prob *= max(0.1, 1.0 - self.config.hit_irregular_penalty_max * 0.6 * min(1.0, shooter.irregular_motion_score))
-        return float(min(0.95, max(0.05, prob)))
+        return float(min(max_cap, max(0.05, prob)))
 
     def _hit_probability(
         self,
@@ -8117,7 +8326,7 @@ class RMUC2027SentryEnv:
             if oid == shooter.robot_id or oid == exclude_id:
                 continue
             o = self.robots[oid]
-            if not o.alive:
+            if (not o.alive) and (not self.config.dead_robots_remain_solid_obstacles):
                 continue
             u = ((o.x - sx) * dx + (o.y - sy) * dy) / len2_xy
             if u <= 0.03 or u >= 0.97 or u >= best_u:
@@ -8126,7 +8335,7 @@ class RMUC2027SentryEnv:
             py = sy + u * dy
             lat = math.hypot(o.x - px, o.y - py)
             r_occ = 0.38 if o.role == "hero_engineer" else 0.30
-            h_occ = 0.65 if o.role == "hero_engineer" else 0.56
+            h_occ = (0.50 if not o.alive else (0.65 if o.role == "hero_engineer" else 0.56))
             if lat > r_occ:
                 continue
             pz = sz + u * dz

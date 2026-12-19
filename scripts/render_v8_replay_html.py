@@ -452,8 +452,11 @@ def run_v8_replay(
     v11_tactical: bool = False,
     v12_preheal: bool = False,
     v13_aligned: bool = False,
+    v13_1_openings: bool = False,
 ) -> Dict[str, Any]:
-    """Run one deterministic V8/V9/V10/V11/V12/V13 realistic episode and collect all replay telemetry."""
+    """Run one deterministic V8/V9/V10/V11/V12/V13/V13.1 realistic episode and collect all replay telemetry."""
+    if v13_1_openings:
+        v13_aligned = True
     if v13_aligned:
         v12_preheal = True
     if v12_preheal:
@@ -470,7 +473,12 @@ def run_v8_replay(
         comms_prob = 0.80
 
     opp_fn, opp_label, opp_is_hybrid = build_opponent(opponent_spec, opp_label_override)
-    if v13_aligned:
+    if v13_1_openings:
+        cfg = MatchConfig.v13_1_imca_openings(
+            domain_randomization=False,
+            radar_comms_probability=comms_prob,
+        )
+    elif v13_aligned:
         cfg = MatchConfig.v13_imca_aligned(
             domain_randomization=False,
             radar_comms_probability=comms_prob,
@@ -2440,6 +2448,12 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         action="store_true",
         help="Enable V13 IMCA (Commit A/B aligned physics, chase & active push, 192->14)",
     )
+    parser.add_argument(
+        "--v13-1",
+        dest="v13_1",
+        action="store_true",
+        help="Enable V13.1 IMCA (darts/outpost ballistics/solid corpses/5 opening presets, 192->14)",
+    )
     return parser.parse_args(argv)
 
 
@@ -2455,11 +2469,12 @@ def main(argv: Optional[List[str]] = None) -> None:
         seed=args.seed,
         max_steps=args.max_steps,
         title=args.title,
-        v9_realistic=args.v9_realistic or args.v10 or args.v11 or args.v12 or args.v13,
-        v10_imca=args.v10 or args.v11 or args.v12 or args.v13,
-        v11_tactical=args.v11 or args.v12 or args.v13,
-        v12_preheal=args.v12 or args.v13,
-        v13_aligned=args.v13,
+        v9_realistic=args.v9_realistic or args.v10 or args.v11 or args.v12 or args.v13 or args.v13_1,
+        v10_imca=args.v10 or args.v11 or args.v12 or args.v13 or args.v13_1,
+        v11_tactical=args.v11 or args.v12 or args.v13 or args.v13_1,
+        v12_preheal=args.v12 or args.v13 or args.v13_1,
+        v13_aligned=args.v13 or args.v13_1,
+        v13_1_openings=args.v13_1,
     )
     safe_title = payload["title"].replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
     safe_json = (
