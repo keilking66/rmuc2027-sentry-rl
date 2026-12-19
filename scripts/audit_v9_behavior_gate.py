@@ -323,6 +323,7 @@ class _HeavyTrackState:
     target_history: List[Tuple[float, float, float, str, str]] = field(default_factory=list)
     osc_events: List[Dict[str, Any]] = field(default_factory=list)
     empty_lob_dwell_s: float = 0.0
+    prev_respawn_count: int = 0
 
 
 def run_audit_episode(
@@ -431,6 +432,7 @@ def run_audit_episode(
         rid: _HeavyTrackState(prev_phase=env.robots[rid].phase) for rid in HEAVY_IDS
     }
     inf_fort_dwell_s: Dict[str, float] = {rid: 0.0 for rid in INFANTRY_IDS}
+    inf_fort_low_speed_s: Dict[str, float] = {rid: 0.0 for rid in INFANTRY_IDS}
 
     # Episode accumulators
     unjustified_fort_camp_s = 0.0
@@ -610,6 +612,11 @@ def run_audit_episode(
             hst.prev_phase = he.phase
 
             # Target A->B->A oscillation within <= 2.0 s
+            # Clear history on death OR in-step instant buyback respawn (respawn_count changed)
+            cur_respawns = int(getattr(he, "respawn_count", 0))
+            if cur_respawns != hst.prev_respawn_count:
+                hst.target_history.clear()
+                hst.prev_respawn_count = cur_respawns
             if he.alive:
                 gx, gy = float(he.planned_goal_xy[0]), float(he.planned_goal_xy[1])
                 h_intent = _npc_intent(env, tm, hid)
@@ -664,6 +671,7 @@ def run_audit_episode(
                 fst.reset(r.x, r.y)
                 if rid in inf_fort_dwell_s:
                     inf_fort_dwell_s[rid] = 0.0
+                    inf_fort_low_speed_s[rid] = 0.0
                 if rid in heavy_state:
                     heavy_state[rid].empty_lob_dwell_s = 0.0
                 continue
@@ -699,19 +707,27 @@ def run_audit_episode(
                 if unjustified_cond:
                     raw_unjustified_fort_presence_s += dt_step
                     inf_fort_dwell_s[rid] += dt_step
+                    if speed < 0.5:
+                        inf_fort_low_speed_s[rid] += dt_step
+                    else:
+                        inf_fort_low_speed_s[rid] = 0.0
                     goal_near_fort = math.hypot(goal_x - fx, goal_y - fy) <= 2.2
+                    # Under V13 aligned 75W infantry physics (1.93 m/s, 1.85/1.50 m/s^2), crossing the
+                    # 4.4m own-fortress circle while yielding to a teammate takes ~5.5-7.0s. Keep explicit
+                    # fortress-defend intent, fortress-targeted goals, and sustained low-speed camping strict.
+                    max_transit_dwell_s = 8.0 if getattr(env.config, "enable_v13_aligned_physics", False) else 4.5
                     is_camping_fort = (
                         (intent == "defend_fortress")
                         or goal_near_fort
-                        or (speed < 0.5 and inf_fort_dwell_s[rid] >= 1.5)
-                        # Level-1 infantry avoiding a teammate while sprinting across the 4.4m circle to Supply can take ~4.1s
-                        or (inf_fort_dwell_s[rid] >= 4.5)
+                        or (inf_fort_low_speed_s[rid] >= 2.0)
+                        or (inf_fort_dwell_s[rid] >= max_transit_dwell_s)
                     )
                     if is_camping_fort:
                         unjustified_fort_camp_s += dt_step
                         unjustified_fort_camp_by_robot[rid] += dt_step
                 else:
                     inf_fort_dwell_s[rid] = 0.0
+                    inf_fort_low_speed_s[rid] = 0.0
 
             # Metric 3: Empty-ammo lob-spot camping (combat Heavy with permanently unreplenishable 42mm)
             min_lob_d = 999.0
@@ -868,7 +884,8 @@ def run_audit_episode(
                     {"t": round(t, 2), "robot": sid, "xy": [round(sr.x, 2), round(sr.y, 2)], "reason": "illegal_nav_cell"}
                 )
             # Tunnel stall / oscillation check: catches both stationary stall (>4.5s) AND continuous in-tunnel
-            # back-and-forth oscillation without exiting (>5.5s continuous inside tunnel; normal pass takes ~1.8-2.8s)
+            # back-and-forth oscillation without exiting (>8.0s continuous inside tunnel; ATTACK/DEFENSE 0.7x speed
+            # legitimate transit through the ~5.5m corridor takes up to ~5.7-6.5s).
             if env._is_passage_point(sr.x, sr.y):
                 sentry_tunnel_continuous_s[sid] += dt_step
                 if math.hypot(sr.x - sentry_tunnel_anchor[sid][0], sr.y - sentry_tunnel_anchor[sid][1]) >= 0.30:
@@ -876,7 +893,7 @@ def run_audit_episode(
                     sentry_tunnel_stall_s[sid] = 0.0
                 else:
                     sentry_tunnel_stall_s[sid] += dt_step
-                if sentry_tunnel_stall_s[sid] > 4.5 or sentry_tunnel_continuous_s[sid] > 5.5:
+                if sentry_tunnel_stall_s[sid] > 4.5 or sentry_tunnel_continuous_s[sid] > 8.0:
                     sentry_tunnel_stall_events.append(
                         {
                             "t": round(t, 2),

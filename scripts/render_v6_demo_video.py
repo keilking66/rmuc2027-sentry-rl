@@ -369,6 +369,7 @@ def render_demo(
     v10_imca: bool = False,
     v11_tactical: bool = False,
     v12_preheal: bool = False,
+    v13_aligned: bool = False,
     speed: int = 1,
     preset: str = "central_control",
     comms: str = "auto",
@@ -379,6 +380,8 @@ def render_demo(
         raise ValueError(f"Unknown preset {preset!r}. Expected one of {PRESET_TACTIC_NAMES}.")
     if comms not in ("auto", "on", "off"):
         raise ValueError(f"Unknown comms mode {comms!r}. Expected 'auto', 'on', or 'off'.")
+    if v13_aligned:
+        v12_preheal = True
     if v12_preheal:
         v11_tactical = True
     if v11_tactical:
@@ -390,7 +393,14 @@ def render_demo(
 
     arena = load_default_arena()
     assert isinstance(arena, ArenaMap25D)
-    if v12_preheal:
+    if v13_aligned:
+        v13_overrides: Dict[str, Any] = {"domain_randomization": False}
+        if comms == "on":
+            v13_overrides["radar_comms_probability"] = 1.0
+        elif comms == "off":
+            v13_overrides["radar_comms_probability"] = 0.0
+        cfg = MatchConfig.v13_imca_aligned(**v13_overrides)
+    elif v12_preheal:
         v12_overrides: Dict[str, Any] = {"domain_randomization": False}
         if comms == "on":
             v12_overrides["radar_comms_probability"] = 1.0
@@ -706,7 +716,7 @@ def render_demo(
             outcome = _decide_outcome(env)
             won_blue = outcome > 0
             if outcome > 0:
-                winner = "蓝方 V12 获胜" if v12_preheal else ("蓝方 V11 获胜" if v11_tactical else ("蓝方 V10 获胜" if v10_imca else ("蓝方 V9 获胜" if v9_realistic else ("蓝方 V8 获胜" if v8_physics else "蓝方 V6 获胜"))))
+                winner = "蓝方 V13 获胜" if v13_aligned else ("蓝方 V12 获胜" if v12_preheal else ("蓝方 V11 获胜" if v11_tactical else ("蓝方 V10 获胜" if v10_imca else ("蓝方 V9 获胜" if v9_realistic else ("蓝方 V8 获胜" if v8_physics else "蓝方 V6 获胜")))))
             elif outcome < 0:
                 winner = "红方获胜"
             else:
@@ -1248,7 +1258,7 @@ def render_demo(
 
         # Clean 2-column HP bar grid with compact V8/V9 ammo/phase/status tags
         bars_grid = [
-            (("蓝哨兵(V12)" if v12_preheal else ("蓝哨兵(V11)" if v11_tactical else ("蓝哨兵(V10)" if v10_imca else ("蓝哨兵(V9)" if v9_realistic else ("蓝哨兵(V8)" if v8_physics else "蓝哨兵(V6)"))))), b_s["hp"], b_s["max_hp"], True, f"弹{b_s['ammo']}" if v8_physics else "", ammo_col),
+            (("蓝哨兵(V13)" if v13_aligned else ("蓝哨兵(V12)" if v12_preheal else ("蓝哨兵(V11)" if v11_tactical else ("蓝哨兵(V10)" if v10_imca else ("蓝哨兵(V9)" if v9_realistic else ("蓝哨兵(V8)" if v8_physics else "蓝哨兵(V6)")))))), b_s["hp"], b_s["max_hp"], True, f"弹{b_s['ammo']}" if v8_physics else "", ammo_col),
             ("红哨兵", r_s["hp"], r_s["max_hp"], False, f"弹{r_s['ammo']}" if v8_physics else "", ammo_col),
             ("蓝重装", b_he["hp"], b_he["max_hp"], True, _heavy_tag(b_he, fr["b_asm"]) if v8_physics else f"L{fr['b_asm']}", (255, 214, 102)),
             ("红重装", r_he["hp"], r_he["max_hp"], False, _heavy_tag(r_he, fr["r_asm"]) if v8_physics else f"L{fr['r_asm']}", (255, 214, 102)),
@@ -1354,6 +1364,11 @@ def main() -> None:
         action="store_true",
         help="Enable V12 IMCA (official Base Starting Zone spawn, strict weakened/OOC, 192->14 single-model Pre-Heal)",
     )
+    parser.add_argument(
+        "--v13",
+        action="store_true",
+        help="Enable V13 IMCA (Commit A/B aligned physics, chase & active push, 192->14)",
+    )
     parser.add_argument("--speed", type=int, default=1, help="Playback speed multiplier (1 or 2)")
     parser.add_argument(
         "--preset",
@@ -1383,11 +1398,12 @@ def main() -> None:
         out_mp4,
         preview_dir,
         ffmpeg,
-        v8_physics=args.v8_physics or args.v9_realistic or args.v10 or args.v11 or args.v12,
-        v9_realistic=args.v9_realistic or args.v10 or args.v11 or args.v12,
-        v10_imca=args.v10 or args.v11 or args.v12,
-        v11_tactical=args.v11 or args.v12,
-        v12_preheal=args.v12,
+        v8_physics=args.v8_physics or args.v9_realistic or args.v10 or args.v11 or args.v12 or args.v13,
+        v9_realistic=args.v9_realistic or args.v10 or args.v11 or args.v12 or args.v13,
+        v10_imca=args.v10 or args.v11 or args.v12 or args.v13,
+        v11_tactical=args.v11 or args.v12 or args.v13,
+        v12_preheal=args.v12 or args.v13,
+        v13_aligned=args.v13,
         speed=args.speed,
         preset=args.preset,
         comms=args.comms,
