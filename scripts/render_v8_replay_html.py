@@ -143,6 +143,7 @@ PRESET_ZH: Dict[str, str] = {
     "rush_outpost": "强拆前哨流",
     "defend_counter": "防守反击流",
     "anti_heavy": "针对重装流",
+    "blitz_base": "暴力炸鱼流",
 }
 
 

@@ -912,8 +912,15 @@ def run_audit_episode(
                 sentry_tunnel_anchor[sid] = (sr.x, sr.y)
 
             # Action-lock check: requested goal differs from accepted planned_goal by >1.5m while stalled
-            # (<0.30m net progress OR frozen at old planned_goal) for >4.0s, excluding safety takeovers.
+            # (<0.30m net progress OR frozen at old planned_goal) for >4.0s, excluding safety takeovers
+            # and legitimate waits outside a narrow chokepoint physically sealed by a dead robot corpse.
             in_safety_takeover = bool(sr.weakened or sr.needs_supply_heal or sr.ammo <= 0)
+            in_corpse_sealed_wait = bool(
+                getattr(env.config, "dead_robots_remain_solid_obstacles", False)
+                and (not sr.waypoints)
+                and (not env._is_passage_point(sr.x, sr.y))
+                and bool(env._corpse_blocked_disks(sr, goal=sr.requested_goal_xy))
+            )
             req_gap_m = math.hypot(
                 sr.requested_goal_xy[0] - sr.planned_goal_xy[0],
                 sr.requested_goal_xy[1] - sr.planned_goal_xy[1],
@@ -922,7 +929,7 @@ def run_audit_episode(
             moved_since_lock_anchor = math.hypot(
                 sr.x - sentry_action_lock_anchor[sid][0], sr.y - sentry_action_lock_anchor[sid][1]
             ) >= 0.30
-            if (not in_safety_takeover) and req_gap_m > 1.5 and (at_planned_goal or not moved_since_lock_anchor):
+            if (not in_safety_takeover) and (not in_corpse_sealed_wait) and req_gap_m > 1.5 and (at_planned_goal or not moved_since_lock_anchor):
                 sentry_action_lock_s[sid] += dt_step
                 if sentry_action_lock_s[sid] > 4.0:
                     sentry_action_lock_events.append(

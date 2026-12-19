@@ -535,9 +535,13 @@ def align_waypoints_to_doghole_corridor(
             continue
         going_north = dy_net > 0.0
 
-        # Build monotonic centerline spine points along x = cx (never backtracking behind entry_from)
-        y_mouth_in = (y_lo - 0.11) if going_north else (y_hi + 0.11)
-        y_mouth_out = (y_hi + 0.08) if going_north else (y_lo - 0.08)
+        # Build monotonic centerline spine points along x = cx (strictly outside CAD tunnel/passage bounds)
+        # CAD tunnel spans [6.20, 7.50] (North) and [-4.30, -3.00] (South), so y_lo-0.20 and y_hi+0.11
+        # both sit cleanly outside `_is_passage_point` while preserving optimal pre-alignment geometry.
+        y_mouth_lo = y_lo - 0.20
+        y_mouth_hi = y_hi + 0.11
+        y_mouth_in = y_mouth_lo if going_north else y_mouth_hi
+        y_mouth_out = y_mouth_hi if going_north else y_mouth_lo
         y_app = y_app_lo if going_north else y_app_hi
         y_dep = y_app_hi if going_north else y_app_lo
 

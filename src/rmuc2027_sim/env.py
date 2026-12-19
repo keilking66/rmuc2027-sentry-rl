@@ -2348,10 +2348,15 @@ class RMUC2027SentryEnv:
         robot: RobotState,
         goal: Optional[Tuple[float, float]] = None,
     ) -> Tuple[Tuple[float, float, float], ...]:
-        """Persistent obstacle disks for currently dead robots (active until respawn) under solid-corpse physics."""
+        """Persistent obstacle disks for dead robots sealing narrow passages (active until respawn).
+
+        In open areas, dead corpses are enforced by solid circle collision + proactive local avoidance
+        (and tight stall detour disks if needed) without over-inflating 1.5m lanes in global A*.
+        Inside a 4cm-slit narrow tunnel/doghole, a persistent 0.24m disk cleanly seals the slit until
+        the corpse respawns while leaving adjacent roads and supply exits 100% unobstructed.
+        """
         if not (self.config.dead_robots_remain_solid_obstacles and self.config.enable_robot_collision):
             return ()
-        r_self = self._robot_collision_radius(robot)
         disks: List[Tuple[float, float, float]] = []
         for oid in self._robot_order:
             if oid == robot.robot_id:
@@ -2359,13 +2364,12 @@ class RMUC2027SentryEnv:
             o = self.robots[oid]
             if o.alive:
                 continue
-            base_rad = r_self + self._robot_collision_radius(o) + 0.06
+            if not self._is_passage_point(o.x, o.y):
+                continue
             d_robot = math.hypot(o.x - robot.x, o.y - robot.y)
             d_goal = math.hypot(o.x - goal[0], o.y - goal[1]) if goal is not None else 99.0
-            # Never drop the corpse disk when standing beside its bumper; cap radius just shy of start/goal
-            # so the corpse center always seals narrow dogholes while leaving start/goal cells open!
-            rad = min(base_rad, max(0.18, d_robot - 0.08), max(0.18, d_goal - 0.08))
-            if d_robot <= 0.20 or d_goal <= 0.20:
+            rad = min(0.24, max(0.14, d_robot - 0.08), max(0.14, d_goal - 0.08))
+            if d_robot <= 0.16 or d_goal <= 0.16:
                 continue
             disks.append((float(o.x), float(o.y), float(rad)))
         return tuple(disks)
@@ -2893,16 +2897,16 @@ class RMUC2027SentryEnv:
                     nearest_d = od
                     nearest_blk = o
             if nearest_blk is not None:
-                # Only record transient 3.5s blocked-disk for LIVE blockers; dead corpses already have
-                # persistent start-cell-safe `_corpse_blocked_disks` until respawn!
-                if nearest_blk.alive:
-                    r_blk = min(
-                        0.95,
+                # Record transient 3.5s blocked-disk for LIVE blockers or OPEN-FIELD corpses
+                # (passage corpses already have persistent `_corpse_blocked_disks` until respawn).
+                if nearest_blk.alive or (not self._is_passage_point(nearest_blk.x, nearest_blk.y)):
+                    base_blk = (
                         self._robot_collision_radius(robot.role)
                         + self._robot_collision_radius(nearest_blk.role)
-                        + 0.35,
+                        + (0.35 if nearest_blk.alive else 0.05)
                     )
-                    r_blk = min(r_blk, max(0.18, nearest_d - 0.08))
+                    r_blk = min(0.95 if nearest_blk.alive else 0.42, base_blk)
+                    r_blk = min(r_blk, max(0.16, nearest_d - 0.08))
                     now_t = float(self.match_time_s)
                     robot.detour_blocked_disks = [
                         d for d in robot.detour_blocked_disks
@@ -3655,6 +3659,11 @@ class RMUC2027SentryEnv:
                         or (enemy_outpost_dead_o and ally_deep_o and self.match_time_s >= 150.0)
                     ):
                         max_m = min(max_m, 0.70)
+                    elif self.config.enable_v13_1_opening_presets:
+                        ctx_o = self._effective_semantic_context(team)
+                        if ctx_o is not None and ctx_o.get("tactic") == "push" and ctx_o.get("priority") in ("base", "outpost"):
+                            # V13.1: Keep blitz_base deep in enemy rear & rush_outpost inside 5-6.3m firing pocket
+                            max_m = min(max_m, 0.60)
             snap_arena = self._nav_arena_for_robot(sentry)
             base_z = _arena_elevation(self.arena, target[0], target[1])
             chosen_target = target
@@ -7013,7 +7022,11 @@ class RMUC2027SentryEnv:
                 # waypoint precisely when the shortcut check above refused it.
                 stop_distance = (
                     1e-9 if (step_limit is not None or self.config.fix_non_sentry_navigation) and len(r.waypoints) > 1
-                    else 0.005 if step_limit is not None else 0.15
+                    else (
+                        self._sentry27_params.goal_tolerance_m
+                        if (self.config.enable_sentry27_nav_model and r.role == "sentry")
+                        else (0.005 if step_limit is not None else 0.15)
+                    )
                 )
                 if dist > stop_distance:
                     ux_raw, uy_raw = dx / dist, dy / dist

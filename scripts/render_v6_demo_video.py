@@ -72,6 +72,7 @@ PRESET_ZH = {
     "rush_outpost": "强拆前哨",
     "defend_counter": "防守反击",
     "anti_heavy": "针对重装",
+    "blitz_base": "暴力炸鱼",
 }
 PHASE_ZH = {
     "mining": "采矿",
