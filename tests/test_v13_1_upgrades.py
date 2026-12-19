@@ -79,6 +79,13 @@ def test_v13_1_outpost_range_6p3m_and_distance_hit_curve(cad_arena):
     p_stop_close = env._outpost_hit_probability(bs, pos_side="red")
     assert p_stop_close == pytest.approx(0.99, abs=0.01)
 
+    # 3) Elevated highland z >= 0.25m even at d = 5.63m -> 97% spinning / 99% stopped
+    env.outpost_spinning["red_outpost_pos"] = True
+    bs.x, bs.y, bs.z = 2.50, -2.90, 0.30
+    assert env._outpost_hit_probability(bs, pos_side="red") == pytest.approx(0.97, abs=0.01)
+    env.outpost_spinning["red_outpost_pos"] = False
+    assert env._outpost_hit_probability(bs, pos_side="red") == pytest.approx(0.99, abs=0.01)
+
 
 def test_v13_1_dead_robots_remain_solid_and_block_bullets(cad_arena):
     """Dead robots remain immovable solid obstacles (no walking over corpses) and occlude low flat shots."""
@@ -176,13 +183,103 @@ def test_v13_1_five_distinct_openings_and_comms_dropout_isolation(cad_arena):
         anchors["blitz_base"][1] - anchors["anti_heavy"][1],
     ) > 2.5
 
-    # Comms dropout isolation: blitz_base queue must NOT bypass comms-off mask in _resolve_tactical_target
+    # Comms dropout isolation: online set_semantic_queue & radar_replace_queue after comms-off reset
+    # must NEVER leak context into obs, _resolve_tactical_target, reward, or outpost targeting!
     cfg_nc = MatchConfig.v13_1_imca_openings(domain_randomization=False, radar_comms_probability=0.0)
     env_nc = RMUC2027SentryEnv(arena=cad_arena, config=cfg_nc, seed=405)
     env_nc.set_semantic_queue("blue", build_preset_queue("blitz_base", team="blue"))
     env_nc.reset(seed=405)
+    # Online queue injection AFTER comms-off reset (GPT P1#4 probe)
+    env_nc.set_semantic_queue("blue", build_preset_queue("rush_outpost", team="blue"))
+    assert env_nc.current_semantic_context["blue"] is None
+    assert env_nc._effective_semantic_context("blue") is None
+    obs_nc = env_nc._build_observation()
+    assert obs_nc.shape == (192,)
+    assert float(obs_nc[160:192].max()) == 0.0 and float(obs_nc[160:192].min()) == 0.0
     pt_nc = env_nc._resolve_tactical_target("blue", int(TacticalAction.HARASS_ENEMY_MINER))
-    assert pt_nc[0] > -6.5, f"Comms dropout leaked blitz_base preset into target: {pt_nc}"
+    assert pt_nc[0] < -4.0 and pt_nc[0] > -6.5, f"Comms dropout leaked online preset into target: {pt_nc}"
+
+
+def test_v13_1_corpse_blocked_doghole_bidirectional_and_respawn_recovery(cad_arena):
+    """GPT P1#1 probe: corpse blocking narrow doghole triggers clean exit & outside wait (no ping-pong)
+    in both directions, then resumes cleanly once corpse respawns."""
+    cfg = MatchConfig.v13_1_imca_openings(domain_randomization=False)
+    env = RMUC2027SentryEnv(arena=cad_arena, config=cfg, seed=405)
+    env.reset(seed=405)
+    for rid, r in env.robots.items():
+        if rid not in ("blue_sentry", "blue_standard"):
+            r.alive = False
+            r.hp = 0.0
+            r.x, r.y = 11.5 if r.team == "blue" else -11.5, 6.5 if r.team == "blue" else -3.5
+            r.respawn_required_s = 999.0
+
+    bs = env.robots["blue_sentry"]
+    corpse = env.robots["blue_standard"]
+    corpse.alive = False
+    corpse.hp = 0.0
+    corpse.respawn_required_s = 999.0
+
+    # Direction 1: Northbound blocked by corpse at (4.68, 7.15)
+    corpse.x, corpse.y, corpse.z = 4.68, 7.15, 0.0
+    env._reset_robot_nav_state(bs)
+    bs.navigation_replans = 0
+    bs.x, bs.y, bs.z = 4.68, 6.45, 0.0
+    bs.waypoints = [(4.68, 7.53), (4.68, 7.95)]
+    bs.planned_goal_xy = (4.68, 7.95)
+    bs.requested_goal_xy = (4.68, 7.95)
+    bs.target_xy = (4.68, 7.95)
+    env._refresh_sentry27_speed_profile(bs)
+    for _ in range(250):
+        env._physics_substep(0.04)
+    assert not env._is_passage_point(bs.x, bs.y), f"Northbound sentry stuck in tunnel: ({bs.x:.2f},{bs.y:.2f})"
+    assert bs.y < 6.0 and bs.navigation_replans <= 3, f"Unexpected ping-pong: y={bs.y:.2f}, replans={bs.navigation_replans}"
+    assert abs(corpse.x - 4.68) < 1e-6 and abs(corpse.y - 7.15) < 1e-6
+
+    # Direction 2: Southbound blocked by corpse at (4.68, 6.75)
+    corpse.x, corpse.y, corpse.z = 4.68, 6.75, 0.0
+    env._reset_robot_nav_state(bs)
+    bs.navigation_replans = 0
+    bs.x, bs.y, bs.z = 4.68, 7.40, 0.0
+    bs.waypoints = [(4.68, 6.24), (4.68, 5.75)]
+    bs.planned_goal_xy = (4.68, 5.75)
+    bs.requested_goal_xy = (4.68, 5.75)
+    bs.target_xy = (4.68, 5.75)
+    env._refresh_sentry27_speed_profile(bs)
+    for _ in range(250):
+        env._physics_substep(0.04)
+    assert not env._is_passage_point(bs.x, bs.y), f"Southbound sentry stuck in tunnel: ({bs.x:.2f},{bs.y:.2f})"
+    assert bs.y > 7.6 and bs.navigation_replans <= 3, f"Unexpected ping-pong: y={bs.y:.2f}, replans={bs.navigation_replans}"
+    assert abs(corpse.x - 4.68) < 1e-6 and abs(corpse.y - 6.75) < 1e-6
+
+    # Recovery after corpse respawns and clears tunnel
+    corpse.alive = True
+    corpse.hp = corpse.max_hp
+    corpse.x, corpse.y = 8.0, 2.0
+    env._plan_waypoints(bs, (4.68, 5.75))
+    for _ in range(150):
+        env._physics_substep(0.04)
+    assert math.hypot(bs.x - 4.68, bs.y - 5.75) <= 0.25, f"Failed to traverse after respawn: ({bs.x:.2f},{bs.y:.2f})"
+
+
+def test_v13_1_double_frozen_pinned_heavy_vs_corpse_never_moves_corpse(cad_arena):
+    """GPT P1#3 probe: overlapping a pinned mounting Heavy with a dead corpse must NEVER move the dead corpse."""
+    from rmuc2027_sim.env import HeroEngineerPhase
+
+    cfg = MatchConfig.v13_1_imca_openings(domain_randomization=False)
+    env = RMUC2027SentryEnv(arena=cad_arena, config=cfg, seed=406)
+    env.reset(seed=406)
+    he = env.robots["blue_hero_engineer"]
+    corpse = env.robots["blue_sentry"]
+    he.alive = True
+    he.phase = HeroEngineerPhase.MOUNTING_BARREL
+    he.x, he.y, he.z = 7.0, 2.0, 0.0
+    corpse.alive = False
+    corpse.hp = 0.0
+    corpse.x, corpse.y, corpse.z = 7.25, 2.0, 0.0  # overlapping (< r_he + r_s)
+    env._resolve_robot_collisions()
+    assert corpse.x == pytest.approx(7.25, abs=1e-9)
+    assert corpse.y == pytest.approx(2.0, abs=1e-9)
+    assert math.hypot(he.x - corpse.x, he.y - corpse.y) >= env._robot_collision_radius(he) + env._robot_collision_radius(corpse) - 1e-3
 
 
 def test_v13_1_train_and_eval_config_parity():

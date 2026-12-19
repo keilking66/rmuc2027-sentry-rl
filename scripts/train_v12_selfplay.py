@@ -435,10 +435,11 @@ def evaluate_v12(
     v11_opps = [("v11_4", v11_eval_fn, True)]
     peer_opps = [("v12_peer", v12_peer_fn, True)] if v12_peer_fn is not None else v11_opps
 
-    scr_wr, scr_acc, scr_ctrl, v1 = _run_batch(scr_opps, 8, comms_prob=1.0, seed_offset=100)
-    v11_wr, v11_acc, v11_ctrl, v2 = _run_batch(v11_opps, 6, comms_prob=1.0, seed_offset=1100)
-    peer_wr, peer_acc, peer_ctrl, v3 = _run_batch(peer_opps, 6, comms_prob=1.0, seed_offset=2100)
-    nc_wr, nc_acc, nc_ctrl, v4 = _run_batch(v11_opps, 4, comms_prob=0.0, seed_offset=3100)
+    nc_n = max(4, len(PRESET_TACTIC_NAMES))
+    scr_wr, scr_acc, scr_ctrl, v1 = _run_batch(scr_opps, 10, comms_prob=1.0, seed_offset=100)
+    v11_wr, v11_acc, v11_ctrl, v2 = _run_batch(v11_opps, 5, comms_prob=1.0, seed_offset=1100)
+    peer_wr, peer_acc, peer_ctrl, v3 = _run_batch(peer_opps, 5, comms_prob=1.0, seed_offset=2100)
+    nc_wr, nc_acc, nc_ctrl, v4 = _run_batch(v11_opps, nc_n, comms_prob=0.0, seed_offset=3100)
     total_viol = v1 + v2 + v3 + v4
 
     total_g = max(1, sum(goal_counts.values()))

@@ -2068,6 +2068,12 @@ class RMUC2027SentryEnv:
             )
         return cloned
 
+    def _effective_semantic_context(self, team: str) -> Optional[Dict[str, str]]:
+        """Single source of truth for active semantic context, strictly returning None under comms dropout."""
+        if self.config.enable_comms_dropout and not self.team_has_radar_comms.get(team, True):
+            return None
+        return self.current_semantic_context.get(team)
+
     def set_semantic_queue(self, team: str, queue: SemanticQueue) -> None:
         """Inject an external SemanticQueue (e.g., from radar module) for `team`."""
         if team not in ("blue", "red"):
@@ -2076,7 +2082,10 @@ class RMUC2027SentryEnv:
         if team in self.semantic_directors:
             live_q = self._clone_semantic_queue(queue)
             self.semantic_directors[team].queue = live_q
-            self.current_semantic_context[team] = live_q.current_context()
+            if self.config.enable_comms_dropout and not self.team_has_radar_comms.get(team, True):
+                self.current_semantic_context[team] = None
+            else:
+                self.current_semantic_context[team] = live_q.current_context()
 
     def radar_replace_queue(
         self,
@@ -2090,7 +2099,10 @@ class RMUC2027SentryEnv:
             raise RuntimeError("Semantic queue is not enabled; set MatchConfig(enable_semantic_queue=True).")
         q = self.semantic_directors[team].queue
         q.replace(queue_id, items, fallback, expected_revision=q.revision)
-        self.current_semantic_context[team] = q.current_context()
+        if self.config.enable_comms_dropout and not self.team_has_radar_comms.get(team, True):
+            self.current_semantic_context[team] = None
+        else:
+            self.current_semantic_context[team] = q.current_context()
 
     def radar_edit_queue(self, team: str, operations: List[Dict[str, Any]]) -> None:
         """Atomically edit pending items in `team`'s live SemanticQueue."""
@@ -2098,7 +2110,10 @@ class RMUC2027SentryEnv:
             raise RuntimeError("Semantic queue is not enabled; set MatchConfig(enable_semantic_queue=True).")
         q = self.semantic_directors[team].queue
         q.edit(operations, expected_revision=q.revision)
-        self.current_semantic_context[team] = q.current_context()
+        if self.config.enable_comms_dropout and not self.team_has_radar_comms.get(team, True):
+            self.current_semantic_context[team] = None
+        else:
+            self.current_semantic_context[team] = q.current_context()
 
     def get_semantic_queue_snapshot(self, team: str = "blue") -> Optional[Dict[str, Any]]:
         """Return full read-only snapshot of `team`'s SemanticQueue for replay or UI."""
@@ -2328,6 +2343,57 @@ class RMUC2027SentryEnv:
         robot.detour_blocked_disks = kept
         return tuple((d[0], d[1], d[2]) for d in kept)
 
+    def _corpse_blocked_disks(
+        self,
+        robot: RobotState,
+        goal: Optional[Tuple[float, float]] = None,
+    ) -> Tuple[Tuple[float, float, float], ...]:
+        """Persistent obstacle disks for currently dead robots (active until respawn) under solid-corpse physics."""
+        if not (self.config.dead_robots_remain_solid_obstacles and self.config.enable_robot_collision):
+            return ()
+        r_self = self._robot_collision_radius(robot)
+        disks: List[Tuple[float, float, float]] = []
+        for oid in self._robot_order:
+            if oid == robot.robot_id:
+                continue
+            o = self.robots[oid]
+            if o.alive:
+                continue
+            base_rad = r_self + self._robot_collision_radius(o) + 0.06
+            d_robot = math.hypot(o.x - robot.x, o.y - robot.y)
+            d_goal = math.hypot(o.x - goal[0], o.y - goal[1]) if goal is not None else 99.0
+            # Never drop the corpse disk when standing beside its bumper; cap radius just shy of start/goal
+            # so the corpse center always seals narrow dogholes while leaving start/goal cells open!
+            rad = min(base_rad, max(0.18, d_robot - 0.08), max(0.18, d_goal - 0.08))
+            if d_robot <= 0.20 or d_goal <= 0.20:
+                continue
+            disks.append((float(o.x), float(o.y), float(rad)))
+        return tuple(disks)
+
+    @staticmethod
+    def _segment_hits_disks(
+        p0: Tuple[float, float],
+        p1: Tuple[float, float],
+        disks: Tuple[Tuple[float, float, float], ...],
+    ) -> bool:
+        """True iff straight segment p0->p1 intersects any (cx, cy, r) obstacle disk."""
+        if not disks:
+            return False
+        dx = p1[0] - p0[0]
+        dy = p1[1] - p0[1]
+        len2 = dx * dx + dy * dy
+        for cx, cy, rad in disks:
+            if len2 <= 1e-9:
+                if math.hypot(p0[0] - cx, p0[1] - cy) <= rad:
+                    return True
+                continue
+            u = max(0.0, min(1.0, ((cx - p0[0]) * dx + (cy - p0[1]) * dy) / len2))
+            px = p0[0] + u * dx
+            py = p0[1] + u * dy
+            if math.hypot(px - cx, py - cy) <= rad:
+                return True
+        return False
+
     def _plan_height_aware_path(
         self, robot: RobotState, goal: Tuple[float, float], limit: float
     ) -> List[Tuple[float, float]]:
@@ -2338,21 +2404,50 @@ class RMUC2027SentryEnv:
             start = _snap_to_navigable(arena, *start)
         if not arena.is_navigable(*goal):
             goal = _snap_to_navigable(arena, *goal)
-        active_disks = self._active_detour_disks(robot)
-        if (not active_disks) and arena.can_move(start, goal, max_step_m=limit) and self._segment_avoids_restricted(
-            robot.team, start, goal
+        temp_disks = self._active_detour_disks(robot)
+        corpse_disks = self._corpse_blocked_disks(robot, goal=goal)
+        all_disks = corpse_disks + temp_disks
+        if (
+            (not all_disks)
+            and arena.can_move(start, goal, max_step_m=limit)
+            and self._segment_avoids_restricted(robot.team, start, goal)
         ):
             return [goal]
-        if active_disks:
+        if all_disks:
             raw_det = arena.astar_path(
-                start, goal, max_step_m=limit, heuristic_weight=1.5, blocked_disks=active_disks
+                start, goal, max_step_m=limit, heuristic_weight=1.5, blocked_disks=all_disks
             )
+            if (not raw_det) and temp_disks and corpse_disks:
+                # Drop only transient live-robot disks; keep persistent corpse disks intact
+                raw_det = arena.astar_path(
+                    start, goal, max_step_m=limit, heuristic_weight=1.5, blocked_disks=corpse_disks
+                )
             if raw_det:
                 pts_det: List[Tuple[float, float]] = []
                 for idx in range(4, len(raw_det) - 1, 4):
                     pts_det.append(raw_det[idx])
                 pts_det.append(goal)
+                if (self.config.enable_sentry27_nav_model or self.config.enable_v13_aligned_physics) and pts_det:
+                    pts_det = align_waypoints_to_doghole_corridor(
+                        start,
+                        pts_det,
+                        lambda a, b: arena.can_move(a, b, max_step_m=limit)
+                        and not self._segment_hits_disks(a, b, corpse_disks),
+                    )
                 return pts_det
+            if corpse_disks:
+                # Goal is completely sealed behind a dead corpse: wait cleanly outside passage instead of ping-ponging!
+                if self._is_passage_point(robot.x, robot.y):
+                    supply_fb = _semantic_anchor(self.arena, "supply", robot.team)
+                    exit_pt = self._find_local_tunnel_exit(robot, supply_fb)
+                    if math.hypot(exit_pt[0] - robot.x, exit_pt[1] - robot.y) > 0.25:
+                        raw_ex = arena.astar_path(
+                            start, exit_pt, max_step_m=limit, heuristic_weight=1.5, blocked_disks=corpse_disks
+                        )
+                        if raw_ex:
+                            pts_ex = [raw_ex[idx] for idx in range(4, len(raw_ex) - 1, 4)] + [exit_pt]
+                            return pts_ex
+                return []
 
         # Reuse routes between nearby positions with clear access to the same grid anchors.
         def anchor(point: Tuple[float, float]) -> Tuple[int, int]:
@@ -2533,9 +2628,17 @@ class RMUC2027SentryEnv:
         fallback: Tuple[float, float],
     ) -> Tuple[float, float]:
         """Find nearest reachable non-tunnel local exit from inside a tunnel (fallback to supply only if unreachable)."""
+        from .sentry27_nav import NARROW_DOGHOLE_CORRIDORS
+
         nav_a = self._nav_arena_for_robot(r)
         step_lim = self._step_limit(r)
         candidates: List[Tuple[float, Tuple[float, float]]] = []
+        # Prioritize exact unobstructed centerline mouths for registered narrow dogholes
+        for cx, y_lo, y_hi, y_app_lo, y_app_hi in NARROW_DOGHOLE_CORRIDORS:
+            if abs(r.x - cx) <= 1.0 and (y_lo - 0.5 <= r.y <= y_hi + 0.5):
+                for my in (y_app_lo, y_app_hi):
+                    if _arena_is_passable(nav_a, cx, my) and not self.is_in_restricted_zone(r.team, cx, my):
+                        candidates.append((math.hypot(cx - r.x, my - r.y), (float(cx), float(my))))
         for r_m in (0.9, 1.4, 2.0, 2.6, 3.2):
             for ang_idx in range(16):
                 ang = (2.0 * math.pi * ang_idx) / 16.0
@@ -2559,12 +2662,15 @@ class RMUC2027SentryEnv:
         candidates.sort(key=lambda item: item[0])
         if isinstance(nav_a, ArenaMap25D):
             p0 = (r.x, r.y) if nav_a.is_navigable(r.x, r.y) else _snap_to_navigable(nav_a, r.x, r.y)
+            corpse_disks = self._corpse_blocked_disks(r)
             for _, cand in candidates[:12]:
                 p1 = cand if nav_a.is_navigable(*cand) else _snap_to_navigable(nav_a, *cand)
                 if step_lim is not None:
-                    route = nav_a.astar_path(p0, p1, max_step_m=step_lim, heuristic_weight=1.5)
+                    route = nav_a.astar_path(
+                        p0, p1, max_step_m=step_lim, heuristic_weight=1.5, blocked_disks=corpse_disks
+                    )
                 else:
-                    route = nav_a.astar_path(p0, p1, heuristic_weight=1.5)
+                    route = nav_a.astar_path(p0, p1, heuristic_weight=1.5, blocked_disks=corpse_disks)
                 if route:
                     return cand
         elif candidates:
@@ -2705,7 +2811,7 @@ class RMUC2027SentryEnv:
         ):
             robot.navigation_stall_s = 0.0
             return
-        tol = 0.005 if limit is not None else 0.35
+        tol = 0.12 if (self.config.enable_sentry27_nav_model and robot.role == "sentry") else (0.005 if limit is not None else 0.35)
         dist_to_target = math.hypot(robot.target_xy[0] - robot.x, robot.target_xy[1] - robot.y)
         if dist_to_target <= tol:
             robot.navigation_stall_s = 0.0
@@ -2726,7 +2832,7 @@ class RMUC2027SentryEnv:
                 else:
                     near_blk_orb = any(
                         oid != robot.robot_id
-                        and self.robots[oid].alive
+                        and (self.robots[oid].alive or self.config.dead_robots_remain_solid_obstacles)
                         and math.hypot(self.robots[oid].x - robot.x, self.robots[oid].y - robot.y) < 1.25
                         for oid in self._robot_order
                     )
@@ -2752,11 +2858,11 @@ class RMUC2027SentryEnv:
         stall_thresh = 1.0 if limit is not None else 0.8
         if self.config.enable_proactive_local_avoidance:
             if not robot.waypoints and dist_to_target > 0.50:
-                stall_thresh = 0.0
+                stall_thresh = 0.8 if self._corpse_blocked_disks(robot, goal=robot.target_xy) else 0.0
             elif self.config.enable_robot_collision:
                 has_close_neighbor = any(
                     oid != robot.robot_id
-                    and self.robots[oid].alive
+                    and (self.robots[oid].alive or self.config.dead_robots_remain_solid_obstacles)
                     and math.hypot(self.robots[oid].x - robot.x, self.robots[oid].y - robot.y) < 1.15
                     for oid in self._robot_order
                 )
@@ -2787,69 +2893,104 @@ class RMUC2027SentryEnv:
                     nearest_d = od
                     nearest_blk = o
             if nearest_blk is not None:
-                # P1a (V12.8): Record a 3.5s blocked-disk memory around the blocking robot's chokepoint
-                # so A* routes cleanly around the open alternate exit instead of ping-ponging back!
-                r_blk = min(
-                    0.95,
-                    self._robot_collision_radius(robot.role)
-                    + self._robot_collision_radius(nearest_blk.role)
-                    + 0.35,
-                )
-                now_t = float(self.match_time_s)
-                robot.detour_blocked_disks = [
-                    d for d in robot.detour_blocked_disks
-                    if d[3] > now_t and math.hypot(d[0] - nearest_blk.x, d[1] - nearest_blk.y) >= 0.45
-                ][-2:]
-                robot.detour_blocked_disks.append((float(nearest_blk.x), float(nearest_blk.y), r_blk, now_t + 3.5))
-                # Candidate escape directions: perpendicular left/right and away from blocker
-                ax = (robot.x - nearest_blk.x) / nearest_d
-                ay = (robot.y - nearest_blk.y) / nearest_d
-                cands = (
-                    (-ay, ax),
-                    (ay, -ax),
-                    (ax, ay),
-                    (0.707 * (ax - ay), 0.707 * (ay + ax)),
-                    (0.707 * (ax + ay), 0.707 * (ay - ax)),
-                )
-                best_score = -1e9
-                for dx_u, dy_u in cands:
-                    for step_r in (1.15, 0.85, 0.55, 0.35):
-                        ex = robot.x + dx_u * step_r
-                        ey = robot.y + dy_u * step_r
-                        if (
-                            self._movement_clear(robot, ex, ey, limit)
-                            and not self.is_in_restricted_zone(robot.team, ex, ey)
-                            and math.hypot(ex - nearest_blk.x, ey - nearest_blk.y) > nearest_d + 0.15
-                        ):
-                            sc = 1.3 * math.hypot(ex - nearest_blk.x, ey - nearest_blk.y) - 0.35 * math.hypot(ex - goal[0], ey - goal[1])
-                            if sc > best_score:
-                                best_score = sc
-                                escape_pt = (ex, ey)
-                            break
+                # Only record transient 3.5s blocked-disk for LIVE blockers; dead corpses already have
+                # persistent start-cell-safe `_corpse_blocked_disks` until respawn!
+                if nearest_blk.alive:
+                    r_blk = min(
+                        0.95,
+                        self._robot_collision_radius(robot.role)
+                        + self._robot_collision_radius(nearest_blk.role)
+                        + 0.35,
+                    )
+                    r_blk = min(r_blk, max(0.18, nearest_d - 0.08))
+                    now_t = float(self.match_time_s)
+                    robot.detour_blocked_disks = [
+                        d for d in robot.detour_blocked_disks
+                        if d[3] > now_t and math.hypot(d[0] - nearest_blk.x, d[1] - nearest_blk.y) >= 0.45
+                    ][-2:]
+                    robot.detour_blocked_disks.append((float(nearest_blk.x), float(nearest_blk.y), r_blk, now_t + 3.5))
+                # Candidate escape directions: skip inside narrow tunnel (let A* exit cleanly via centerline mouth)
+                if not self._is_passage_point(robot.x, robot.y):
+                    ax = (robot.x - nearest_blk.x) / nearest_d
+                    ay = (robot.y - nearest_blk.y) / nearest_d
+                    cands = (
+                        (-ay, ax),
+                        (ay, -ax),
+                        (ax, ay),
+                        (0.707 * (ax - ay), 0.707 * (ay + ax)),
+                        (0.707 * (ax + ay), 0.707 * (ay - ax)),
+                    )
+                    best_score = -1e9
+                    for dx_u, dy_u in cands:
+                        for step_r in (1.15, 0.85, 0.55, 0.35):
+                            ex = robot.x + dx_u * step_r
+                            ey = robot.y + dy_u * step_r
+                            if (
+                                self._movement_clear(robot, ex, ey, limit)
+                                and not self.is_in_restricted_zone(robot.team, ex, ey)
+                                and math.hypot(ex - nearest_blk.x, ey - nearest_blk.y) > nearest_d + 0.15
+                            ):
+                                sc = 1.3 * math.hypot(ex - nearest_blk.x, ey - nearest_blk.y) - 0.35 * math.hypot(ex - goal[0], ey - goal[1])
+                                if sc > best_score:
+                                    best_score = sc
+                                    escape_pt = (ex, ey)
+                                break
 
-        active_disks = self._active_detour_disks(robot)
+        temp_disks = self._active_detour_disks(robot)
+        corpse_disks = self._corpse_blocked_disks(robot, goal=goal)
+        all_disks = corpse_disks + temp_disks
         start_pt = escape_pt if escape_pt is not None else (robot.x, robot.y)
         if limit is not None:
             p0 = start_pt if nav_arena.is_navigable(*start_pt) else _snap_to_navigable(nav_arena, *start_pt)
             p1 = goal if nav_arena.is_navigable(*goal) else _snap_to_navigable(nav_arena, *goal)
             route = (
-                nav_arena.astar_path(p0, p1, max_step_m=limit, heuristic_weight=1.5, blocked_disks=active_disks)
-                if active_disks
+                nav_arena.astar_path(p0, p1, max_step_m=limit, heuristic_weight=1.5, blocked_disks=all_disks)
+                if all_disks
                 else None
             )
-            if not route:
+            if (not route) and temp_disks:
                 robot.detour_blocked_disks.clear()
+                if corpse_disks:
+                    route = nav_arena.astar_path(
+                        p0, p1, max_step_m=limit, heuristic_weight=1.5, blocked_disks=corpse_disks
+                    )
+                else:
+                    route = nav_arena.astar_path(p0, p1, max_step_m=limit, heuristic_weight=1.5)
+            elif (not route) and (not corpse_disks):
                 route = nav_arena.astar_path(p0, p1, max_step_m=limit, heuristic_weight=1.5)
+            elif (not route) and corpse_disks:
+                # Goal completely sealed by a dead corpse: exit tunnel if inside, then hold cleanly outside until respawn
+                if self._is_passage_point(robot.x, robot.y):
+                    supply_fb = _semantic_anchor(self.arena, "supply", robot.team)
+                    exit_pt = self._find_local_tunnel_exit(robot, supply_fb)
+                    route = nav_arena.astar_path(
+                        p0, exit_pt, max_step_m=limit, heuristic_weight=1.5, blocked_disks=corpse_disks
+                    )
+                    if route:
+                        if robot.body_drive_27 is not None and robot.body_drive_27.passage_committed:
+                            robot.body_drive_27.clear_passage_lock(state="recovery", reason="corpse_blocked_tunnel")
+                            robot.body_drive_27.passage_recovery_cooldown_s = 1.5
+                        goal = exit_pt
+                        robot.target_xy = exit_pt
+                        robot.planned_goal_xy = exit_pt
+                else:
+                    robot.target_xy = (robot.x, robot.y)
+                    robot.planned_goal_xy = (robot.x, robot.y)
         else:
             p0 = _snap_to_navigable(nav_arena, *start_pt)
             p1 = _snap_to_navigable(nav_arena, goal[0], goal[1])
             raw = (
-                nav_arena.astar_path(p0, p1, heuristic_weight=1.5, blocked_disks=active_disks)
-                if active_disks
+                nav_arena.astar_path(p0, p1, heuristic_weight=1.5, blocked_disks=all_disks)
+                if all_disks
                 else None
             )
-            if not raw:
+            if (not raw) and temp_disks:
                 robot.detour_blocked_disks.clear()
+                if corpse_disks:
+                    raw = nav_arena.astar_path(p0, p1, heuristic_weight=1.5, blocked_disks=corpse_disks)
+                else:
+                    raw = nav_arena.astar_path(p0, p1, heuristic_weight=1.5)
+            elif (not raw) and (not corpse_disks):
                 raw = nav_arena.astar_path(p0, p1, heuristic_weight=1.5)
             if raw:
                 comp = self._compress_unrestricted_route(raw, nav_arena=nav_arena)
@@ -3190,11 +3331,7 @@ class RMUC2027SentryEnv:
                             best_chase_d = d_er
                             chase_target_xy = (float(er.x), float(er.y))
                 # V13.1 Preset-conditioned opening anchors (strictly obeys comms-dropout mask: ctx=None when offline!)
-                cur_ctx_open = (
-                    None
-                    if (self.config.enable_comms_dropout and not self.team_has_radar_comms.get(team, True))
-                    else self.current_semantic_context.get(team)
-                )
+                cur_ctx_open = self._effective_semantic_context(team)
                 is_blitz_base_open = bool(
                     self.config.enable_v13_1_opening_presets
                     and cur_ctx_open is not None
@@ -4163,11 +4300,7 @@ class RMUC2027SentryEnv:
                     # Under V13.1 `enable_v13_1_opening_presets`, condition opening reward on the active preset
                     # so all 5 openings (`central_control`, `rush_outpost`, `defend_counter`, `anti_heavy`,
                     # `blitz_base`) learn cleanly distinct early behaviors instead of collapsing to one rush!
-                    open_ctx_r = (
-                        None
-                        if (self.config.enable_comms_dropout and not self.team_has_radar_comms.get("blue", True))
-                        else self.current_semantic_context.get("blue")
-                    )
+                    open_ctx_r = self._effective_semantic_context("blue")
                     if (
                         self.config.enable_v13_1_opening_presets
                         and open_ctx_r is not None
@@ -4388,7 +4521,7 @@ class RMUC2027SentryEnv:
         offset_jitter: float = 0.0
         tasks_completed_delta: int = 0
         if self.config.enable_semantic_queue:
-            pre_step_ctx = self.current_semantic_context.get("blue")
+            pre_step_ctx = self._effective_semantic_context("blue")
             align_rew = self._semantic_alignment_reward(self._last_ego_action, pre_step_ctx)
             semantic_aligned = bool(align_rew > 0.0)
             # Low-HP self-preservation / Supply healing / post-respawn recovery override:
@@ -6624,7 +6757,15 @@ class RMUC2027SentryEnv:
 
                     a_frozen = (not ra.alive) or _is_heavy_pinned(ra)
                     b_frozen = (not rb.alive) or _is_heavy_pinned(rb)
-                    if a_frozen and not b_frozen:
+                    if a_frozen and b_frozen:
+                        # Double-frozen (e.g. pinned heavy vs dead corpse): dead corpse MUST never move
+                        if (not ra.alive) and rb.alive:
+                            wa, wb = 0.0, 1.0
+                        elif (not rb.alive) and ra.alive:
+                            wa, wb = 1.0, 0.0
+                        else:
+                            continue
+                    elif a_frozen and not b_frozen:
                         wa, wb = 0.0, 1.0
                     elif b_frozen and not a_frozen:
                         wa, wb = 1.0, 0.0
@@ -6994,12 +7135,14 @@ class RMUC2027SentryEnv:
                         if r.speed_profile_27 is not None and r.speed_profile_27.length_m > 0.15:
                             arc_now, _ = r.speed_profile_27.project_arc(r.x, r.y)
                             prof_v = r.speed_profile_27.speed_at(arc_now) * speed_mult
-                            if dist > p27.goal_tolerance_m:
+                            if len(r.waypoints) <= 1:
+                                prof_v = min(prof_v, math.sqrt(2.0 * p27.braking_accel_mps2 * max(0.0, dist - 0.08)))
+                            elif dist > p27.goal_tolerance_m:
                                 prof_v = max(prof_v, min(target_speed, max(0.25, math.sqrt(2.0 * p27.braking_accel_mps2 * dist))))
                             des_spd = min(des_spd, prof_v)
                             d_next_p = r.speed_profile_27.dist_to_next_passage(arc_now)
                         elif len(r.waypoints) <= 1:
-                            des_spd = min(des_spd, math.sqrt(2.0 * p27.braking_accel_mps2 * dist))
+                            des_spd = min(des_spd, math.sqrt(2.0 * p27.braking_accel_mps2 * max(0.0, dist - 0.08)))
 
                         can_lock_passage = (
                             (not final_in_tunnel)
@@ -7049,6 +7192,22 @@ class RMUC2027SentryEnv:
                                     )
                                     recovery_goal = req_g if math.hypot(req_g[0] - r.x, req_g[1] - r.y) > 0.5 else supply_fb
                                 self._plan_waypoints(r, recovery_goal)
+                                # Refresh corridor & direction immediately on this tick so we never execute old blocked PD
+                                active_corridor = (
+                                    detect_active_doghole_corridor(r.x, r.y, r.waypoints)
+                                    if (r.waypoints and cad_arena is not None)
+                                    else None
+                                )
+                                if r.waypoints:
+                                    tx, ty = r.waypoints[0]
+                                    dx, dy = tx - r.x, ty - r.y
+                                    dist = math.hypot(dx, dy)
+                                    if dist > 1e-9:
+                                        ux, uy = dx / dist, dy / dist
+                                    else:
+                                        ux, uy = 0.0, 0.0
+                                else:
+                                    ux, uy, des_spd = 0.0, 0.0, 0.0
 
                         if drv27.passage_settle_rem_s > 0.0:
                             drv27.passage_settle_rem_s = max(0.0, drv27.passage_settle_rem_s - dt)
@@ -7516,7 +7675,7 @@ class RMUC2027SentryEnv:
                 target_outpost_side is not None
                 and self.config.enable_semantic_queue
                 and shooter.role == "sentry"
-                and (self.current_semantic_context.get(shooter.team) or {}).get("priority") == "outpost"
+                and (self._effective_semantic_context(shooter.team) or {}).get("priority") == "outpost"
             )
             intercepted_enemy_target: Optional[RobotState] = None
             if target is None or prefer_outpost:
@@ -8094,7 +8253,7 @@ class RMUC2027SentryEnv:
         if self.config.enable_v13_1_outpost_ballistics:
             ox, oy = _objective_physical_center(self.arena, "outpost", side)
             d2d = math.hypot(ox - shooter.x, oy - shooter.y)
-            if d2d <= 3.5 or (shooter.z >= 0.25 and d2d <= 4.5):
+            if d2d <= 3.5 or shooter.z >= 0.25:
                 base_prob = 0.97 if spinning else 0.99
             elif d2d >= 5.0:
                 base_prob = 0.80 if spinning else 0.92
