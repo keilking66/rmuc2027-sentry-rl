@@ -527,10 +527,11 @@ def test_p1_1_gate2_negative_cases_and_mandatory_mirror_2095():
             "sentry_max_dwell_s": {"blue_sentry": 10.0, "red_sentry": 10.0},
         }
 
-    meta = {"model_sha256": "abc123"}
+    meta = {"model_sha256": "abc123", "goal_hysteresis_margin": 0.30}
     mirror_ok = _clean_ep(2095)
     mirror_ok["blue_model_sha256"] = "abc123"
     mirror_ok["red_model_sha256"] = "abc123"
+    mirror_ok["goal_hysteresis_margin"] = 0.30
 
     # 1) All clean + valid 2095 mirror -> PASS
     rep_pass = gate2.aggregate_and_evaluate(
@@ -544,7 +545,24 @@ def test_p1_1_gate2_negative_cases_and_mandatory_mirror_2095():
     )
     assert rep_no_m["overall_pass"] is False
 
-    # 3) Mismatched red hash in mirror_2095 -> FAIL
+    # 3) Missing/empty hashes (all None) or mismatched margin -> FAIL
+    mirror_none_hash = dict(mirror_ok, blue_model_sha256=None, red_model_sha256=None)
+    rep_none_hash = gate2.aggregate_and_evaluate(
+        [_clean_ep(990000)],
+        meta={"model_sha256": None, "goal_hysteresis_margin": 0.30},
+        v10_mode=True,
+        mirror_2095=mirror_none_hash,
+        require_mirror_2095=True,
+    )
+    assert rep_none_hash["overall_pass"] is False
+
+    mirror_bad_margin = dict(mirror_ok, goal_hysteresis_margin=0.0)
+    rep_bad_margin = gate2.aggregate_and_evaluate(
+        [_clean_ep(990000)], meta=meta, v10_mode=True, mirror_2095=mirror_bad_margin, require_mirror_2095=True
+    )
+    assert rep_bad_margin["overall_pass"] is False
+
+    # 4) Mismatched red hash in mirror_2095 -> FAIL
     mirror_bad_hash = dict(mirror_ok, red_model_sha256="other999")
     rep_bad_hash = gate2.aggregate_and_evaluate(
         [_clean_ep(990000)], meta=meta, v10_mode=True, mirror_2095=mirror_bad_hash, require_mirror_2095=True

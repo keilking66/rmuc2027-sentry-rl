@@ -1328,14 +1328,26 @@ def aggregate_and_evaluate(
         },
     ]
     if require_mirror_2095:
+        expected_sha = str(meta.get("model_sha256") or "").strip()
+        expected_margin = meta.get("goal_hysteresis_margin")
+        m_margin = mirror_2095.get("goal_hysteresis_margin") if mirror_2095 is not None else None
+        margin_ok = (
+            expected_margin is not None
+            and m_margin is not None
+            and math.isfinite(float(expected_margin))
+            and math.isfinite(float(m_margin))
+            and abs(float(m_margin) - float(expected_margin)) <= 1e-6
+        )
         m_ok = bool(
             mirror_2095 is not None
+            and bool(expected_sha)
             and mirror_2095.get("seed") == 2095
             and mirror_2095.get("preset") == "central_control"
             and mirror_2095.get("blue_archetype") == "miner_escort"
             and mirror_2095.get("red_archetype") == "miner_escort"
-            and mirror_2095.get("blue_model_sha256") == meta.get("model_sha256")
-            and mirror_2095.get("red_model_sha256") == meta.get("model_sha256")
+            and str(mirror_2095.get("blue_model_sha256") or "").strip() == expected_sha
+            and str(mirror_2095.get("red_model_sha256") or "").strip() == expected_sha
+            and margin_ok
             and int(mirror_2095.get("sentry_action_lock_count", 1)) == 0
             and int(mirror_2095.get("sentry_tunnel_stall_count", 1)) == 0
             and int(mirror_2095.get("sentry_lingering_lock_count", 1)) == 0
