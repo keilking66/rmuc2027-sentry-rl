@@ -567,3 +567,21 @@ def test_v13_2_midgame_outpost_routing_and_zero_comms_leak(cad_arena):
     tx2, ty2 = env._resolve_tactical_target("blue", TacticalAction.HARASS_ENEMY_MINER)
     assert tx1 == pytest.approx(tx2, abs=1e-6) and ty1 == pytest.approx(ty2, abs=1e-6)
     assert math.hypot(tx1 - 2.50, ty1 - (-2.90)) < 0.60
+
+
+def test_v13_2_corpse_plugging_doghole_exit_mouth_triggers_clean_detour(cad_arena):
+    """Gate 2 seed=990102 regression: a dead corpse 16cm outside South doghole exit (-4.69,-2.84)
+    physically plugs the exit and must be included in _corpse_blocked_disks so A* detours cleanly."""
+    cfg = MatchConfig.v13_1_imca_openings(domain_randomization=False)
+    env = RMUC2027SentryEnv(arena=cad_arena, config=cfg, seed=990102)
+    env.reset(seed=990102)
+    corpse = env.robots["red_standard_2"]
+    corpse.alive = False
+    corpse.hp = 0.0
+    corpse.x, corpse.y, corpse.z = -4.69, -2.84, 0.0
+    bs = env.robots["blue_sentry"]
+    bs.x, bs.y, bs.z = -4.67, -4.45, 0.0
+    disks = env._corpse_blocked_disks(bs, (-4.97, 2.90))
+    assert any(math.hypot(cx - corpse.x, cy - corpse.y) < 1e-6 and rad >= 0.30 for cx, cy, rad in disks), (
+        f"Expected corpse plugging doghole mouth to appear in _corpse_blocked_disks, got {disks}"
+    )

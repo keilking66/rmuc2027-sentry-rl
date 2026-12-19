@@ -2400,6 +2400,8 @@ class RMUC2027SentryEnv:
         """
         if not (self.config.dead_robots_remain_solid_obstacles and self.config.enable_robot_collision):
             return ()
+        from .sentry27_nav import NARROW_DOGHOLE_CORRIDORS
+
         disks: List[Tuple[float, float, float]] = []
         for oid in self._robot_order:
             if oid == robot.robot_id:
@@ -2407,11 +2409,15 @@ class RMUC2027SentryEnv:
             o = self.robots[oid]
             if o.alive:
                 continue
-            if not self._is_passage_point(o.x, o.y):
+            in_pass_or_mouth = self._is_passage_point(o.x, o.y) or any(
+                abs(o.x - cx) <= 0.45 and (y_lo - 0.50 <= o.y <= y_hi + 0.50)
+                for cx, y_lo, y_hi, _, _ in NARROW_DOGHOLE_CORRIDORS
+            )
+            if not in_pass_or_mouth:
                 continue
             d_robot = math.hypot(o.x - robot.x, o.y - robot.y)
             d_goal = math.hypot(o.x - goal[0], o.y - goal[1]) if goal is not None else 99.0
-            rad = min(0.24, max(0.14, d_robot - 0.08), max(0.14, d_goal - 0.08))
+            rad = min(0.36, max(0.14, d_robot - 0.08), max(0.14, d_goal - 0.08))
             if d_robot <= 0.16 or d_goal <= 0.16:
                 continue
             disks.append((float(o.x), float(o.y), float(rad)))
@@ -7359,9 +7365,11 @@ class RMUC2027SentryEnv:
                             drv27.passage_committed = True
                             drv27.passage_state = "pre_lock"
                             drv27.passage_lock_reason = "pre_lock_0p7m"
-                        elif not in_pass_now:
+                        elif (not in_pass_now) or (not r.waypoints):
                             if drv27.passage_committed:
-                                drv27.clear_passage_lock(reason="outside_passage")
+                                drv27.clear_passage_lock(
+                                    reason="waypoints_empty" if not r.waypoints else "outside_passage"
+                                )
 
                         # 4.0s arc-length no-progress watchdog: only genuine forward arc advancement resets timer
                         if drv27.passage_committed:
@@ -7721,6 +7729,12 @@ class RMUC2027SentryEnv:
 
             if cad_arena is not None:
                 self._recover_stalled_navigation(r, dt)
+                if (
+                    r.body_drive_27 is not None
+                    and r.body_drive_27.passage_committed
+                    and not r.waypoints
+                ):
+                    r.body_drive_27.clear_passage_lock(reason="waypoints_empty")
                 terrain_block = self._compute_terrain_fire_block_reason(
                     r, x_before, y_before, z_before, cad_arena, ordinary_step_limit
                 )

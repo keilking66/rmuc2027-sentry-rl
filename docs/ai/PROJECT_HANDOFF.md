@@ -1,8 +1,38 @@
-# RMUC2027 哨兵当前交接入口（V13.1 正式交付版：单模型 5 套赛前开局 + 真实浮动开符 + 强交战微调，Gate 2 11/11 ALL PASS）
+# RMUC2027 哨兵当前交接入口（V13.2 正式交付版：零顿挫过洞 + 中后期主动拆前哨 + 残血避险平衡，score=116.40，双种子集 Gate 2 11/11 ALL PASS）
 
-核对日期：2026-12-19 21:55（Asia/Shanghai）。项目：`/home/zwz666/rmuc2027_sentry_rl`（GitHub 仓库：`https://github.com/keilking66/rmuc2027-sentry-rl`）。
+核对日期：2026-12-19 23:06（Asia/Shanghai）。项目：`/home/zwz666/rmuc2027_sentry_rl`（GitHub 仓库：`https://github.com/keilking66/rmuc2027-sentry-rl`）。
 
-## ✅ 最新已完成阶段（V13.1：单模型 5 开局 + RMUC/RMUL 对齐物理 + 真实浮动开符 + 3 项视频实测仿真缺陷修复）
+## ✅ 最新已完成阶段（V13.2：方案 A — 3 项过洞零顿挫根治 + 全开局中后期拆前哨 + 残血避险平衡 + 160k 热启微调与 5 开局校准）
+
+### 1. 生产交付件（已入库 `releases/v13_2/` 并同步桌面交付包）
+- **单模型 TorchScript**：`releases/v13_2/sentry_policy_2027_v13_2_imca_openings.ts.pt`（`496 KiB`，SHA-256 `8582e2db5ce718e46af041cae4f0125cbaa03170186c5743599334236cec9a3a`，与 V12.0–V13.1 `float32[1, 192] → float32[1, 14]` 接口 100% 兼容，强制 `goal_hysteresis_margin=0.30`）。
+- **部署说明书**：`docs/V13_2_哨兵实车部署与接口约定说明书.md`（同步于 `/home/zwz666/桌面/RMUC2027_V13_2_哨兵模型交付包/`）。
+- **桌面最新视频/回放**：
+  - `/home/zwz666/桌面/RMUC2027_V13_2_暴力炸鱼实战视频.mp4`（2x 倍速，`viol=0`）
+  - `/home/zwz666/桌面/RMUC2027_V13_2_暴力炸鱼回放.html`（`227.0s` 蓝方基地摧毁胜，全 8 车狗洞顿挫 `0`，蓝哨敌前哨 6.3m 内 `182` 帧）
+  - `/home/zwz666/桌面/RMUC2027_V13_2_稳健控中回放.html`（`238.2s` 蓝方基地摧毁胜，全 8 车狗洞顿挫 `0`，蓝哨敌前哨 6.3m 内 `146` 帧）
+- **验收报告**：
+  - `releases/v13_2/v13_2_gate2_seed2090.json`：**标准 10 局 + `seed=2095` 镜像 `11/11 ALL PASS`**（前线无效冻结降至 **`0.44%`**，双侧动作锁 / 洞内卡死 / 遗留锁 / 非法地形 / 禁区全部 **`0`**）。
+  - `releases/v13_2/v13_2_gate2.json`：**留出 10 局（`base_seed=990000`）+ `seed=2095` 镜像 `11/11 ALL PASS`**（前线无效冻结 **`3.11%`**，双侧动作锁 / 洞内卡死 / 遗留锁 / 非法地形 / 禁区全部 **`0`**）。
+  - `releases/v13_2/v13_2_opening_calibration.json`：**25 局综合分 `116.40`**（`scr=100% / peer=100% / nc=80% / v11=80% / ctrl=+138.2 / lowSafe=0.88 / d/ep=1.28 / viol=0+0`），**5/5 开局分化全过**（`open_acc=99.2%`，100 步 TorchScript 误差 `0.00e+00`）。
+  - 全量功能与规则回归单元测试：**296/296 PASSED**。
+
+### 2. V13.2 核心改动清单
+- **3 项过洞零顿挫根治**：
+  1. `map_25d.py:with_doghole_yaw_aligned_clearance()` 将南北公路狗洞内部由 1 格（5 cm 细缝）放宽至对齐实车 `yaw_follow_only` 600 mm 折叠车体的 **3 格（0.15 m，±7.5 cm）** 通道（`floor_z <= 0.25m`，保留原始 CAD 墙体及 `with_tunnels_blocked()`）；
+  2. `sentry27_nav.py` 强制横向切入洞口（`|x - cx| > 0.04m`）插入洞口外对中点 `(cx, y_mouth_in)`，并将横向控制升级为**真实制动包络（`a_lat_brake = 1.05 m/s²`）**消除高速横切过冲；
+  3. `env.py:_corpse_blocked_disks` 扩展至覆盖狗洞口外 `0.50 m` 封口尸体（半径 `0.36 m`），并补充路点清空即时清 `passage_committed` 锁不变量（根治 `seed=990102` 堵口边界）。
+- **中后期拆前哨 + 残血避险平衡（方案 A）**：
+  - `env.py` 新增 `enable_v13_2_midgame_outpost=True` 与 `outpost_fire_rate_mult=0.80`（仅读公开裁判信息，零断联泄漏），全开局中后期均可路由至 5.63 m 吊射位果断破盾；
+  - 维持健康态（`≥50% HP`）高交战欲望的同时收紧 `<40% HP` 硬开 `ATTACK` 惩罚，将 `lowSafe` 从 `0.33` 恢复至 **`0.88`**；从 `step_120k.pt`（5 开局均值 `avg_dmg=4723 / op_dmg=2500 / kills=10.0 / deaths=0.0`）执行 KL 校准得到最终模型 `8582e2db5ce718e4`。
+
+### 3. 未来实车联调与规则精校待办（记录自同项目 GPT 核查提醒，当前不阻断部署）
+1. **近距高地打前哨命中率实测标定**：GPT 复现 `seed=2095` 蓝 1 步兵前 20 s 确认洞内/跨地形零开火，同时提示近距高地（~3.19 m, `z=0.30 m`）模型命中率约 97%（22/22），上实车联调后可按我方实测统计微调步兵前哨命中率曲线。
+2. **RMUC 2027 规则手册 V1.0.0 第 84 页经验封顶机制**：封顶后停止继续累计经验直至解锁，当前仿真仍持续累计，后续如涉及步兵经验跳级细节可按 p.84 精修。
+
+---
+
+## 历史记录：V13.1（2026-12-19 21:55，已归档于 `releases/v13_1/` 并由 V13.2 取代）
 
 ### 1. 生产交付件（已入库 `releases/v13_1/` 并同步桌面交付包）
 - **单模型 TorchScript**：`releases/v13_1/sentry_policy_2027_v13_1_imca_openings.ts.pt`（`496 KiB`，SHA-256 `1ad3729bc5db5e6add4daffd9085a892b9823f3315555f698555f2107b893afb`，与 V12.0–V13 `float32[1, 192] → float32[1, 14]` 接口 100% 兼容，强制 `goal_hysteresis_margin=0.30`）。
