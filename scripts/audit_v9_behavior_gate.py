@@ -748,7 +748,9 @@ def run_audit_episode(
                 ):
                     raw_empty_lob_presence_s += dt_step
                     goal_near_lob = min(math.hypot(goal_x - lx, goal_y - ly) for lx, ly in spots) <= 2.2
-                    if speed < 0.6 or intent == "heavy_base_lob" or goal_near_lob:
+                    # Under V13 aligned 50W/30kg Heavy physics (1.15 m/s max), 0.45 m/s stair-runup departure is active transit
+                    lob_low_spd_thresh = 0.30 if getattr(env.config, "enable_v13_aligned_physics", False) else 0.60
+                    if speed < lob_low_spd_thresh or intent == "heavy_base_lob" or goal_near_lob:
                         heavy_state[rid].empty_lob_dwell_s += dt_step
                     else:
                         heavy_state[rid].empty_lob_dwell_s = 0.0

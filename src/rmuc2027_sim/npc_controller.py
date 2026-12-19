@@ -303,12 +303,13 @@ class SquadNPCController:
         )
         outpost_cands = tuple(self._safe_point(env, px, py) for px, py in outpost_raw)
 
-        # 4) Open enemy base flat-fire spots (~3.8-4.4m outside enemy base, outside R56 restricted zone)
+        # 4) Open enemy base flat-fire spots (verified z=0.00m flat floor, zero >=20° fortress slope,
+        # clean 3D LOS to enemy base, outside R56 restricted zone, zero terrain-crossing fire ban!)
         bx, by = _objective_physical_center(env.arena, "base", self.enemy_team)
         open_base_raw = (
-            (bx + 3.85 * side_x, by + 0.65 * side_x),
+            (bx + 2.65 * side_x, by + 1.55 * side_x),
+            (bx + 2.85 * side_x, by - 1.55 * side_x),
             (bx + 4.15 * side_x, by - 1.45 * side_x),
-            (bx + 4.05 * side_x, by + 2.05 * side_x),
         )
         open_base_cands = tuple(self._safe_point(env, px, py) for px, py in open_base_raw)
 

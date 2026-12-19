@@ -1003,6 +1003,9 @@ class RobotState:
     _leap_highway_side: int = 0
     _leap_highway_start_t: float = -1e9
     _stair_runup_cd_until_s: float = -1e9
+    _stair_runup_until_s: float = -1e9
+    _stair_runup_fail_count: int = 0
+    _stair_runup_fail_t: float = -1e9
     # V12.3 Gimbal tracking & friendly line-of-fire state
     gimbal_yaw_rad: float = 0.0
     gimbal_pitch_rad: float = 0.0
@@ -2648,6 +2651,9 @@ class RMUC2027SentryEnv:
         robot.stall_anchor_xy = (robot.x, robot.y)
         robot._goal_prog_stall_s = 0.0
         robot._goal_prog_anchor_d = 1e9
+        robot._stair_runup_until_s = -1e9
+        robot._stair_runup_fail_count = 0
+        robot._stair_runup_fail_t = -1e9
         robot.planned_goal_xy = (robot.x, robot.y)
         robot.requested_goal_xy = (robot.x, robot.y)
         robot.target_xy = (robot.x, robot.y)
@@ -3124,6 +3130,15 @@ class RMUC2027SentryEnv:
             and r.role == "sentry"
             and r.route_switch_27 is not None
         )
+
+        # Preserve active stair run-up backup waypoint so 2 Hz replanning doesn't abort run-up mid-maneuver
+        if (
+            self.match_time_s < r._stair_runup_until_s
+            and r.waypoints
+            and old_goal_d < 2.5
+        ):
+            r.target_xy = r.planned_goal_xy
+            return
 
         # Keep active waypoints unchanged if the requested goal barely moved
         skip_thresh = 0.15 if use_27_guard else 0.80
@@ -7534,17 +7549,54 @@ class RMUC2027SentryEnv:
                             if v_approach < req_stair_v:
                                 stair_ascent_blocked = True
                                 if self.match_time_s >= r._stair_runup_cd_until_s and s_len > 1e-6:
-                                    bx_u = -(nx - r.x) / s_len
-                                    by_u = -(ny - r.y) / s_len
-                                    for back_d in (0.55, 0.40):
-                                        rx_b = r.x + bx_u * back_d
-                                        ry_b = r.y + by_u * back_d
-                                        if self._movement_clear(r, rx_b, ry_b, step_limit) and not self.is_in_restricted_zone(
-                                            r.team, rx_b, ry_b
-                                        ):
-                                            r.waypoints.insert(0, (rx_b, ry_b))
-                                            r._stair_runup_cd_until_s = self.match_time_s + 1.2
-                                            break
+                                    if (self.match_time_s - r._stair_runup_fail_t) > 4.5:
+                                        r._stair_runup_fail_count = 0
+                                    r._stair_runup_fail_count += 1
+                                    r._stair_runup_fail_t = self.match_time_s
+                                    # If repeated stair run-up still fails (e.g. respawned in cramped stair foot
+                                    # or blocked behind), detour around the stair riser via adjacent ramp/tunnel!
+                                    if r._stair_runup_fail_count >= 2:
+                                        now_t = float(self.match_time_s)
+                                        r.detour_blocked_disks = [
+                                            d for d in r.detour_blocked_disks if d[3] > now_t
+                                        ]
+                                        r.detour_blocked_disks.append((float(nx), float(ny), 0.65, now_t + 5.0))
+                                        r._stair_runup_fail_count = 0
+                                        r._stair_runup_until_s = -1e9
+                                        r._stair_runup_cd_until_s = now_t + 1.5
+                                        r.waypoints = []
+                                        r.navigation_replans += 1
+                                        self._plan_waypoints(r, r.planned_goal_xy)
+                                    else:
+                                        bx_u = -(nx - r.x) / s_len
+                                        by_u = -(ny - r.y) / s_len
+                                        inserted_runup = False
+                                        for back_d in (1.05, 0.85, 0.65, 0.45):
+                                            rx_b = r.x + bx_u * back_d
+                                            ry_b = r.y + by_u * back_d
+                                            if self._movement_clear(r, rx_b, ry_b, step_limit) and not self.is_in_restricted_zone(
+                                                r.team, rx_b, ry_b
+                                            ):
+                                                r.waypoints.insert(0, (rx_b, ry_b))
+                                                r._stair_runup_cd_until_s = self.match_time_s + 1.4
+                                                r._stair_runup_until_s = self.match_time_s + 1.4
+                                                inserted_runup = True
+                                                break
+                                        if not inserted_runup:
+                                            # No backward room to build run-up speed -> immediately detour around stair
+                                            now_t = float(self.match_time_s)
+                                            r.detour_blocked_disks = [
+                                                d for d in r.detour_blocked_disks if d[3] > now_t
+                                            ]
+                                            r.detour_blocked_disks.append((float(nx), float(ny), 0.65, now_t + 5.0))
+                                            r._stair_runup_fail_count = 0
+                                            r._stair_runup_cd_until_s = now_t + 1.5
+                                            r.waypoints = []
+                                            r.navigation_replans += 1
+                                            self._plan_waypoints(r, r.planned_goal_xy)
+                            else:
+                                r._stair_runup_fail_count = 0
+                                r._stair_runup_until_s = -1e9
                     if (
                         (not stair_ascent_blocked)
                         and self._movement_clear(r, nx, ny, step_limit)
@@ -8594,6 +8646,7 @@ class RMUC2027SentryEnv:
             if (
                 ehe is not None
                 and ehe.alive
+                and not self._is_robot_invulnerable(ehe)
                 and self.can_heavy_lob_enemy_base(ehe)
                 and math.hypot(ehe.x - shooter.x, ehe.y - shooter.y) <= max_rng
                 and self._has_robot_los(shooter, ehe)
@@ -8763,6 +8816,7 @@ class RMUC2027SentryEnv:
             shooter.alive
             and target.alive
             and target.team != shooter.team
+            and not self._is_robot_invulnerable(target)
             and math.hypot(target.x - shooter.x, target.y - shooter.y)
             <= self._combat_range(shooter)
             and self._has_robot_los(shooter, target)
@@ -8784,6 +8838,7 @@ class RMUC2027SentryEnv:
             if (
                 ehe is not None
                 and ehe.alive
+                and not self._is_robot_invulnerable(ehe)
                 and self.can_heavy_lob_enemy_base(ehe)
                 and math.hypot(ehe.x - shooter.x, ehe.y - shooter.y) <= max_rng
                 and self._has_robot_los(shooter, ehe)
@@ -8814,6 +8869,8 @@ class RMUC2027SentryEnv:
         for rid in self._robot_order:
             other = self.robots[rid]
             if not other.alive or other.team == shooter.team or not shooter.alive:
+                continue
+            if self._is_robot_invulnerable(other):
                 continue
             dist = math.hypot(other.x - shooter.x, other.y - shooter.y)
             if dist <= max_rng and self._has_robot_los(shooter, other):

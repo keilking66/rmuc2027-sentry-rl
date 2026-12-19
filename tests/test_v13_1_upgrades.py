@@ -419,3 +419,58 @@ def test_v13_1_combat_aggression_chase_range_and_zero_comms_leak(cad_arena):
     rs1.hp = rs1.max_hp
     tx_b, ty_b = env._resolve_tactical_target("blue", TacticalAction.HARASS_ENEMY_MINER)
     assert tx_a == pytest.approx(tx_b, abs=1e-6) and ty_a == pytest.approx(ty_b, abs=1e-6)
+
+
+def test_v13_1_invuln_skip_flat_open_base_and_stair_foot_escape(cad_arena):
+    """Regression for 3 video-spotted bugs:
+    1) Target selection skips invulnerable enemies so robots shoot vulnerable targets/outpost instead of wasting ammo;
+    2) NPC open_base_cands are strictly on flat ground (zero >=20° fortress slope fire ban);
+    3) Weakened/standstill robot at 2-step stair foot (-4.75, 0.70) escapes cleanly instead of stalling 30s.
+    """
+    cfg = MatchConfig.v13_1_imca_openings(domain_randomization=False)
+    env = RMUC2027SentryEnv(arena=cad_arena, config=cfg, seed=2095)
+    env.reset(seed=2095)
+
+    # 1) Invulnerable enemy heavy must NOT be selected as a combat target
+    r1 = env.robots["red_standard"]
+    bh = env.robots["blue_hero_engineer"]
+    r1.x, r1.y, r1.z = -0.06, 5.05, 0.30
+    bh.x, bh.y, bh.z = 0.80, 0.80, 0.30
+    bh.respawn_invuln_remaining_s = 10.0  # invulnerable
+    for rid, r in env.robots.items():
+        if r.team == "blue" and rid != "blue_hero_engineer":
+            r.alive = False
+    assert env._is_robot_invulnerable(bh) is True
+    assert env._select_combat_target(r1) is None
+
+    # 2) All NPC open_base_cands for both teams must have zero terrain fire ban & clean 3D LOS
+    for team in ("blue", "red"):
+        cands = env.npc_controllers[team]._ensure_candidates(env)["attack_open_base"]
+        for px, py in cands:
+            r_tmp = env.robots[f"{team}_standard"]
+            r_tmp.x, r_tmp.y = px, py
+            from rmuc2027_sim.env import _arena_elevation
+            r_tmp.z = _arena_elevation(cad_arena, px, py)
+            ban = env._compute_terrain_fire_block_reason(r_tmp, px, py, r_tmp.z, cad_arena, 0.07)
+            assert ban is None, f"{team} open_base cand ({px:.2f},{py:.2f}) has terrain fire ban={ban}"
+            assert not cad_arena.is_on_steep_ramp_ge_20deg(px, py)
+
+    # 3) Standstill weakened infantry at 2-step stair foot (-4.75, 0.70) must escape within 6s toward Blue Supply
+    env.reset(seed=2095)
+    for rid, r in env.robots.items():
+        if rid != "blue_standard_2":
+            r.alive = False
+            r.x, r.y = -11.5, -3.5
+    b2 = env.robots["blue_standard_2"]
+    env._reset_robot_nav_state(b2)
+    b2.alive = True
+    b2.weakened = True
+    b2.needs_supply_heal = True
+    b2.terrain_mode = "stairs_only"
+    b2.x, b2.y, b2.z = -4.75, 0.70, 0.0
+    b2.vx, b2.vy = 0.0, 0.0
+    env._plan_waypoints(b2, env.landmarks["blue"]["supply"])
+    for _ in range(150):  # 6.0s @ 25Hz
+        env._physics_substep(0.04)
+    moved_m = math.hypot(b2.x - (-4.75), b2.y - 0.70)
+    assert moved_m >= 2.5, f"blue_standard_2 stayed stuck at 2-step stair foot: pos=({b2.x:.2f},{b2.y:.2f}), moved={moved_m:.2f}m"
