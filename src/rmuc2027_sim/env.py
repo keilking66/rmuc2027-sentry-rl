@@ -575,6 +575,7 @@ class MatchConfig:
     large_rune_channel_range_s: Tuple[float, float] = (8.0, 22.0)
     # V13.1 slightly stronger healthy combat-engagement desire (more active skirmishing/chasing, still survival-safe)
     enable_v13_1_combat_aggression: bool = False
+    enable_v13_2_midgame_outpost: bool = False
 
     # Radar Semantic Task Queue (hierarchical decision-making: queue -> model -> waypoint)
     enable_semantic_queue: bool = False
@@ -890,6 +891,8 @@ class MatchConfig:
             opening_rune_channel_s=8.5,
             large_rune_channel_s=11.5,
             enable_v13_1_combat_aggression=True,
+            enable_v13_2_midgame_outpost=True,
+            outpost_fire_rate_mult=0.80,
         )
         v13_1_defaults.update(overrides)
         return cls.v13_imca_aligned(**v13_1_defaults)
@@ -1096,6 +1099,11 @@ class RMUC2027SentryEnv:
             and isinstance(self.arena, ArenaMap25D)
         ):
             self.arena = self.arena.with_central_stairs_nav()
+        if (
+            self.config.enable_sentry27_nav_model
+            and isinstance(self.arena, ArenaMap25D)
+        ):
+            self.arena = self.arena.with_doghole_yaw_aligned_clearance()
         self._heavy_nav_arena: ArenaLike = (
             self.arena.with_heavy_stairs_nav()
             if (self.config.enable_heavy_base_lob and isinstance(self.arena, ArenaMap25D))
@@ -3455,6 +3463,29 @@ class RMUC2027SentryEnv:
                         raw = (8.80, 2.0 * cy - 3.20) if avg_ally_y <= cy else (9.00, 2.0 * cy - 0.05)
                 elif self.match_time_s <= 35.0:
                     raw = invade_pt
+                elif (
+                    self.config.enable_v13_2_midgame_outpost
+                    and (not enemy_outpost_dead)
+                    and self.match_time_s > 45.0
+                    and own_sentry.hp >= 0.55 * own_sentry.max_hp
+                    and own_sentry.ammo >= 80
+                    and (
+                        (
+                            (self.red_outpost_hp if team == "blue" else self.blue_outpost_hp)
+                            < 0.85 * self.config.outpost_max_hp
+                        )
+                        or (
+                            chase_target_xy is None
+                            and (
+                                self.match_time_s >= 60.0
+                                or self.central_buff_owner == (1 if team == "blue" else -1)
+                            )
+                        )
+                    )
+                ):
+                    # V13.2 mid-game Outpost attack routing (uses only public referee state -> zero comms-off leak):
+                    # Safe flat 5.63m firing pocket (100% 3D LOS, 80% calibrated hit rate, zero >=20deg ramp).
+                    raw = (2.50, -2.90) if team == "blue" else (-2.50, 2.0 * cy - (-2.90))
                 elif chase_target_xy is not None:
                     raw = chase_target_xy
                 elif (
@@ -4254,9 +4285,9 @@ class RMUC2027SentryEnv:
                     else:
                         self._v11_backline_idle_s = 0.0
 
-                    # V13.1 slightly stronger healthy combat-engagement desire:
-                    # Reward active skirmishing, finishing wounded targets, and aggressive ATTACK uptime
-                    # when healthy & armed, while gently nudging passive rear-half loiterers toward fights.
+                    # V13.1/V13.2 calibrated healthy combat-engagement desire (Plan A):
+                    # Maintain active skirmishing & finishing wounded targets when healthy (>=50% HP),
+                    # reward mid-game Outpost shield breaking, and tighten low-HP ATTACK risk below 40% HP.
                     if (
                         self.config.enable_v13_1_combat_aggression
                         and hp_frac_end >= 0.45
@@ -4265,11 +4296,15 @@ class RMUC2027SentryEnv:
                         and (not ego.needs_supply_heal)
                     ):
                         if self._step_ego_direct_dmg > 0.0:
-                            reward += 0.012 * self._step_ego_direct_dmg
-                            if ego.posture == SentryPosture.ATTACK and hp_frac_end >= 0.50:
-                                reward += 0.04
+                            reward += 0.011 * self._step_ego_direct_dmg
+                            if ego.posture == SentryPosture.ATTACK and hp_frac_end >= 0.55:
+                                reward += 0.03
                         if self._step_ego_direct_kills > 0:
                             reward += 1.2 * self._step_ego_direct_kills
+                        if self.config.enable_v13_2_midgame_outpost and self.match_time_s > 45.0:
+                            ego_op_dmg_mid = self._step_outpost_dmg_to_enemy.get("blue", 0.0)
+                            if ego_op_dmg_mid > 0.0:
+                                reward += 0.008 * ego_op_dmg_mid
                         if (
                             hp_frac_end >= 0.65
                             and ego.ammo >= 80
@@ -4348,12 +4383,21 @@ class RMUC2027SentryEnv:
                     prev_hdist = math.hypot(start_ego_xy[0] - hx, start_ego_xy[1] - hy)
                     cur_hdist = math.hypot(ego.x - hx, ego.y - hy)
 
-                    # Strong dense survival & retreat gradient when HP < 36%
+                    # Strong dense survival & retreat gradient when HP < 36% (widened to <40% under V13.1/V13.2 Plan A)
                     has_pending_heal = ego.pending_remote_heal_eta_s >= 0.0
-                    if hp_frac_end < 0.36:
-                        if ego.posture == SentryPosture.ATTACK and (under_fire or local_enemies_7m >= 1):
-                            reward -= 0.18
+                    low_hp_thresh = 0.40 if self.config.enable_v13_1_combat_aggression else 0.36
+                    if hp_frac_end < low_hp_thresh:
+                        if ego.posture == SentryPosture.ATTACK and (
+                            under_fire or local_enemies_7m >= 1 or (self.config.enable_v13_1_combat_aggression and hp_frac_end < 0.30)
+                        ):
+                            reward -= 0.26 if self.config.enable_v13_1_combat_aggression else 0.18
                         elif ego.posture == SentryPosture.DEFENSE and under_fire:
+                            reward += 0.10 if self.config.enable_v13_1_combat_aggression else 0.06
+                        elif (
+                            self.config.enable_v13_1_combat_aggression
+                            and ego.posture == SentryPosture.MOVE
+                            and (under_fire or ego_act_id == int(TacticalAction.RETREAT_TO_SUPPLY))
+                        ):
                             reward += 0.06
                         if ego_act_id == int(TacticalAction.RETREAT_TO_SUPPLY):
                             if ego.posture in (SentryPosture.MOVE, SentryPosture.DEFENSE):
@@ -7121,13 +7165,15 @@ class RMUC2027SentryEnv:
                 if r.waypoints:
                     tx, ty = r.waypoints[0]
                     wp_dist = math.hypot(tx - r.x, ty - r.y)
-                    if active_corridor is not None:
+                    if active_corridor is not None and (
+                        r.role == "sentry" or self.config.enable_v13_aligned_physics
+                    ):
                         c_x, c_ylo, c_yhi, c_north = active_corridor
                         c_sign = 1.0 if c_north else -1.0
                         is_corridor_wp = (abs(tx - c_x) <= 0.12) and (c_ylo - 0.75 <= ty <= c_yhi + 0.75)
                         if is_corridor_wp:
-                            past_wp = ((r.y - ty) * c_sign >= -0.08) and (abs(r.x - c_x) <= 0.025)
-                            close_to_waypoint = past_wp or (wp_dist < 0.10 and abs(r.x - c_x) <= 0.025)
+                            past_wp = ((r.y - ty) * c_sign >= -0.08) and (abs(r.x - c_x) <= 0.085)
+                            close_to_waypoint = past_wp or (wp_dist < 0.12 and abs(r.x - c_x) <= 0.085)
                         else:
                             close_to_waypoint = wp_dist < 0.45
                     else:

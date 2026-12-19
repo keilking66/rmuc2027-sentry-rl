@@ -474,3 +474,96 @@ def test_v13_1_invuln_skip_flat_open_base_and_stair_foot_escape(cad_arena):
         env._physics_substep(0.04)
     moved_m = math.hypot(b2.x - (-4.75), b2.y - 0.70)
     assert moved_m >= 2.5, f"blue_standard_2 stayed stuck at 2-step stair foot: pos=({b2.x:.2f},{b2.y:.2f}), moved={moved_m:.2f}m"
+
+
+def test_v13_2_doghole_yaw_aligned_clearance_and_lateral_approach_zero_snag(cad_arena):
+    """V13.2 3-part doghole zero-snag fix:
+    1) CAD doghole interiors open to 3-cell (~0.15m) real-vehicle yaw-aligned clearance while preserving
+       occupancy_raw walls & with_tunnels_blocked();
+    2) Fast lateral highway approach (the exact (-3.81,-4.27) red_sentry case that previously overshot
+       cx=-4.67 by 9cm into the slit wall) now stages cleanly with <3.5cm lateral error and zero wall snag;
+    3) Both Sentry and Infantry clear both dogholes smoothly without pausing.
+    """
+    cfg = MatchConfig.v13_1_imca_openings(domain_randomization=False)
+    env = RMUC2027SentryEnv(arena=cad_arena, config=cfg, seed=710)
+    env.reset(seed=710)
+
+    # 1) Verify 3-cell clearance (~0.15m) inside both highway dogholes & invariance of with_tunnels_blocked()
+    for cx, y_mid in ((4.675, 6.85), (-4.675, -3.65)):
+        assert env.arena.is_navigable(cx - 0.05, y_mid)
+        assert env.arena.is_navigable(cx, y_mid)
+        assert env.arena.is_navigable(cx + 0.05, y_mid)
+        # Raw CAD walls remain strictly blocked
+        assert not env.arena.is_navigable(cx - 0.45, y_mid)
+        assert not env.arena.is_navigable(cx + 0.45, y_mid)
+        # Stair-only tunnel-blocked view STILL completely blocks the widened doghole
+        tb = env.arena.with_tunnels_blocked()
+        assert not tb.is_navigable(cx, y_mid)
+        assert not tb.is_navigable(cx - 0.05, y_mid)
+        assert not tb.is_navigable(cx + 0.05, y_mid)
+
+    # 2) Lateral high-speed highway approach into South doghole (exact red_sentry t=154.8s failure case)
+    for rid, start_xy, init_v, goal_xy, cx, y_lo, y_hi, done_fn in (
+        ("red_sentry",    (-3.81, -4.27), (-1.35,  0.05), (-4.67, -2.20), -4.670, -4.15, -3.05, lambda y: y > -2.80),
+        ("blue_sentry",   ( 3.81,  7.52), ( 1.35, -0.05), ( 4.68,  5.45),  4.680,  6.35,  7.45, lambda y: y <  6.05),
+        ("blue_standard", (-3.85, -4.28), (-1.20,  0.05), (-4.67, -2.20), -4.670, -4.15, -3.05, lambda y: y > -2.80),
+    ):
+        env.reset(seed=710)
+        for oid, o in env.robots.items():
+            if oid != rid:
+                o.alive = False
+                o.x, o.y = (11.0, 2.0) if o.team == "blue" else (-11.0, 1.0)
+        r = env.robots[rid]
+        env._reset_robot_nav_state(r)
+        r.alive = True
+        r.terrain_mode = "tunnel_only" if r.role == "sentry" else "both"
+        r.x, r.y, r.z = start_xy[0], start_xy[1], 0.0
+        r.vx, r.vy = init_v[0], init_v[1]
+        env._plan_waypoints(r, goal_xy)
+        max_slit_lat_err = 0.0
+        stall_ticks = 0
+        exited = False
+        for _ in range(110):  # 4.4s max (fast smooth transit takes ~2.2-3.2s)
+            env._physics_substep(0.04)
+            if y_lo <= r.y <= y_hi:
+                max_slit_lat_err = max(max_slit_lat_err, abs(r.x - cx))
+                if math.hypot(r.vx, r.vy) < 0.08:
+                    stall_ticks += 1
+            if done_fn(r.y):
+                exited = True
+                break
+        assert exited, f"{rid} failed to clear doghole smoothly from lateral approach {start_xy}: pos=({r.x:.2f},{r.y:.2f})"
+        assert max_slit_lat_err <= 0.065, f"{rid} exceeded lateral clearance in slit: max_err={max_slit_lat_err:.3f}m"
+        assert stall_ticks <= 2, f"{rid} snagged inside doghole: stall_ticks={stall_ticks}"
+
+
+def test_v13_2_midgame_outpost_routing_and_zero_comms_leak(cad_arena):
+    """V13.2 mid-game Outpost routing works under non-rush_outpost presets with 0.80x fire rate and zero comms leak."""
+    cfg = MatchConfig.v13_1_imca_openings(domain_randomization=False, radar_comms_probability=1.0)
+    assert cfg.enable_v13_2_midgame_outpost is True
+    assert cfg.outpost_fire_rate_mult == pytest.approx(0.80)
+
+    env = RMUC2027SentryEnv(arena=cad_arena, config=cfg, seed=720)
+    env.reset(seed=720)
+    # Default central_control preset (NOT rush_outpost!)
+    env.match_time_s = 70.0
+    bs = env.robots["blue_sentry"]
+    bs.hp = bs.max_hp
+    bs.ammo = 200
+    # Put all enemies healthy and far away (no lobbing heavy, no low-HP chase target)
+    for rid, r in env.robots.items():
+        if r.team == "red":
+            r.hp = r.max_hp
+            r.x, r.y = -10.5, 2.0
+    tx, ty = env._resolve_tactical_target("blue", TacticalAction.HARASS_ENEMY_MINER)
+    assert math.hypot(tx - 2.50, ty - (-2.90)) < 0.60, f"Expected mid-game Outpost pocket (2.50,-2.90), got ({tx:.2f},{ty:.2f})"
+
+    # Zero comms-dropout leak: mutating hidden enemy positions/HP must not change mid-game Outpost target
+    env.team_has_radar_comms["blue"] = False
+    env.team_radar_info_wave_active["blue"] = False
+    tx1, ty1 = env._resolve_tactical_target("blue", TacticalAction.HARASS_ENEMY_MINER)
+    env.robots["red_standard"].hp = 30.0
+    env.robots["red_standard"].x, env.robots["red_standard"].y = -9.5, 4.0
+    tx2, ty2 = env._resolve_tactical_target("blue", TacticalAction.HARASS_ENEMY_MINER)
+    assert tx1 == pytest.approx(tx2, abs=1e-6) and ty1 == pytest.approx(ty2, abs=1e-6)
+    assert math.hypot(tx1 - 2.50, ty1 - (-2.90)) < 0.60

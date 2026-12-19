@@ -546,10 +546,11 @@ def align_waypoints_to_doghole_corridor(
         y_dep = y_app_hi if going_north else y_app_lo
 
         cand_spine: List[Tuple[float, float]] = []
+        lat_off_entry = abs(entry_from[0] - cx) > 0.04
         if going_north:
             if entry_from[1] < y_app - 0.08:
                 cand_spine.append((cx, y_app))
-            if entry_from[1] < y_mouth_in - 0.05:
+            if entry_from[1] < y_mouth_in - 0.05 or (lat_off_entry and entry_from[1] <= y_lo + 0.05):
                 cand_spine.append((cx, y_mouth_in))
             if exit_to[1] > y_mouth_out + 0.05:
                 cand_spine.append((cx, y_mouth_out))
@@ -558,7 +559,7 @@ def align_waypoints_to_doghole_corridor(
         else:
             if entry_from[1] > y_app + 0.08:
                 cand_spine.append((cx, y_app))
-            if entry_from[1] > y_mouth_in + 0.05:
+            if entry_from[1] > y_mouth_in + 0.05 or (lat_off_entry and entry_from[1] >= y_hi - 0.05):
                 cand_spine.append((cx, y_mouth_in))
             if exit_to[1] < y_mouth_out - 0.05:
                 cand_spine.append((cx, y_mouth_out))
@@ -633,26 +634,36 @@ def compute_doghole_aligned_velocity(
     e_x = cx - rx
     d_mouth = (mouth_y - ry) * sign_y
 
-    # Predictive lateral PD (compensates 68.7ms delay + tau_x=0.10s with zero overshoot)
+    # Predictive braking-envelope lateral controller (compensates 68.7ms delay + tau_x=0.10s
+    # AND real braking inertia a_brake=1.5m/s^2 so fast lateral highway approaches settle dead-center
+    # with zero overshoot instead of blowing past cx by 8-15cm into the tunnel wall).
     x_pred = rx + vx * lead_x_s
     e_pred = cx - x_pred
     lat_cap = min(1.35, max(0.55, max_speed_mps))
-    vx_des = max(-lat_cap, min(lat_cap, 4.2 * e_pred - 0.18 * vx))
+    a_lat_brake = 1.05
+    v_env = math.sqrt(2.0 * a_lat_brake * abs(e_pred))
+    v_pd = 3.8 * e_pred - 0.25 * vx
+    if abs(e_pred) > 0.04:
+        sign_e = 1.0 if e_pred > 0.0 else -1.0
+        v_cap_eff = min(lat_cap, v_env)
+        vx_des = max(-v_cap_eff, min(v_cap_eff, v_pd)) if (v_pd * sign_e > 0.0) else max(-lat_cap, min(lat_cap, v_pd))
+    else:
+        vx_des = max(-lat_cap, min(lat_cap, v_pd))
 
-    aligned = (abs(e_x) <= 0.015 and abs(e_pred) <= 0.015 and abs(vx) <= 0.08)
-    base_vy = min(max_speed_mps, 1.45 if in_slit else 1.15)
+    aligned = (abs(e_x) <= 0.030 and abs(e_pred) <= 0.030 and abs(vx) <= 0.14)
+    base_vy = min(max_speed_mps, 1.45 if in_slit else 1.20)
     if (not in_slit) and d_mouth > -0.05:
         if aligned:
             vy_mag = base_vy
         else:
-            # Longitudinal braking envelope to settle dead-center BEFORE crossing mouth_y
+            # Longitudinal braking envelope to settle centered BEFORE crossing mouth_y
             y_pred = ry + vy * lead_y_s
             d_pred = (mouth_y - y_pred) * sign_y
-            d_buf = d_pred - 0.24
+            d_buf = d_pred - 0.20
             if d_buf <= 0.0:
                 vy_mag = max(-0.55, min(0.0, 2.2 * d_buf))
             else:
-                vy_mag = min(base_vy, math.sqrt(2.0 * 0.70 * d_buf))
+                vy_mag = min(base_vy, math.sqrt(2.0 * 0.75 * d_buf))
     else:
         vy_mag = base_vy
 

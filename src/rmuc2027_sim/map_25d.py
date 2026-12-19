@@ -699,6 +699,50 @@ class ArenaMap25D:
         self.__dict__["_heavy_stairs_nav_view"] = view
         return view
 
+    def with_doghole_yaw_aligned_clearance(self) -> "ArenaMap25D":
+        """Return a cached ArenaMap25D view aligning the two narrow highway doghole interiors
+        to real-vehicle `27sentry_ws` (`yaw_follow_only` 600mm folded chassis inside 750mm CAD tunnel)
+        3-cell (~0.15m, ±7.5cm) centerline clearance instead of the 1-cell (0.05m) square-inflation pinch.
+
+        Strictly preserves `occupancy_raw` walls (>=0.30m raw wall clearance), flat tunnel floor (`z<=0.15m`),
+        and downstream `with_tunnels_blocked()` / dead-corpse blocking semantics.
+        """
+        cached = self.__dict__.get("_doghole_yaw_aligned_view")
+        if cached is not None:
+            return cached
+        new_nav = self.nav_blocked.copy()
+        # North highway doghole: CAD wall-to-wall free x in [4.325, 5.025], center x=4.675, y in [6.30, 7.45]
+        # South highway doghole: CAD wall-to-wall free x in [-5.025, -4.325], center x=-4.675, y in [-4.20, -3.05]
+        corridor_boxes = (
+            (4.620, 4.730, 6.30, 7.45),
+            (-4.730, -4.620, -4.20, -3.05),
+        )
+        for xmin, xmax, ymin, ymax in corridor_boxes:
+            r0, c0 = self.world_to_grid(xmin, ymin)
+            r1, c1 = self.world_to_grid(xmax, ymax)
+            r0, r1 = max(0, min(r0, r1)), min(self.rows, max(r0, r1) + 1)
+            c0, c1 = max(0, min(c0, c1)), min(self.cols, max(c0, c1) + 1)
+            sub_raw = self.occupancy_raw[r0:r1, c0:c1]
+            sub_z = self.floor_z_m[r0:r1, c0:c1]
+            sub_nav = new_nav[r0:r1, c0:c1]
+            # Highway doghole floor ramps smoothly 0.00m -> 0.20m highway deck; walls have occupancy_raw=True.
+            sub_nav[(~sub_raw) & (sub_z <= 0.25)] = False
+        view = ArenaMap25D(
+            x_min=self.x_min,
+            x_max=self.x_max,
+            y_min=self.y_min,
+            y_max=self.y_max,
+            resolution_m=self.resolution_m,
+            body_half_extent_m=self.body_half_extent_m,
+            floor_z_m=self.floor_z_m,
+            height_m=self.height_m,
+            occupancy_raw=self.occupancy_raw,
+            nav_blocked=new_nav,
+            metadata={**dict(self.metadata), "doghole_yaw_aligned_clearance": True},
+        )
+        self.__dict__["_doghole_yaw_aligned_view"] = view
+        return view
+
     def can_move(
         self,
         p0: Sequence[float],
