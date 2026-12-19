@@ -253,6 +253,53 @@ def _v12_worker_loop(
         conn.close()
 
 
+def build_training_and_eval_configs(
+    *,
+    preset: str = "v12",
+    aligned_physics: Optional[bool] = None,
+    tactical_chase: Optional[bool] = None,
+    active_push_reward: Optional[bool] = None,
+) -> Tuple[MatchConfig, Callable[[float], MatchConfig], Dict[str, Any]]:
+    """Shared config builder for training workers, internal eval, and summary metadata."""
+    preset_norm = str(preset).strip().lower()
+    if preset_norm not in ("v12", "v13"):
+        raise ValueError(f"Unsupported preset={preset!r}; expected 'v12' or 'v13'")
+    base_factory = MatchConfig.v13_imca_aligned if preset_norm == "v13" else MatchConfig.v12_imca_preheal
+    switch_overrides: Dict[str, Any] = {}
+    if aligned_physics is not None:
+        switch_overrides["enable_v13_aligned_physics"] = bool(aligned_physics)
+    if tactical_chase is not None:
+        switch_overrides["enable_v13_tactical_chase"] = bool(tactical_chase)
+    if active_push_reward is not None:
+        switch_overrides["enable_v13_active_push_reward"] = bool(active_push_reward)
+
+    train_cfg = base_factory(
+        domain_randomization=True,
+        obs_noise_std=0.015,
+        radar_comms_probability=0.82,
+        **switch_overrides,
+    )
+
+    def _make_eval_cfg(comms_prob: float) -> MatchConfig:
+        return base_factory(
+            domain_randomization=False,
+            obs_noise_std=0.0,
+            radar_comms_probability=float(comms_prob),
+            **switch_overrides,
+        )
+
+    meta = {
+        "preset": preset_norm,
+        "track": "v13_imca_aligned" if preset_norm == "v13" else "v12_imca_preheal",
+        "v13_switches": {
+            "enable_v13_aligned_physics": bool(train_cfg.enable_v13_aligned_physics),
+            "enable_v13_tactical_chase": bool(train_cfg.enable_v13_tactical_chase),
+            "enable_v13_active_push_reward": bool(train_cfg.enable_v13_active_push_reward),
+        },
+    }
+    return train_cfg, _make_eval_cfg, meta
+
+
 @torch.inference_mode()
 def evaluate_v12(
     model: V12PreHealActorCritic,
@@ -260,6 +307,7 @@ def evaluate_v12(
     v11_eval_fn: Callable[[Dict[str, Any]], Any],
     v12_peer_fn: Optional[Callable[[Dict[str, Any]], Any]],
     base_seed: int = 920000,
+    eval_cfg_builder: Optional[Callable[[float], MatchConfig]] = None,
 ) -> Dict[str, Any]:
     """Evaluate V12 model across 24 deterministic episodes + Pre-Heal / opening aggression / terrain KPIs."""
     model.eval()
@@ -292,10 +340,14 @@ def evaluate_v12(
         acc_sum = 0.0
         ctrl_sum = 0.0
         viols = 0
-        cfg = MatchConfig.v12_imca_preheal(
-            domain_randomization=False,
-            obs_noise_std=0.0,
-            radar_comms_probability=comms_prob,
+        cfg = (
+            eval_cfg_builder(comms_prob)
+            if eval_cfg_builder is not None
+            else MatchConfig.v12_imca_preheal(
+                domain_randomization=False,
+                obs_noise_std=0.0,
+                radar_comms_probability=comms_prob,
+            )
         )
         env = RMUC2027SentryEnv(arena=arena, config=cfg, seed=base_seed + seed_offset)
         for i in range(n_eps):
@@ -455,9 +507,18 @@ def main() -> None:
     parser.add_argument("--ent-start", type=float, default=0.032)
     parser.add_argument("--ent-end", type=float, default=0.014)
     parser.add_argument("--seed", type=int, default=2027120)
+    parser.add_argument("--preset", type=str, choices=("v12", "v13"), default="v12")
+    parser.add_argument("--v13", action="store_true", help="Shorthand for --preset v13")
+    parser.add_argument("--aligned-physics", dest="aligned_physics", action="store_true", default=None)
+    parser.add_argument("--no-aligned-physics", dest="aligned_physics", action="store_false")
+    parser.add_argument("--tactical-chase", dest="tactical_chase", action="store_true", default=None)
+    parser.add_argument("--no-tactical-chase", dest="tactical_chase", action="store_false")
+    parser.add_argument("--active-push-reward", dest="active_push_reward", action="store_true", default=None)
+    parser.add_argument("--no-active-push-reward", dest="active_push_reward", action="store_false")
     parser.add_argument("--ts-name", type=str, default="sentry_policy_2027_v12_imca_preheal.ts.pt")
     args = parser.parse_args()
 
+    eff_preset = "v13" if args.v13 else args.preset
     torch.set_num_threads(1)
     np.random.seed(args.seed)
     torch.manual_seed(args.seed)
@@ -468,10 +529,11 @@ def main() -> None:
     snap_dir.mkdir(parents=True, exist_ok=True)
 
     arena = load_default_arena()
-    train_cfg = MatchConfig.v12_imca_preheal(
-        domain_randomization=True,
-        obs_noise_std=0.015,
-        radar_comms_probability=0.82,
+    train_cfg, eval_cfg_builder, cfg_meta = build_training_and_eval_configs(
+        preset=eff_preset,
+        aligned_physics=args.aligned_physics,
+        tactical_chase=args.tactical_chase,
+        active_push_reward=args.active_push_reward,
     )
 
     frozen_paths = [
@@ -700,7 +762,13 @@ def main() -> None:
                 for c in conns:
                     c.recv()
 
-                metrics = evaluate_v12(model, arena, v11_eval_fn, latest_peer_fn)
+                metrics = evaluate_v12(
+                    model,
+                    arena,
+                    v11_eval_fn,
+                    latest_peer_fn,
+                    eval_cfg_builder=eval_cfg_builder,
+                )
                 latest_peer_fn = _make_v12_opponent(sd_cpu, hidden=args.hidden, deterministic=True)
                 elapsed = time.perf_counter() - t0
                 sps = global_steps / max(1e-6, elapsed)
@@ -761,7 +829,9 @@ def main() -> None:
     export_v12_policy_torchscript(best_ckpt, ts_path, obs_dim=V12_POLICY_OBS_DIM, hidden=args.hidden)
     elapsed_total = round(time.perf_counter() - t0, 1)
     summary = {
-        "track": "v12_imca_preheal",
+        "track": cfg_meta["track"],
+        "config_preset": cfg_meta["preset"],
+        "v13_switches": cfg_meta["v13_switches"],
         "total_steps": global_steps,
         "elapsed_s": elapsed_total,
         "best_score": best_score,

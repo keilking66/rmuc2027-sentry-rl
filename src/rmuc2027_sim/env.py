@@ -2473,6 +2473,50 @@ class RMUC2027SentryEnv:
         if clear_damage_history:
             robot.recent_damage_events.clear()
 
+    def _find_local_tunnel_exit(
+        self,
+        r: RobotState,
+        fallback: Tuple[float, float],
+    ) -> Tuple[float, float]:
+        """Find nearest reachable non-tunnel local exit from inside a tunnel (fallback to supply only if unreachable)."""
+        nav_a = self._nav_arena_for_robot(r)
+        step_lim = self._step_limit(r)
+        candidates: List[Tuple[float, Tuple[float, float]]] = []
+        for r_m in (0.9, 1.4, 2.0, 2.6, 3.2):
+            for ang_idx in range(16):
+                ang = (2.0 * math.pi * ang_idx) / 16.0
+                px = r.x + r_m * math.cos(ang)
+                py = r.y + r_m * math.sin(ang)
+                if self._is_passage_point(px, py):
+                    continue
+                if self.is_in_restricted_zone(r.team, px, py):
+                    continue
+                if not _arena_is_passable(nav_a, px, py):
+                    continue
+                if (
+                    r.role == "sentry"
+                    and r.team == "blue"
+                    and self.config.sentry_block_steep_ramps_ge_20deg
+                    and isinstance(self.arena, ArenaMap25D)
+                    and self.arena.is_on_steep_ramp_ge_20deg(px, py)
+                ):
+                    continue
+                candidates.append((r_m, (float(px), float(py))))
+        candidates.sort(key=lambda item: item[0])
+        if isinstance(nav_a, ArenaMap25D):
+            p0 = (r.x, r.y) if nav_a.is_navigable(r.x, r.y) else _snap_to_navigable(nav_a, r.x, r.y)
+            for _, cand in candidates[:12]:
+                p1 = cand if nav_a.is_navigable(*cand) else _snap_to_navigable(nav_a, *cand)
+                if step_lim is not None:
+                    route = nav_a.astar_path(p0, p1, max_step_m=step_lim, heuristic_weight=1.5)
+                else:
+                    route = nav_a.astar_path(p0, p1, heuristic_weight=1.5)
+                if route:
+                    return cand
+        elif candidates:
+            return candidates[0][1]
+        return self._ensure_non_tunnel_final_target(r.team, fallback, fallback, nav_a)
+
     def _ensure_non_tunnel_final_target(
         self,
         team: str,
@@ -3043,8 +3087,11 @@ class RMUC2027SentryEnv:
                 sign_t = 1.0 if team == "blue" else -1.0
                 enemy_outpost_dead = self.is_enemy_outpost_neutralized(team)
                 ally_deep_push = any((sign_t * a_r.x) < -3.5 for a_r in ally_infs)
-                enemy_alive_cnt = sum(
-                    1 for er in self.robots.values() if er.team == other and er.alive
+                has_team_comms = (not self.config.enable_comms_dropout) or self.team_has_radar_comms.get(team, True)
+                # Strict field-level visibility: unknown enemies under comms dropout can NEVER be assumed dead!
+                enemy_alive_confirmed_low = (
+                    has_team_comms
+                    and sum(1 for er in self.robots.values() if er.team == other and er.alive) <= 1
                 )
                 enemy_base_pushable = (
                     (bool(self.base_armor_open.get(other, False)) and not self._is_base_shielded(other))
@@ -3052,7 +3099,7 @@ class RMUC2027SentryEnv:
                     or (
                         self.config.enable_v13_tactical_chase
                         and enemy_outpost_dead
-                        and enemy_alive_cnt <= 1
+                        and enemy_alive_confirmed_low
                         and self.match_time_s >= 150.0
                     )
                 )
@@ -6758,15 +6805,23 @@ class RMUC2027SentryEnv:
                             else:
                                 drv27.passage_no_progress_s += dt
                             if drv27.passage_no_progress_s >= 4.0:
+                                was_in_tunnel_at_timeout = in_pass_now
                                 drv27.clear_passage_lock(state="recovery", reason="watchdog_4s_no_progress")
                                 drv27.passage_recovery_cooldown_s = 1.5
                                 r.waypoints = []
                                 r.speed_profile_27 = None
                                 r.navigation_replans += 1
-                                safe_exit = self._ensure_non_tunnel_final_target(
-                                    r.team, (r.x, r.y), _semantic_anchor(self.arena, "supply", r.team), self._nav_arena_for_robot(r)
-                                )
-                                self._plan_waypoints(r, safe_exit)
+                                supply_fb = _semantic_anchor(self.arena, "supply", r.team)
+                                if was_in_tunnel_at_timeout:
+                                    # Inside tunnel: find nearest reachable non-tunnel local exit (supply fallback only if unreachable)
+                                    recovery_goal = self._find_local_tunnel_exit(r, supply_fb)
+                                else:
+                                    # Outside tunnel (pre-lock blockage): avoid returning current spot; detour to requested non-tunnel goal
+                                    req_g = self._ensure_non_tunnel_final_target(
+                                        r.team, r.requested_goal_xy, supply_fb, self._nav_arena_for_robot(r)
+                                    )
+                                    recovery_goal = req_g if math.hypot(req_g[0] - r.x, req_g[1] - r.y) > 0.5 else supply_fb
+                                self._plan_waypoints(r, recovery_goal)
 
                         if drv27.passage_settle_rem_s > 0.0:
                             drv27.passage_settle_rem_s = max(0.0, drv27.passage_settle_rem_s - dt)

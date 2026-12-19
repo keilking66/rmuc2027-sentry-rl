@@ -398,3 +398,165 @@ def test_p0_3_deploy_doc_template_has_valid_python_and_safety_guards():
         assert required in method_names, f"Missing method {required} in doc template"
     assert "SLAM_STALE_TIMEOUT_S" in code
     assert "cancel_pending" in code
+    assert "CANCEL_TIMEOUT_S" in code
+    assert "cancel_req_id" in code
+
+
+def test_p1_2_multistep_recovery_prelock_intunnel_and_new_request(cad_arena):
+    """Multi-step verification: pre-lock timeout, in-tunnel blocker removal exit, and new request during recovery."""
+    cfg = MatchConfig.v13_imca_aligned(domain_randomization=False)
+    env = RMUC2027SentryEnv(arena=cad_arena, config=cfg, seed=301)
+    for rid, r in env.robots.items():
+        if rid != "blue_sentry":
+            r.alive = False
+    bs = env.robots["blue_sentry"]
+    assert bs.body_drive_27 is not None
+
+    # Scenario A: Pre-lock blockage outside tunnel (within <=0.70m of tunnel entry!) -> 4s watchdog must NOT set recovery goal to current spot
+    bs.x, bs.y = 4.95, 5.85  # outside tunnel, ~0.48m from tunnel entry (4.78, 6.30) -> genuine pre_lock!
+    assert not env._is_passage_point(bs.x, bs.y)
+    bs.requested_goal_xy = (9.05, 3.10)
+    bs.planned_goal_xy = (2.83, 3.27)
+    bs.target_xy = (2.83, 3.27)
+    bs.waypoints = [(4.78, 6.30), (2.83, 3.27)]
+    env._refresh_sentry27_speed_profile(bs)
+    bs.body_drive_27.passage_committed = True
+    bs.body_drive_27.passage_state = "pre_lock"
+    bs.body_drive_27.passage_progress_arc_m = 50.0
+    bs.body_drive_27.passage_no_progress_s = 3.98
+    env._physics_substep(0.04)
+    assert bs.body_drive_27.passage_committed is False
+    assert math.hypot(bs.planned_goal_xy[0] - bs.x, bs.planned_goal_xy[1] - bs.y) > 0.5
+    assert bs.body_drive_27.passage_recovery_cooldown_s > 1.0
+
+    # Scenario B: In-tunnel blockage -> 4s timeout -> blocker removed -> multi-step rollout physically exits tunnel
+    bs.x, bs.y = 4.78, 6.30
+    bs.vx, bs.vy = 0.0, 0.0
+    assert env._is_passage_point(bs.x, bs.y)
+    bs.waypoints = [(4.78, 7.20), (9.05, 3.10)]
+    bs.planned_goal_xy = (9.05, 3.10)
+    bs.target_xy = (9.05, 3.10)
+    env._refresh_sentry27_speed_profile(bs)
+    bs.body_drive_27.passage_recovery_cooldown_s = 0.0
+    bs.body_drive_27.passage_committed = True
+    bs.body_drive_27.passage_state = "in_tunnel"
+    bs.body_drive_27.passage_progress_arc_m = 50.0
+    bs.body_drive_27.passage_no_progress_s = 3.98
+    env._physics_substep(0.04)
+    assert bs.body_drive_27.passage_committed is False
+    assert not env._is_passage_point(*bs.planned_goal_xy)
+    # Run 75 substeps (3.0s) and verify sentry physically exits tunnel without relocking loop
+    relock_count = 0
+    for _ in range(75):
+        env._physics_substep(0.04)
+        if bs.body_drive_27.passage_committed:
+            relock_count += 1
+        if not env._is_passage_point(bs.x, bs.y):
+            break
+    assert not env._is_passage_point(bs.x, bs.y), f"Sentry failed to exit tunnel; stuck at ({bs.x:.2f},{bs.y:.2f})"
+    assert relock_count == 0
+
+    # Scenario C: New valid tactical request arriving during recovery cooldown is accepted and exits tunnel
+    bs.x, bs.y = 4.78, 6.30
+    bs.vx, bs.vy = 0.0, 0.0
+    bs.body_drive_27.clear_passage_lock(state="recovery", reason="watchdog_4s_no_progress")
+    bs.body_drive_27.passage_recovery_cooldown_s = 1.2
+    env._apply_sentry_action("blue", (int(TacticalAction.DEFEND_BASE), 0, 0.0, 0.0))
+    assert not env._is_passage_point(*bs.planned_goal_xy)
+    assert bs.body_drive_27.passage_committed is False
+    for _ in range(75):
+        env._physics_substep(0.04)
+        if not env._is_passage_point(bs.x, bs.y):
+            break
+    assert not env._is_passage_point(bs.x, bs.y)
+
+
+def test_p1_1_gate2_negative_cases_and_mandatory_mirror_2095():
+    """Negative-case unit test proving Gate 2 FAILS on missing/mismatched 2095 mirror or any sentry lock/stall/terrain bug."""
+    import sys
+    scripts_dir = str(Path(__file__).resolve().parents[1] / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import audit_v9_behavior_gate as gate2
+
+    def _clean_ep(seed: int) -> dict:
+        return {
+            "episode_idx": 0,
+            "seed": seed,
+            "side": "blue",
+            "preset": "central_control",
+            "opponent": "kite",
+            "blue_archetype": "miner_escort",
+            "red_archetype": "miner_escort",
+            "heavy_oscillation_count": 0,
+            "heavy_trips": {
+                "blue": {"single_trip_completion_s": 165.0, "completed_by_assembly": True, "clean_single_trip": True, "combat_entry_s": 185.0, "target_total_s": 170.0},
+                "red": {"single_trip_completion_s": 170.0, "completed_by_assembly": True, "clean_single_trip": True, "combat_entry_s": 190.0, "target_total_s": 170.0},
+            },
+            "unjustified_own_fortress_camp_s": 0.0,
+            "raw_unjustified_own_fortress_presence_s": 0.0,
+            "empty_ammo_lob_camp_s": 0.0,
+            "raw_empty_ammo_lob_presence_s": 0.0,
+            "unproductive_freeze_s": 0.0,
+            "unproductive_freeze_ratio": 0.0,
+            "non_legit_alive_s": 400.0,
+            "legit_stationary_s": 100.0,
+            "late_game_reached": True,
+            "late_alive_robot_s": 300.0,
+            "late_combat_ready_robot_s": 280.0,
+            "late_total_slot_s": 400.0,
+            "late_uptime_ratio": 0.75,
+            "total_respawns": 6,
+            "blue_respawns": 3,
+            "red_respawns": 3,
+            "dart_hits_total": 2,
+            "self_blinded": True,
+            "enemy_blinded": True,
+            "blue_blinded_s": 10.0,
+            "red_blinded_s": 10.0,
+            "blue_dart_hits_taken": 1,
+            "red_dart_hits_taken": 1,
+            "cand_blinded_s": 10.0,
+            "opp_blinded_s": 10.0,
+            "nominal_dart_blind_s": 10.0,
+            "restricted_zone_violations": 0,
+            "sentry_action_lock_count": 0,
+            "sentry_tunnel_stall_count": 0,
+            "sentry_lingering_lock_count": 0,
+            "sentry_illegal_terrain_count": 0,
+            "sentry_max_dwell_s": {"blue_sentry": 10.0, "red_sentry": 10.0},
+        }
+
+    meta = {"model_sha256": "abc123"}
+    mirror_ok = _clean_ep(2095)
+    mirror_ok["blue_model_sha256"] = "abc123"
+    mirror_ok["red_model_sha256"] = "abc123"
+
+    # 1) All clean + valid 2095 mirror -> PASS
+    rep_pass = gate2.aggregate_and_evaluate(
+        [_clean_ep(990000)], meta=meta, v10_mode=True, mirror_2095=mirror_ok, require_mirror_2095=True
+    )
+    assert rep_pass["overall_pass"] is True
+
+    # 2) Missing mirror_2095 when required -> FAIL
+    rep_no_m = gate2.aggregate_and_evaluate(
+        [_clean_ep(990000)], meta=meta, v10_mode=True, mirror_2095=None, require_mirror_2095=True
+    )
+    assert rep_no_m["overall_pass"] is False
+
+    # 3) Mismatched red hash in mirror_2095 -> FAIL
+    mirror_bad_hash = dict(mirror_ok, red_model_sha256="other999")
+    rep_bad_hash = gate2.aggregate_and_evaluate(
+        [_clean_ep(990000)], meta=meta, v10_mode=True, mirror_2095=mirror_bad_hash, require_mirror_2095=True
+    )
+    assert rep_bad_hash["overall_pass"] is False
+
+    # 4) Injected tunnel stall / action lock / illegal terrain -> FAIL
+    for key in ("sentry_tunnel_stall_count", "sentry_action_lock_count", "sentry_illegal_terrain_count"):
+        ep_bad = _clean_ep(990000)
+        ep_bad[key] = 1
+        rep_bad = gate2.aggregate_and_evaluate(
+            [ep_bad], meta=meta, v10_mode=True, mirror_2095=mirror_ok, require_mirror_2095=True
+        )
+        assert rep_bad["overall_pass"] is False, f"Gate 2 failed to reject {key}=1"
+

@@ -359,22 +359,7 @@ def run_audit_episode(
     # Per-episode, per-side decoded previous goal for Schmitt-trigger hysteresis (distinct from published goal)
     prev_decoded_goal: Dict[str, Optional[int]] = {"blue": None, "red": None}
 
-    blue_scripted: Optional[BlueScriptedAdapter] = None
-    if side == "blue":
-        if opp_kind == "scripted":
-            red_policy: Callable[[Dict[str, Any]], Any] = make_opponent(opp_name)
-        else:
-            assert v7_adapter is not None
-
-            def _red_v7_policy(state_view: Dict[str, Any]) -> Tuple[int, float, float]:
-                act_id, (dx_n, dy_n) = v7_adapter.predict_action_and_offset(state_view["enemy_obs"])
-                return act_id, dx_n, dy_n
-
-            red_policy = _red_v7_policy
-    else:
-        if opp_kind == "scripted":
-            blue_scripted = BlueScriptedAdapter(opp_name)
-
+    def _make_cand_red_policy() -> Callable[[Dict[str, Any]], Any]:
         def _red_cand_policy(state_view: Dict[str, Any]) -> Any:
             if getattr(cand_adapter, "is_v12_preheal", False):
                 g_id, p_id, (dx_n, dy_n), h_req = cand_adapter.predict_v12_action(
@@ -392,7 +377,27 @@ def run_audit_episode(
             act_id, (dx_n, dy_n) = cand_adapter.predict_action_and_offset(state_view["enemy_obs"])
             return act_id, dx_n, dy_n
 
-        red_policy = _red_cand_policy
+        return _red_cand_policy
+
+    blue_scripted: Optional[BlueScriptedAdapter] = None
+    if side == "blue":
+        if opp_kind == "mirror_self":
+            red_policy: Callable[[Dict[str, Any]], Any] = _make_cand_red_policy()
+        elif opp_kind == "scripted":
+            red_policy = make_opponent(opp_name)
+        else:
+            assert v7_adapter is not None
+
+            def _red_v7_policy(state_view: Dict[str, Any]) -> Tuple[int, float, float]:
+                act_id, (dx_n, dy_n) = v7_adapter.predict_action_and_offset(state_view["enemy_obs"])
+                return act_id, dx_n, dy_n
+
+            red_policy = _red_v7_policy
+    else:
+        if opp_kind == "scripted":
+            blue_scripted = BlueScriptedAdapter(opp_name)
+
+        red_policy = _make_cand_red_policy()
 
     obs, _ = env.reset(seed=ep_seed, opponent_policy=red_policy)
 
@@ -452,8 +457,12 @@ def run_audit_episode(
 
     # V13 Both-side Sentry hard audit trackers (zero-tolerance deadlock/terrain/fire checks + dwell diagnostics)
     sentry_action_lock_s: Dict[str, float] = {sid: 0.0 for sid in SENTRY_IDS}
+    sentry_action_lock_anchor: Dict[str, Tuple[float, float]] = {
+        sid: (env.robots[sid].x, env.robots[sid].y) for sid in SENTRY_IDS
+    }
     sentry_action_lock_events: List[Dict[str, Any]] = []
     sentry_tunnel_stall_s: Dict[str, float] = {sid: 0.0 for sid in SENTRY_IDS}
+    sentry_tunnel_continuous_s: Dict[str, float] = {sid: 0.0 for sid in SENTRY_IDS}
     sentry_tunnel_anchor: Dict[str, Tuple[float, float]] = {
         sid: (env.robots[sid].x, env.robots[sid].y) for sid in SENTRY_IDS
     }
@@ -833,6 +842,7 @@ def run_audit_episode(
             if not sr.alive:
                 sentry_action_lock_s[sid] = 0.0
                 sentry_tunnel_stall_s[sid] = 0.0
+                sentry_tunnel_continuous_s[sid] = 0.0
                 sentry_dwell_s[sid] = 0.0
                 sentry_dwell_alert_credited[sid] = False
                 if drv is not None and drv.passage_committed:
@@ -844,6 +854,7 @@ def run_audit_episode(
                 sentry_lingering_lock_events.append(
                     {"t": round(t, 2), "robot": sid, "reason": "empty_waypoints_with_passage_committed"}
                 )
+            # Both-side terrain legality check against each sentry's own nav arena + blue >=20deg ramp ban
             if (
                 sid == "blue_sentry"
                 and env.config.sentry_block_steep_ramps_ge_20deg
@@ -852,37 +863,49 @@ def run_audit_episode(
                 sentry_illegal_terrain_events.append(
                     {"t": round(t, 2), "robot": sid, "xy": [round(sr.x, 2), round(sr.y, 2)], "reason": "steep_ramp_ge_20deg"}
                 )
-            # Tunnel no-progress stall (>4.5s inside tunnel with <0.30m net displacement)
+            elif not sim_env._arena_is_passable(env._nav_arena_for_robot(sr), sr.x, sr.y):
+                sentry_illegal_terrain_events.append(
+                    {"t": round(t, 2), "robot": sid, "xy": [round(sr.x, 2), round(sr.y, 2)], "reason": "illegal_nav_cell"}
+                )
+            # Tunnel stall / oscillation check: catches both stationary stall (>4.5s) AND continuous in-tunnel
+            # back-and-forth oscillation without exiting (>5.5s continuous inside tunnel; normal pass takes ~1.8-2.8s)
             if env._is_passage_point(sr.x, sr.y):
+                sentry_tunnel_continuous_s[sid] += dt_step
                 if math.hypot(sr.x - sentry_tunnel_anchor[sid][0], sr.y - sentry_tunnel_anchor[sid][1]) >= 0.30:
                     sentry_tunnel_anchor[sid] = (sr.x, sr.y)
                     sentry_tunnel_stall_s[sid] = 0.0
                 else:
                     sentry_tunnel_stall_s[sid] += dt_step
-                    if sentry_tunnel_stall_s[sid] > 4.5:
-                        sentry_tunnel_stall_events.append(
-                            {
-                                "t": round(t, 2),
-                                "robot": sid,
-                                "xy": [round(sr.x, 2), round(sr.y, 2)],
-                                "stall_s": round(sentry_tunnel_stall_s[sid], 2),
-                            }
-                        )
-                        sentry_tunnel_stall_s[sid] = 0.0
-                        sentry_tunnel_anchor[sid] = (sr.x, sr.y)
+                if sentry_tunnel_stall_s[sid] > 4.5 or sentry_tunnel_continuous_s[sid] > 5.5:
+                    sentry_tunnel_stall_events.append(
+                        {
+                            "t": round(t, 2),
+                            "robot": sid,
+                            "xy": [round(sr.x, 2), round(sr.y, 2)],
+                            "stall_s": round(sentry_tunnel_stall_s[sid], 2),
+                            "continuous_in_tunnel_s": round(sentry_tunnel_continuous_s[sid], 2),
+                        }
+                    )
+                    sentry_tunnel_stall_s[sid] = 0.0
+                    sentry_tunnel_continuous_s[sid] = 0.0
+                    sentry_tunnel_anchor[sid] = (sr.x, sr.y)
             else:
                 sentry_tunnel_stall_s[sid] = 0.0
+                sentry_tunnel_continuous_s[sid] = 0.0
                 sentry_tunnel_anchor[sid] = (sr.x, sr.y)
 
-            # Action-lock check: requested goal differs from accepted planned_goal by >1.5m while stationary >4.0s
-            # (excluding weakened / needs_supply_heal / empty-ammo safety takeovers and active passage traversal)
+            # Action-lock check: requested goal differs from accepted planned_goal by >1.5m while stalled
+            # (<0.30m net progress OR frozen at old planned_goal) for >4.0s, excluding safety takeovers.
             in_safety_takeover = bool(sr.weakened or sr.needs_supply_heal or sr.ammo <= 0)
             req_gap_m = math.hypot(
                 sr.requested_goal_xy[0] - sr.planned_goal_xy[0],
                 sr.requested_goal_xy[1] - sr.planned_goal_xy[1],
             )
             at_planned_goal = math.hypot(sr.x - sr.planned_goal_xy[0], sr.y - sr.planned_goal_xy[1]) <= 0.35
-            if (not in_safety_takeover) and req_gap_m > 1.5 and at_planned_goal:
+            moved_since_lock_anchor = math.hypot(
+                sr.x - sentry_action_lock_anchor[sid][0], sr.y - sentry_action_lock_anchor[sid][1]
+            ) >= 0.30
+            if (not in_safety_takeover) and req_gap_m > 1.5 and (at_planned_goal or not moved_since_lock_anchor):
                 sentry_action_lock_s[sid] += dt_step
                 if sentry_action_lock_s[sid] > 4.0:
                     sentry_action_lock_events.append(
@@ -896,8 +919,10 @@ def run_audit_episode(
                         }
                     )
                     sentry_action_lock_s[sid] = 0.0
+                    sentry_action_lock_anchor[sid] = (sr.x, sr.y)
             else:
                 sentry_action_lock_s[sid] = 0.0
+                sentry_action_lock_anchor[sid] = (sr.x, sr.y)
 
             # Diagnostic stationary dwell (>12s alert, separated from deadlock)
             if math.hypot(sr.x - sentry_dwell_anchor[sid][0], sr.y - sentry_dwell_anchor[sid][1]) >= 0.35:
@@ -1075,6 +1100,8 @@ def aggregate_and_evaluate(
     *,
     meta: Dict[str, Any],
     v10_mode: bool = False,
+    mirror_2095: Optional[Dict[str, Any]] = None,
+    require_mirror_2095: bool = False,
 ) -> Dict[str, Any]:
     """Aggregate all episode records and evaluate Gate 2 PASS/FAIL criteria."""
     n_eps = len(episodes)
@@ -1294,12 +1321,46 @@ def aggregate_and_evaluate(
         },
         {
             "id": "sentry_illegal_terrain",
-            "name": "Blue Sentry illegal terrain (>=20 deg steep ramp)",
+            "name": "Sentry illegal terrain (both sides nav arena & Blue >=20 deg steep ramp)",
             "value": f"{total_sentry_illegal_terrain}",
             "target": "0",
             "passed": gate_sentry_terrain_pass,
         },
     ]
+    if require_mirror_2095:
+        m_ok = bool(
+            mirror_2095 is not None
+            and mirror_2095.get("seed") == 2095
+            and mirror_2095.get("preset") == "central_control"
+            and mirror_2095.get("blue_archetype") == "miner_escort"
+            and mirror_2095.get("red_archetype") == "miner_escort"
+            and mirror_2095.get("blue_model_sha256") == meta.get("model_sha256")
+            and mirror_2095.get("red_model_sha256") == meta.get("model_sha256")
+            and int(mirror_2095.get("sentry_action_lock_count", 1)) == 0
+            and int(mirror_2095.get("sentry_tunnel_stall_count", 1)) == 0
+            and int(mirror_2095.get("sentry_lingering_lock_count", 1)) == 0
+            and int(mirror_2095.get("sentry_illegal_terrain_count", 1)) == 0
+            and int(mirror_2095.get("restricted_zone_violations", 1)) == 0
+        )
+        m_val = (
+            (
+                f"seed={mirror_2095.get('seed')} locks={mirror_2095.get('sentry_action_lock_count')}/"
+                f"{mirror_2095.get('sentry_tunnel_stall_count')}/{mirror_2095.get('sentry_lingering_lock_count')} "
+                f"terrain={mirror_2095.get('sentry_illegal_terrain_count')} rz={mirror_2095.get('restricted_zone_violations')} "
+                f"max_dwell={mirror_2095.get('sentry_max_dwell_s')}"
+            )
+            if mirror_2095 is not None
+            else "MISSING"
+        )
+        gates.append(
+            {
+                "id": "mirror_2095_check",
+                "name": "Mandatory 2095 same-model mirror (central_control, miner_escort x2)",
+                "value": m_val,
+                "target": "present & 0/0/0/0/0",
+                "passed": m_ok,
+            }
+        )
 
     overall_pass = all(g["passed"] for g in gates)
 
@@ -1381,6 +1442,7 @@ def aggregate_and_evaluate(
             "sentry_max_dwell_red_s": round(max_red_sentry_dwell_s, 2),
         },
         "worst_case_episodes": worst_cases,
+        "mirror_2095": mirror_2095,
         "episodes": list(episodes),
     }
 
@@ -1518,6 +1580,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default="",
         help="Optional comma-separated extra mirror/holdout seeds (e.g. '2095') appended after standard schedule",
     )
+    parser.add_argument(
+        "--skip-mirror-2095",
+        action="store_true",
+        help="Skip mandatory fixed 2095 same-model mirror check (for unit smoke tests only)",
+    )
     return parser
 
 
@@ -1633,6 +1700,31 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if (ep_idx + 1) % 6 == 0 or (ep_idx + 1) == len(scheduled_seeds):
             gc.collect()
 
+    model_sha = file_sha256_short(model_path)
+    v7_sha = file_sha256_short(v7_path)
+
+    # Mandatory fixed 2095 same-model mirror case for V12/V13 standard Gate 2 audits
+    require_mirror = bool((args.v12 or args.v13) and (not args.skip_mirror_2095))
+    mirror_2095_rec: Optional[Dict[str, Any]] = None
+    if require_mirror:
+        mirror_2095_rec = run_audit_episode(
+            env,
+            cand_adapter,
+            v7_adapter,
+            ep_idx=len(scheduled_seeds),
+            ep_seed=2095,
+            side="blue",
+            preset="central_control",
+            opp_name="mirror_self",
+            opp_kind="mirror_self",
+            blue_arch="miner_escort",
+            red_arch="miner_escort",
+            goal_hysteresis_margin=float(args.goal_hysteresis_margin),
+        )
+        mirror_2095_rec["blue_model_sha256"] = model_sha
+        mirror_2095_rec["red_model_sha256"] = model_sha
+        mirror_2095_rec["goal_hysteresis_margin"] = float(args.goal_hysteresis_margin)
+
     wall_time_s = time.perf_counter() - t_start
     peak_rss_mib = read_peak_rss_mib()
     curr_rss_mib = read_current_rss_mib()
@@ -1641,12 +1733,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "timestamp_utc": utc_now_iso(),
         "git_rev": safe_git_rev(),
         "model_path": str(model_path),
-        "model_sha256": file_sha256_short(model_path),
+        "model_sha256": model_sha,
         "v7_model_path": str(v7_path),
-        "v7_model_sha256": file_sha256_short(v7_path),
+        "v7_model_sha256": v7_sha,
         "episodes": len(scheduled_seeds),
         "actual_seeds": scheduled_seeds,
         "goal_hysteresis_margin": float(args.goal_hysteresis_margin),
+        "v13_switches": {
+            "enable_v13_aligned_physics": bool(config.enable_v13_aligned_physics),
+            "enable_v13_tactical_chase": bool(config.enable_v13_tactical_chase),
+            "enable_v13_active_push_reward": bool(config.enable_v13_active_push_reward),
+        },
         "quick": bool(args.quick),
         "base_seed": int(args.base_seed),
         "config_factory": (
@@ -1672,7 +1769,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "current_rss_mib": round(curr_rss_mib, 2),
     }
 
-    report = aggregate_and_evaluate(episodes, meta=meta, v10_mode=bool(args.v10 or args.v11 or args.v12 or args.v13))
+    report = aggregate_and_evaluate(
+        episodes,
+        meta=meta,
+        v10_mode=bool(args.v10 or args.v11 or args.v12 or args.v13),
+        mirror_2095=mirror_2095_rec,
+        require_mirror_2095=require_mirror,
+    )
     write_json_atomic(out_path, report)
     print(format_markdown_summary(report, out_path))
 

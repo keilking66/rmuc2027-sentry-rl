@@ -105,3 +105,78 @@ def test_v13_independent_switches_keep_v12_backward_compatible(cad_arena):
     ri.x, ri.y = -4.5, 4.5  # >10m away, hidden, distinct from invade_pt
     tgt_hidden = env._resolve_tactical_target("blue", int(TacticalAction.HARASS_ENEMY_MINER))
     assert math.hypot(tgt_hidden[0] - ri.x, tgt_hidden[1] - ri.y) > 0.50
+
+
+def test_v13_p0_2_comms_dropout_hidden_enemy_alive_count_zero_leak(cad_arena):
+    """P0#2 regression: under comms dropout at t=160s (outpost down, base closed, allies not deep, all enemies hidden),
+    changing hidden enemy alive count from 1 to 2 produces identical 192-dim obs AND resolved HARASS target."""
+    import numpy as np
+
+    cfg = MatchConfig.v13_imca_aligned(domain_randomization=False, radar_comms_probability=0.0)
+    env = RMUC2027SentryEnv(arena=cad_arena, config=cfg, seed=205)
+    env.match_time_s = 160.0
+    env.team_has_radar_comms["blue"] = False
+    env.red_outpost_hp = 0.0
+    env.base_armor_open["red"] = False
+    # Keep blue sentry & allies on blue half so all enemies in red half are completely hidden (>10m away)
+    bs = env.robots["blue_sentry"]
+    bs.x, bs.y, bs.z = 8.0, 2.0, 0.0
+    env.robots["blue_standard"].x, env.robots["blue_standard"].y = 6.0, 1.0
+    env.robots["blue_standard_2"].x, env.robots["blue_standard_2"].y = 6.5, 3.0
+    for rid in ("red_sentry", "red_standard", "red_standard_2", "red_hero_engineer"):
+        r = env.robots[rid]
+        r.x, r.y, r.z = -9.0, 1.0, 0.0
+
+    # Case A: 1 hidden enemy alive
+    env.robots["red_sentry"].alive = True
+    env.robots["red_standard"].alive = False
+    env.robots["red_standard_2"].alive = False
+    env.robots["red_hero_engineer"].alive = False
+    obs_1 = env._build_observation_v12_for_team("blue", apply_noise=False)
+    tgt_1 = env._resolve_tactical_target("blue", int(TacticalAction.HARASS_ENEMY_MINER))
+
+    # Case B: 2 hidden enemies alive
+    env.robots["red_standard"].alive = True
+    obs_2 = env._build_observation_v12_for_team("blue", apply_noise=False)
+    tgt_2 = env._resolve_tactical_target("blue", int(TacticalAction.HARASS_ENEMY_MINER))
+
+    np.testing.assert_allclose(obs_1, obs_2, atol=1e-6)
+    assert tgt_1 == tgt_2
+
+
+def test_v13_p0_1_train_and_eval_config_builder_consistency():
+    """P0#1 regression: train_v12_selfplay.build_training_and_eval_configs keeps train, internal eval, and meta in lockstep."""
+    import sys
+    from pathlib import Path
+
+    scripts_dir = str(Path(__file__).resolve().parents[1] / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    from train_v12_selfplay import build_training_and_eval_configs
+
+    # Default V13 enables all 3 switches identically across train_cfg & eval_cfg
+    train_v13, make_eval_v13, meta_v13 = build_training_and_eval_configs(preset="v13")
+    eval_v13 = make_eval_v13(0.80)
+    assert meta_v13["track"] == "v13_imca_aligned"
+    for flag in (
+        "enable_v13_aligned_physics",
+        "enable_v13_tactical_chase",
+        "enable_v13_active_push_reward",
+    ):
+        assert getattr(train_v13, flag) is True
+        assert getattr(eval_v13, flag) is True
+        assert meta_v13["v13_switches"][flag] is True
+
+    # Physics-only ablation switch combination matches across train & eval
+    train_ab, make_eval_ab, meta_ab = build_training_and_eval_configs(
+        preset="v13", aligned_physics=True, tactical_chase=False, active_push_reward=False
+    )
+    eval_ab = make_eval_ab(0.80)
+    assert train_ab.enable_v13_aligned_physics is True and eval_ab.enable_v13_aligned_physics is True
+    assert train_ab.enable_v13_tactical_chase is False and eval_ab.enable_v13_tactical_chase is False
+    assert train_ab.enable_v13_active_push_reward is False and eval_ab.enable_v13_active_push_reward is False
+    assert meta_ab["v13_switches"] == {
+        "enable_v13_aligned_physics": True,
+        "enable_v13_tactical_chase": False,
+        "enable_v13_active_push_reward": False,
+    }
