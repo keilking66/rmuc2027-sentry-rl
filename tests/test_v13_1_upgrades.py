@@ -325,3 +325,97 @@ def test_v13_1_train_and_eval_config_parity():
         assert cfg.outpost_max_range_m == pytest.approx(6.3)
         assert cfg.dead_robots_remain_solid_obstacles is True
         assert cfg.enable_v13_1_opening_presets is True
+        assert cfg.enable_realistic_rune_duration is True
+
+
+def test_v13_1_realistic_floating_rune_duration_strong_faster_than_weak(cad_arena):
+    """Official RMUC 2027 §5.6.3 + RMUC 2026 empirical rune channeling: longer & floating (strong fast, weak slow)."""
+    from dataclasses import replace
+
+    cfg = MatchConfig.v13_1_imca_openings(domain_randomization=False, opening_rune_probability=1.0)
+    strong_small, weak_small = [], []
+    strong_large, weak_large = [], []
+
+    env = RMUC2027SentryEnv(arena=cad_arena, config=cfg, seed=500)
+    for s in range(60):
+        env.reset(seed=500 + s)
+        prof = env.match_capability_profile
+        assert prof is not None
+        # Synthesize explicit strong Blue vs weak Red profiles to test monotonic skill scaling + jitter
+        b_robs = dict(prof.teams["blue"].robots)
+        r_robs = dict(prof.teams["red"].robots)
+        b_robs["blue_standard_2"] = replace(b_robs["blue_standard_2"], vision_tier="strong", non_spin_hit_mult=1.25)
+        r_robs["red_standard_2"] = replace(r_robs["red_standard_2"], vision_tier="weak", non_spin_hit_mult=0.75)
+        prof.teams["blue"] = replace(prof.teams["blue"], big_rune_activation_prob=0.88, vision_tier="strong", robots=b_robs)
+        prof.teams["red"] = replace(prof.teams["red"], big_rune_activation_prob=0.18, vision_tier="weak", robots=r_robs)
+        strong_small.append(env._sample_rune_channel_duration_s("blue", is_large=False))
+        weak_small.append(env._sample_rune_channel_duration_s("red", is_large=False))
+        strong_large.append(env._sample_rune_channel_duration_s("blue", is_large=True))
+        weak_large.append(env._sample_rune_channel_duration_s("red", is_large=True))
+
+    # 1) Floating ranges stay within official bounds & exhibit real variance
+    assert min(strong_small) >= 5.5 and max(weak_small) <= 16.5
+    assert min(strong_large) >= 8.0 and max(weak_large) <= 22.0
+    assert (max(strong_small) - min(strong_small)) > 1.5
+    assert (max(strong_large) - min(strong_large)) > 1.5
+    # 2) Strong teams are substantially faster than weak teams on both Small & Large runes
+    assert sum(strong_small) / len(strong_small) + 3.5 < sum(weak_small) / len(weak_small)
+    assert sum(strong_large) / len(strong_large) + 5.0 < sum(weak_large) / len(weak_large)
+    # 3) Weak teams sometimes exceed the 20.0s official Large Rune window (realistic failure rate)
+    assert any(d > 20.0 for d in weak_large), f"Expected some weak large-rune durations > 20s, max={max(weak_large):.2f}"
+
+    # 4) Small Rune 20s window starts on arrival (arriving at t=12s + 11s channel completes cleanly at t=23s!)
+    env.reset(seed=555)
+    env.match_time_s = 12.0
+    env.small_rune_target_channel_s["blue"] = 11.0
+    rx, ry = env._opening_rune_point("blue")
+    env.robots["blue_standard_2"].x, env.robots["blue_standard_2"].y = rx, ry
+    for _ in range(280):  # 11.2s
+        env.match_time_s += 0.04
+        env._update_opening_rune(0.04)
+    assert env.rune_activated["blue"] is True
+    assert env.rune_buff_remaining_s["blue"] > 44.0
+
+    # 5) Large Rune exceeding 20s window expires without activating and consumes token
+    env.reset(seed=556)
+    env.match_time_s = 180.0
+    env._update_large_rune(0.04)
+    assert env.large_rune_tokens["red"] == 1
+    rx_r, ry_r = env._opening_rune_point("red")
+    env.robots["red_standard_2"].x, env.robots["red_standard_2"].y = rx_r, ry_r
+    env._update_large_rune(0.04)  # triggers window
+    env.large_rune_target_channel_s["red"] = 21.5  # exceeds 20s official window
+    for _ in range(510):  # 20.4s
+        env._update_large_rune(0.04)
+    assert env.large_rune_buff_remaining_s["red"] == 0.0
+    assert env.large_rune_tokens["red"] == 0
+
+
+def test_v13_1_combat_aggression_chase_range_and_zero_comms_leak(cad_arena):
+    """V13.1 combat aggression widens visible chase to <55% HP within 10.5m with zero hidden-enemy leak."""
+    cfg = MatchConfig.v13_1_imca_openings(domain_randomization=False, radar_comms_probability=1.0)
+    env = RMUC2027SentryEnv(arena=cad_arena, config=cfg, seed=610)
+    env.reset(seed=610)
+    env.match_time_s = 60.0
+    bs = env.robots["blue_sentry"]
+    rs1 = env.robots["red_standard"]
+    bs.x, bs.y, bs.z = 4.3, 4.75, 0.0
+    rs1.alive = True
+    rs1.hp = 0.50 * rs1.max_hp  # 50% HP: chased under V13.1 (<55%), not under old <45%
+    rs1.x, rs1.y, rs1.z = -5.2, 4.75, 0.0  # 9.50m away on flat road: chased under 10.5m, not under old 9.0m
+    # Ensure enemy heavy is not lobbing and other enemies are full HP
+    for rid, r in env.robots.items():
+        if r.team == "red" and rid != "red_standard":
+            r.hp = r.max_hp
+    env.team_has_radar_comms["blue"] = True
+    env.team_radar_info_wave_active["blue"] = True
+    tx_vis, ty_vis = env._resolve_tactical_target("blue", TacticalAction.HARASS_ENEMY_MINER)
+    assert math.hypot(tx_vis - rs1.x, ty_vis - rs1.y) < 1.5, f"Expected chase to 50% HP enemy at 9.5m, got ({tx_vis:.2f},{ty_vis:.2f})"
+
+    # Under comms dropout, hidden 50% HP enemy at 9.5m (>6.5m sensor range) must NOT leak into target!
+    env.team_has_radar_comms["blue"] = False
+    env.team_radar_info_wave_active["blue"] = False
+    tx_a, ty_a = env._resolve_tactical_target("blue", TacticalAction.HARASS_ENEMY_MINER)
+    rs1.hp = rs1.max_hp
+    tx_b, ty_b = env._resolve_tactical_target("blue", TacticalAction.HARASS_ENEMY_MINER)
+    assert tx_a == pytest.approx(tx_b, abs=1e-6) and ty_a == pytest.approx(ty_b, abs=1e-6)

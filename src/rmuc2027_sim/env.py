@@ -567,6 +567,14 @@ class MatchConfig:
     opening_rune_channel_s: float = 5.0
     small_rune_defense_buff: float = 0.25
     small_rune_duration_s: float = 45.0
+    # Official RMUC 2027 §5.6.3 + RMUC 2026 148-team open-source calibration:
+    # longer, team-strength-dependent floating channeling durations (strong teams fast, weak teams slow/may timeout).
+    enable_realistic_rune_duration: bool = False
+    opening_rune_trigger_deadline_s: float = 40.0
+    small_rune_channel_range_s: Tuple[float, float] = (5.5, 16.5)
+    large_rune_channel_range_s: Tuple[float, float] = (8.0, 22.0)
+    # V13.1 slightly stronger healthy combat-engagement desire (more active skirmishing/chasing, still survival-safe)
+    enable_v13_1_combat_aggression: bool = False
 
     # Radar Semantic Task Queue (hierarchical decision-making: queue -> model -> waypoint)
     enable_semantic_queue: bool = False
@@ -878,6 +886,10 @@ class MatchConfig:
             outpost_max_range_m=6.3,
             dead_robots_remain_solid_obstacles=True,
             enable_v13_1_opening_presets=True,
+            enable_realistic_rune_duration=True,
+            opening_rune_channel_s=8.5,
+            large_rune_channel_s=11.5,
+            enable_v13_1_combat_aggression=True,
         )
         v13_1_defaults.update(overrides)
         return cls.v13_imca_aligned(**v13_1_defaults)
@@ -1234,6 +1246,17 @@ class RMUC2027SentryEnv:
         self.rune_channel_progress_s: Dict[str, float] = {"blue": 0.0, "red": 0.0}
         self.rune_activated: Dict[str, bool] = {"blue": False, "red": False}
         self.rune_buff_remaining_s: Dict[str, float] = {"blue": 0.0, "red": 0.0}
+        self.small_rune_window_remaining_s: Dict[str, float] = {"blue": 0.0, "red": 0.0}
+        self.small_rune_expired: Dict[str, bool] = {"blue": False, "red": False}
+        self.small_rune_target_channel_s: Dict[str, float] = {
+            "blue": float(self.config.opening_rune_channel_s),
+            "red": float(self.config.opening_rune_channel_s),
+        }
+        self.large_rune_target_channel_s: Dict[str, float] = {
+            "blue": float(self.config.large_rune_channel_s),
+            "red": float(self.config.large_rune_channel_s),
+        }
+        self._small_rune_rng: np.random.Generator = np.random.default_rng(self._base_seed)
         self.team_heavy_lob_enabled: Dict[str, bool] = {"blue": False, "red": False}
         self.team_heavy_lob_spot_idx: Dict[str, int] = {"blue": 1, "red": 1}
         self.team_heavy_lob_harass_count: Dict[str, int] = {"blue": 0, "red": 0}
@@ -1375,6 +1398,7 @@ class RMUC2027SentryEnv:
                 terrain_rng.random() < self.config.red_sentry_step_probability
             )
         rune_rng = np.random.default_rng(np.random.SeedSequence([self._base_seed, 9203]))
+        self._small_rune_rng = rune_rng
         self.team_opening_rune_enabled = {
             "blue": bool(self.config.enable_second_infantry and rune_rng.random() < self.config.opening_rune_probability),
             "red": bool(self.config.enable_second_infantry and rune_rng.random() < self.config.opening_rune_probability),
@@ -1382,6 +1406,8 @@ class RMUC2027SentryEnv:
         self.rune_channel_progress_s = {"blue": 0.0, "red": 0.0}
         self.rune_activated = {"blue": False, "red": False}
         self.rune_buff_remaining_s = {"blue": 0.0, "red": 0.0}
+        self.small_rune_window_remaining_s = {"blue": 0.0, "red": 0.0}
+        self.small_rune_expired = {"blue": False, "red": False}
         lob_rng = np.random.default_rng(np.random.SeedSequence([self._base_seed, 9217]))
         if self.match_capability_profile is not None:
             self.team_heavy_lob_enabled = {
@@ -1437,6 +1463,12 @@ class RMUC2027SentryEnv:
         self.large_rune_def_buff = {"blue": 0.0, "red": 0.0}
         self.large_rune_cool_mult = {"blue": 1.0, "red": 1.0}
         self._large_rune_rng = np.random.default_rng(np.random.SeedSequence([self._base_seed, 9221]))
+        self.small_rune_target_channel_s = {
+            t: self._sample_rune_channel_duration_s(t, is_large=False) for t in ("blue", "red")
+        }
+        self.large_rune_target_channel_s = {
+            t: self._sample_rune_channel_duration_s(t, is_large=True) for t in ("blue", "red")
+        }
         self.team_gold = {"blue": float(self.config.initial_team_gold), "red": float(self.config.initial_team_gold)}
         self.team_gold_earned = {"blue": float(self.config.initial_team_gold), "red": float(self.config.initial_team_gold)}
         self.team_assembly_gold_per_10s = {"blue": 0.0, "red": 0.0}
@@ -3311,14 +3343,15 @@ class RMUC2027SentryEnv:
                 # V13 optional chase target: visible low-HP enemy on legal flat floor (never reads hidden truth)
                 chase_target_xy: Optional[Tuple[float, float]] = None
                 if self.config.enable_v13_tactical_chase and self.match_time_s > 35.0:
-                    best_chase_d = 9.0
+                    chase_hp_thresh = 0.55 if self.config.enable_v13_1_combat_aggression else 0.45
+                    best_chase_d = 10.5 if self.config.enable_v13_1_combat_aggression else 9.0
                     nav_chase = self._nav_arena_for_robot(own_sentry)
                     for er in self.robots.values():
                         if er.team != other:
                             continue
                         if not (self._is_enemy_pos_known(team, er) and self._is_enemy_detail_known(team, er)):
                             continue
-                        if (er.hp / max(1.0, er.max_hp)) >= 0.45:
+                        if (er.hp / max(1.0, er.max_hp)) >= chase_hp_thresh:
                             continue
                         d_er = math.hypot(er.x - own_sentry.x, er.y - own_sentry.y)
                         if d_er > best_chase_d:
@@ -3932,9 +3965,7 @@ class RMUC2027SentryEnv:
                 elif (
                     slot == 2
                     and (not self.config.enable_utility_npc_ai)
-                    and self.team_opening_rune_enabled[team]
-                    and not self.rune_activated[team]
-                    and self.match_time_s < self.config.opening_rune_window_s
+                    and self.is_opening_rune_active(team)
                 ):
                     self._plan_waypoints(rob_s, self._opening_rune_point(team))
                 else:
@@ -4207,6 +4238,34 @@ class RMUC2027SentryEnv:
                             reward -= 0.07
                     else:
                         self._v11_backline_idle_s = 0.0
+
+                    # V13.1 slightly stronger healthy combat-engagement desire:
+                    # Reward active skirmishing, finishing wounded targets, and aggressive ATTACK uptime
+                    # when healthy & armed, while gently nudging passive rear-half loiterers toward fights.
+                    if (
+                        self.config.enable_v13_1_combat_aggression
+                        and hp_frac_end >= 0.45
+                        and ego.ammo >= 60
+                        and (not ego.weakened)
+                        and (not ego.needs_supply_heal)
+                    ):
+                        if self._step_ego_direct_dmg > 0.0:
+                            reward += 0.012 * self._step_ego_direct_dmg
+                            if ego.posture == SentryPosture.ATTACK and hp_frac_end >= 0.50:
+                                reward += 0.04
+                        if self._step_ego_direct_kills > 0:
+                            reward += 1.2 * self._step_ego_direct_kills
+                        if (
+                            hp_frac_end >= 0.65
+                            and ego.ammo >= 80
+                            and ego.x > 2.5
+                            and local_enemies_7m == 0
+                            and self._step_ego_direct_dmg <= 0.0
+                            and (not blue_outpost_under_attack)
+                            and (not enemy_near_own_base)
+                            and self._v11_backline_idle_s > 4.5
+                        ):
+                            reward -= 0.05
 
                     # V11.4 Advantage Forward-Push & Anti-Rear-Camping Shaping:
                     # Break the passive "own-outpost-corner turret" optimum when our team holds a clear
@@ -5995,6 +6054,62 @@ class RMUC2027SentryEnv:
                 if self.trigger_radar_double_vuln(team):
                     self.team_radar_double_vuln_ready_s[team] = -1.0
 
+    def _sample_rune_channel_duration_s(self, team: str, *, is_large: bool) -> float:
+        """Sample realistic per-team Small/Large Power Rune activation duration (s).
+
+        Calibrated to RMUC 2027 §5.6.3 (5-arm single-blade Small Rune; 5-group dual-blade Large Rune
+        with mandatory 1.0s second-blade window + up to 0.2s blackout) and DJI RMUC 2026 148-team
+        open-source `robot_data.json`: stronger teams activate faster, weaker teams slower (and may
+        exceed the 20s official window on Large Rune).
+        """
+        if not self.config.enable_realistic_rune_duration:
+            return float(self.config.large_rune_channel_s if is_large else self.config.opening_rune_channel_s)
+
+        tp = (
+            self.match_capability_profile.teams.get(team)
+            if self.match_capability_profile is not None
+            else None
+        )
+        # Compute team rune capability index s in [0.0, 1.0] from empirical profile
+        p_norm = 0.50
+        h_norm = 0.50
+        v_norm = 0.55
+        if tp is not None:
+            p_norm = float(np.clip((float(tp.big_rune_activation_prob) - 0.18) / (0.90 - 0.18), 0.0, 1.0))
+            rp2 = tp.robots.get(f"{team}_standard_2")
+            rp1 = tp.robots.get(f"{team}_standard")
+            rp = rp2 if rp2 is not None else rp1
+            hit_mult = float(rp.non_spin_hit_mult) if rp is not None else 1.0
+            h_norm = float(np.clip((hit_mult - 0.72) / (1.32 - 0.72), 0.0, 1.0))
+            vt = rp.vision_tier if rp is not None else tp.vision_tier
+            v_norm = {"weak": 0.15, "mid": 0.55, "strong": 0.90}.get(str(vt), 0.55)
+
+        rng = self._large_rune_rng if is_large else self._small_rune_rng
+        if not is_large:
+            lo, hi = self.config.small_rune_channel_range_s
+            skill = float(np.clip(0.45 * h_norm + 0.35 * v_norm + 0.20 * p_norm, 0.0, 1.0))
+            mean_s = 14.0 - 7.0 * skill  # strong ~7.7s, mid/IMCA ~9.8s, weak ~13.3s
+            jitter = float(rng.uniform(-1.8, 2.2))
+            return float(np.clip(mean_s + jitter, lo, hi))
+        else:
+            lo, hi = self.config.large_rune_channel_range_s
+            skill = float(np.clip(0.65 * p_norm + 0.20 * h_norm + 0.15 * v_norm, 0.0, 1.0))
+            mean_s = 19.5 - 10.0 * skill  # strong ~10.5s, mid/IMCA ~13.0s, weak ~18.5s (may >20s timeout)
+            jitter = float(rng.uniform(-2.0, 2.8))
+            return float(np.clip(mean_s + jitter, lo, hi))
+
+    def is_opening_rune_active(self, team: str) -> bool:
+        """Whether `team`'s opening Small Power Rune is currently open for channeling/triggering."""
+        if (not self.team_opening_rune_enabled.get(team, False)) or self.rune_activated.get(team, False):
+            return False
+        if not self.config.enable_realistic_rune_duration:
+            return bool(self.match_time_s <= self.config.opening_rune_window_s)
+        if self.small_rune_expired.get(team, False):
+            return False
+        if self.small_rune_window_remaining_s.get(team, 0.0) > 0.0:
+            return True
+        return bool(self.match_time_s <= self.config.opening_rune_trigger_deadline_s)
+
     def _update_large_rune(self, dt: float) -> None:
         """RMUC 2027 §5.6.3 Large Power Rune (unlocks at 3:00, 4:15, 5:30; Table 5-22/5-23 buffs)."""
         if not self.config.enable_large_rune:
@@ -6033,20 +6148,27 @@ class RMUC2027SentryEnv:
             in_zone = (cand.x - rx) ** 2 + (cand.y - ry) ** 2 <= 2.25
             if in_zone and self.large_rune_window_remaining_s[team] <= 0.0:
                 self.large_rune_window_remaining_s[team] = self.config.large_rune_window_s
+                if self.config.enable_realistic_rune_duration:
+                    self.large_rune_target_channel_s[team] = self._sample_rune_channel_duration_s(team, is_large=True)
 
             if self.large_rune_window_remaining_s[team] > 0.0:
                 self.large_rune_window_remaining_s[team] = max(0.0, self.large_rune_window_remaining_s[team] - dt)
                 if in_zone:
-                    chan_rate = 1.0
                     tp_r = (
                         self.match_capability_profile.teams.get(team)
                         if (self.config.enable_v10_empirical_profiles and self.match_capability_profile is not None)
                         else None
                     )
-                    if tp_r is not None:
-                        chan_rate = float(0.45 + 0.78 * float(tp_r.big_rune_activation_prob))
-                    self.large_rune_channel_progress_s[team] += dt * chan_rate
-                    if self.large_rune_channel_progress_s[team] >= self.config.large_rune_channel_s:
+                    if self.config.enable_realistic_rune_duration:
+                        self.large_rune_channel_progress_s[team] += dt
+                        target_s = float(self.large_rune_target_channel_s.get(team, self.config.large_rune_channel_s))
+                    else:
+                        chan_rate = 1.0
+                        if tp_r is not None:
+                            chan_rate = float(0.45 + 0.78 * float(tp_r.big_rune_activation_prob))
+                        self.large_rune_channel_progress_s[team] += dt * chan_rate
+                        target_s = float(self.config.large_rune_channel_s)
+                    if self.large_rune_channel_progress_s[team] >= target_s:
                         # Activated! Sample ring score tier per official Table 5-22 & 5-23
                         u = float(self._large_rune_rng.random())
                         if tp_r is not None:
@@ -8028,28 +8150,55 @@ class RMUC2027SentryEnv:
         return cache[team]
 
     def _update_opening_rune(self, dt: float) -> None:
-        """Update opening small power rune channeling (5s within 20s) and 45s 25% defense buff."""
+        """Update opening small power rune channeling and 45s 25% defense buff (§5.6.3)."""
         for team in ("blue", "red"):
             if self.rune_buff_remaining_s[team] > 0.0:
                 self.rune_buff_remaining_s[team] = max(0.0, self.rune_buff_remaining_s[team] - dt)
-            if (
-                not self.team_opening_rune_enabled[team]
-                or self.rune_activated[team]
-                or self.match_time_s > self.config.opening_rune_window_s
-            ):
+            if not self.team_opening_rune_enabled[team] or self.rune_activated[team]:
                 continue
             std2 = self.robots.get(f"{team}_standard_2")
-            if std2 is None or not std2.alive:
+            if not self.config.enable_realistic_rune_duration:
+                if self.match_time_s > self.config.opening_rune_window_s:
+                    continue
+                if std2 is None or not std2.alive:
+                    continue
+                rx, ry = self._opening_rune_point(team)
+                dx = std2.x - rx
+                dy = std2.y - ry
+                if dx * dx + dy * dy <= 2.25:
+                    self.rune_channel_progress_s[team] += dt
+                    if self.rune_channel_progress_s[team] >= self.config.opening_rune_channel_s:
+                        self.rune_activated[team] = True
+                        self.rune_buff_remaining_s[team] = self.config.small_rune_duration_s
+                        self.team_small_rune_bonus_xp[team] = 0.0
                 continue
-            rx, ry = self._opening_rune_point(team)
-            dx = std2.x - rx
-            dy = std2.y - ry
-            if dx * dx + dy * dy <= 2.25:
-                self.rune_channel_progress_s[team] += dt
-                if self.rune_channel_progress_s[team] >= self.config.opening_rune_channel_s:
-                    self.rune_activated[team] = True
-                    self.rune_buff_remaining_s[team] = self.config.small_rune_duration_s
-                    self.team_small_rune_bonus_xp[team] = 0.0
+
+            # Realistic §5.6.3 mode: 20s official activation window starts upon arrival/trigger
+            if self.small_rune_expired[team]:
+                continue
+            in_zone = False
+            if std2 is not None and std2.alive:
+                rx, ry = self._opening_rune_point(team)
+                in_zone = (std2.x - rx) ** 2 + (std2.y - ry) ** 2 <= 2.25
+            if self.small_rune_window_remaining_s[team] <= 0.0:
+                if self.match_time_s > self.config.opening_rune_trigger_deadline_s:
+                    self.small_rune_expired[team] = True
+                    continue
+                if in_zone:
+                    self.small_rune_window_remaining_s[team] = float(self.config.opening_rune_window_s)
+            if self.small_rune_window_remaining_s[team] > 0.0:
+                self.small_rune_window_remaining_s[team] = max(0.0, self.small_rune_window_remaining_s[team] - dt)
+                if in_zone:
+                    self.rune_channel_progress_s[team] += dt
+                    target_s = float(self.small_rune_target_channel_s.get(team, self.config.opening_rune_channel_s))
+                    if self.rune_channel_progress_s[team] >= target_s:
+                        self.rune_activated[team] = True
+                        self.rune_buff_remaining_s[team] = self.config.small_rune_duration_s
+                        self.small_rune_window_remaining_s[team] = 0.0
+                        self.team_small_rune_bonus_xp[team] = 0.0
+                if self.small_rune_window_remaining_s[team] <= 0.0 and (not self.rune_activated[team]):
+                    self.rune_channel_progress_s[team] = 0.0
+                    self.small_rune_expired[team] = True
 
     def _infantry_tactical_target(self, team: str, *, slot: int) -> Tuple[float, float]:
         """Deconflicted strategic targets for Infantry 1 & 2 (Utility AI in V9; heuristic rules in V8)."""

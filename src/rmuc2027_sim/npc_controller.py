@@ -641,9 +641,9 @@ class SquadNPCController:
                 ping = self._enemy_pings.get(e.robot_id)
                 if ping is None:
                     continue
-                # Require fresh visual confirmation (<= 1.5s old) so infantry do not camp
-                # own fortress on a 5-8s stale ping after the enemy already left.
-                if (ping[2] - t) < (self.SQUAD_PING_TTL_S - 1.5):
+                # Require fresh visual confirmation (<= 0.5s old) so infantry do not linger
+                # on own fortress on a stale ping after the enemy already left.
+                if (ping[2] - t) < (self.SQUAD_PING_TTL_S - 0.5):
                     continue
             if (
                 ((ex - fx) ** 2 + (ey - fy) ** 2 <= rad_sq)
@@ -948,9 +948,13 @@ class SquadNPCController:
         # --- Hard Interrupt 5: Power Rune window (Opening small rune or Large rune token) ---
         if is_rune_carrier and hp_ratio >= max(0.24, self.params.retreat_hp_ratio * (1.0 - 0.20 * self.params.rune_priority)):
             opening_rune_active = (
-                bool(getattr(env, "team_opening_rune_enabled", {}).get(self.team, False))
-                and not bool(getattr(env, "rune_activated", {}).get(self.team, False))
-                and (t <= float(getattr(env.config, "opening_rune_window_s", 20.0)))
+                bool(env.is_opening_rune_active(self.team))
+                if hasattr(env, "is_opening_rune_active")
+                else (
+                    bool(getattr(env, "team_opening_rune_enabled", {}).get(self.team, False))
+                    and not bool(getattr(env, "rune_activated", {}).get(self.team, False))
+                    and (t <= float(getattr(env.config, "opening_rune_window_s", 20.0)))
+                )
             )
             large_rune_active = (
                 bool(getattr(env.config, "enable_large_rune", False))
@@ -1397,7 +1401,11 @@ class SquadNPCController:
         )
         sx_h, sy_h = lm_team["supply"]
         near_supply_topoff = (math.hypot(he.x - sx_h, he.y - sy_h) <= 2.5) and (hp_ratio < 0.72)
-        stay_healing = ((st.intent == "retreat_supply") or near_supply_topoff) and (hp_ratio < 0.85 or needs_heal)
+        stay_healing = (
+            (st.intent == "retreat_supply")
+            or near_supply_topoff
+            or (st.intent == "dart_blinded" and hp_ratio < self.params.retreat_hp_ratio + 0.15)
+        ) and (hp_ratio < 0.85 or needs_heal)
         trigger_heal = needs_heal or ((hp_ratio < self.params.retreat_hp_ratio) and not finishing_fortress)
         if stay_healing or trigger_heal:
             target = self._safe_point(env, *lm_team["supply"])
