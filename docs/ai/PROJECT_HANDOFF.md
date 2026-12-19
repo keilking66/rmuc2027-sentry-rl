@@ -1,8 +1,33 @@
-# RMUC2027 哨兵当前交接入口（V12.9 完整移植 27sentry_ws 实车 2D 规划/过洞/驱动响应 + 根治空弹与发呆，score=97.51）
+# RMUC2027 哨兵当前交接入口（V13.1 正式交付版：单模型 5 套赛前开局 + 真实浮动开符 + 强交战微调，Gate 2 11/11 ALL PASS）
 
-核对日期：2026-12-19 01:31（Asia/Shanghai）。项目：`/home/zwz666/rmuc2027_sentry_rl`（GitHub 公开仓库：`https://github.com/keilking66/rmuc2027-sentry-rl`）。
+核对日期：2026-12-19 21:55（Asia/Shanghai）。项目：`/home/zwz666/rmuc2027_sentry_rl`（GitHub 仓库：`https://github.com/keilking66/rmuc2027-sentry-rl`）。
 
-## ✅ 最新已完成阶段（V12.9：直接将 `27sentry_ws` 实车验证过的 2D 路径规划、过洞分段、反折返换路与 68.7ms/tau_xy 底盘驱动效果移植进 2D RL 训练环境 + 根治哨兵空弹/狗洞发呆）
+## ✅ 最新已完成阶段（V13.1：单模型 5 开局 + RMUC/RMUL 对齐物理 + 真实浮动开符 + 3 项视频实测仿真缺陷修复）
+
+### 1. 生产交付件（已入库 `releases/v13_1/` 并同步桌面交付包）
+- **单模型 TorchScript**：`releases/v13_1/sentry_policy_2027_v13_1_imca_openings.ts.pt`（`496 KiB`，SHA-256 `1ad3729bc5db5e6add4daffd9085a892b9823f3315555f698555f2107b893afb`，与 V12.0–V13 `float32[1, 192] → float32[1, 14]` 接口 100% 兼容，强制 `goal_hysteresis_margin=0.30`）。
+- **部署说明书**：`docs/V13_1_哨兵实车部署与接口约定说明书.md`（同步于 `/home/zwz666/桌面/RMUC2027_V13_1_哨兵模型交付包/`）。
+- **验收报告**：
+  - `releases/v13_1/v13_1_gate2.json`：**Gate 2 11/11 ALL PASS**（10 局标准集 + 强制 `seed=2095` 同模镜像，双侧动作锁 / 洞内卡死 / 遗留锁 / 非法地形 / 禁区违规全 0）。
+  - `releases/v13_1/v13_1_opening_calibration.json`：**5/5 赛前开局分化全过**（`central_control`、`rush_outpost`、`defend_counter`、`anti_heavy`、`blitz_base`；`open_acc=99.9%`，100 步 TorchScript 最大误差 `0.00e+00`）。
+  - 全量功能与规则回归单元测试：**293/293 PASSED**（`PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 .venv/bin/pytest -q -k "not test_real_arena_step_throughput_benchmark"`）。
+
+### 2. V13 → V13.1 关键演进摘要
+- **V13.0（经 GPT 复审签核）**：修复狗洞死锁（4 s 弧长无进展看门狗 + 预锁/洞中/出洞状态机）、前哨站归属翻转奖励守恒、断联真值零泄漏、147 槽双侧 0.5 s 滑动承伤队列、RMUC/RMUL 2027 兵种碰撞与物理属性对齐（含重装未装/已装 42 mm 炮管双状态）。
+- **V13.1（`910ffb1` ~ `3770665`）**：
+  - 移植 `27sentry_ws` `PassageRoute` 狗洞中轴线进出引导点与预测 PD 跟踪；
+  - 蓝方飞镖 100% 锁定敌基地；前哨弹道标定为 5–6 m 吊射 80% / 近距高地 97%；战亡车体复活前保持不可穿越实体障碍并挡弹；
+  - 引入对齐 RMUC 2027 §5.6.3 与官方 148 队开源数据的强弱浮动小/大能量机关开符时长（`enable_realistic_rune_duration`）与适度增强交战欲望（`enable_v13_1_combat_aggression`）；
+  - 200k 步热启微调（峰值综合分 `105.88`）+ 5 开局 KL 校准（`avg_dmg=2596`、`avg_kills=5.60`、`v11=100%`、`viol=0+0`）；
+  - 修复视频排查出的 3 项仿真缺陷（`3770665`）：跳过无敌态装配重装目标避免空耗弹、将 `open_base_raw` 移出 20° 堡垒斜坡、保留步兵二级台阶助跑倒车路点防止 2 Hz 重规划打断。
+
+### 3. 已定位待确认的后续优化项（尚未实施，待用户拍板）
+1. **过洞导航零顿挫 3 项根治**：① 横向贴墙切入洞口时（`|x - cx| > 0.04 m`）也强制插入洞口对中点 `(cx, y_mouth_in)`；② 在 CAD 洞口中心线将 `0.05 m` 膨胀后的 4 cm 细缝放宽至对齐实车 `yaw_follow_only` 的 ~14–15 cm 裕量；③ 步兵/重装与哨兵共享狗洞中心线 PD 控制器。
+2. **中后期拆前哨路由与残血避险平衡**：补齐非 `rush_outpost` 预设的中后期主动拆前哨锚点与合理前哨射速，同时保持当前基准攻击欲望不盲目拉高、适度收住残血硬开 `ATTACK`（恢复 `lowSafe`）。
+
+---
+
+## 历史记录：V12.9（2026-12-19 01:31，已被 V13.1 取代）
 
 ### 1. 本轮核心升级
 - **新增 `src/rmuc2027_sim/sentry27_nav.py` 并完整接入 `env.py`（提交 `f5c1b1a`）**：

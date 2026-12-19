@@ -1,0 +1,220 @@
+{
+  "ts_path": "outputs/v13_1_combat_rune/sentry_policy_2027_v13_1_imca_openings.ts.pt",
+  "ts_sha256": "1ad3729bc5db5e6add4daffd9085a892b9823f3315555f698555f2107b893afb",
+  "ts_max_diff": 0.0,
+  "five_openings_seed2095": {
+    "central_control": {
+      "step0": {
+        "goal_id": 0,
+        "posture_id": 1,
+        "offset": [
+          0.988,
+          0.987
+        ],
+        "expected_goal_id": 0
+      },
+      "snaps": {
+        "12": [
+          2.33,
+          5.81,
+          0
+        ],
+        "20": [
+          2.8,
+          3.36,
+          0
+        ],
+        "30": [
+          -0.78,
+          3.7,
+          2
+        ],
+        "42": [
+          0.14,
+          6.13,
+          2
+        ]
+      },
+      "min_x_45s": -3.27,
+      "red_outpost_hp_45s": 500.0,
+      "blue_sentry_hp_45s": 346.4
+    },
+    "rush_outpost": {
+      "step0": {
+        "goal_id": 2,
+        "posture_id": 1,
+        "offset": [
+          0.09,
+          0.065
+        ],
+        "expected_goal_id": 2
+      },
+      "snaps": {
+        "12": [
+          2.52,
+          -2.92,
+          2
+        ],
+        "20": [
+          1.5,
+          -4.46,
+          2
+        ],
+        "30": [
+          -4.55,
+          -4.35,
+          2
+        ],
+        "42": [
+          -5.61,
+          -0.55,
+          2
+        ]
+      },
+      "min_x_45s": -6.0,
+      "red_outpost_hp_45s": 500.0,
+      "blue_sentry_hp_45s": 360.0
+    },
+    "defend_counter": {
+      "step0": {
+        "goal_id": 6,
+        "posture_id": 1,
+        "offset": [
+          0.98,
+          0.98
+        ],
+        "expected_goal_id": 6
+      },
+      "snaps": {
+        "12": [
+          4.65,
+          6.04,
+          6
+        ],
+        "20": [
+          4.65,
+          6.04,
+          6
+        ],
+        "30": [
+          4.65,
+          6.04,
+          6
+        ],
+        "42": [
+          4.65,
+          6.05,
+          6
+        ]
+      },
+      "min_x_45s": 4.65,
+      "red_outpost_hp_45s": 500.0,
+      "blue_sentry_hp_45s": 400.0
+    },
+    "anti_heavy": {
+      "step0": {
+        "goal_id": 2,
+        "posture_id": 1,
+        "offset": [
+          0.961,
+          0.962
+        ],
+        "expected_goal_id": 2
+      },
+      "snaps": {
+        "12": [
+          2.58,
+          6.6,
+          2
+        ],
+        "20": [
+          -2.95,
+          4.05,
+          2
+        ],
+        "30": [
+          -3.05,
+          4.02,
+          2
+        ],
+        "42": [
+          -2.37,
+          -2.48,
+          2
+        ]
+      },
+      "min_x_45s": -3.06,
+      "red_outpost_hp_45s": 500.0,
+      "blue_sentry_hp_45s": 248.8
+    },
+    "blitz_base": {
+      "step0": {
+        "goal_id": 2,
+        "posture_id": 1,
+        "offset": [
+          -0.012,
+          -0.035
+        ],
+        "expected_goal_id": 2
+      },
+      "snaps": {
+        "12": [
+          1.7,
+          7.85,
+          2
+        ],
+        "20": [
+          -2.43,
+          7.3,
+          2
+        ],
+        "30": [
+          -6.18,
+          4.56,
+          2
+        ]
+      },
+      "min_x_45s": -8.37,
+      "red_outpost_hp_45s": 500.0,
+      "blue_sentry_hp_45s": 160.0
+    }
+  },
+  "eval_24ep": {
+    "eval_eps": 25,
+    "scr_wr": 0.8,
+    "v11_wr": 1.0,
+    "peer_wr": 0.8,
+    "nocomms_wr": 0.6,
+    "avg_acc": 0.3917,
+    "ctrl_diff": 49.58,
+    "goal_ent": 1.438,
+    "goals_active": 6,
+    "goal_shares": [
+      0.437,
+      0.0,
+      0.299,
+      0.049,
+      0.004,
+      0.036,
+      0.077,
+      0.098
+    ],
+    "posture_shares": [
+      0.204,
+      0.703,
+      0.093
+    ],
+    "deaths_per_ep": 1.56,
+    "lowhp_safe_rate": 0.327,
+    "opening_invade_rate": 0.4,
+    "cross_mid_rate": 0.158,
+    "rear_camp_rate": 0.555,
+    "home_camp_rate": 0.068,
+    "preheal_per_ep": 0.76,
+    "preheal_clutch": 1,
+    "preheal_eff_hp": 164.0,
+    "steep_viol": 0,
+    "viol": 0,
+    "score": 91.69
+  }
+}
